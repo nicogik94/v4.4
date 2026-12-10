@@ -38,6 +38,9 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
       OPENAI_API_KEY: ${OPENAI_API_KEY}
       DEFAULT_PROVIDER: ${DEFAULT_PROVIDER:-anthropic}
+      # Exact commit for build provenance. The container has no git checkout,
+      # so without this every run records its commit as unavailable.
+      V4_GIT_SHA: ${V4_GIT_SHA:-}
       ROUTING_STRATEGY: ${ROUTING_STRATEGY:-phase}
       SEMANTIC_CACHE_ENABLED: ${SEMANTIC_CACHE_ENABLED:-false}
       SEMANTIC_CACHE_TTL_SECONDS: ${SEMANTIC_CACHE_TTL_SECONDS:-300}

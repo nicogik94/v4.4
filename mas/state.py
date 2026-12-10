@@ -1162,6 +1162,14 @@ class ProjectState(BaseModel):
     phase_summaries: dict[str, str] = Field(default_factory=dict)
     decision_objects: Optional[DecisionObjects] = None
 
+    # ═══ v4.4 PILOT INTEGRITY ═══
+    # The exact build that produced this run's evidence (mas/version.py).
+    # Stamped once at first phase execution and preserved through export and
+    # archive generation; never rewritten by a later environment. It is stored
+    # because, unlike every other integrity value, it cannot be derived from
+    # the rest of the state after the fact.
+    build_provenance: dict[str, Any] = Field(default_factory=dict)
+
     # ═══ v4.3 POLICY LAYER (deterministic enforcement) ═══
     # See mas/policy.py for the enforcement logic. These fields are
     # populated and read by the policy gate; the orchestrator does not
