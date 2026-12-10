@@ -84,6 +84,23 @@ python -m evals.run_evals --mock
 python -m evals.run_evals --report evals/out/
 ```
 
+### Saved case outputs and judge window (observational)
+
+With `--report`, the directory receives `summary.json` and, under `cases/`, the
+full output of every case that produced one (`cases/<case_id>.json`: the same
+object the deterministic checks and the judge were given). Shard artifacts carry
+their own `cases/`; aggregation copies the outputs of the shards it accepts into
+its report directory, so they travel with `eval-report-gate-a-anthropic-primary`.
+A missing output is printed, never an aggregation error.
+
+Each case in `summary.json` also carries `judge_window`: where every phase of the
+judge's view starts and ends inside the serialized judge input, and whether it is
+`full`, `partial` (the `JUDGE_INPUT_MAX_CHARS` cut falls inside it), `excluded`
+(the judge never sees it) or `absent` (not in the judge view). The offsets are
+exact, computed from the same compact view and bound the judge uses; they are
+not an estimate. Neither the saved outputs nor `judge_window` are read by
+`pass_fail()`, `passed`, `pass_rate` or `ok`, and the judge input is unchanged.
+
 ### Aggregate Diagnostics
 
 Shard aggregation classifies aggregate failures explicitly:
