@@ -229,6 +229,30 @@ def test_holdout_cases_are_well_formed_and_separate_from_golden():
         assert case["expected_domain"] in CYNEFIN_DOMAINS
         assert case["label_status"] in {"proposed", "approved"}
         assert case["label_rationale"]
+        if case["label_status"] == "approved":
+            assert case["approved_on"]
+
+
+# The owner approved these labels on 2026-12-10, before the classify domain rules
+# were rewritten. A label is never changed to agree with a prompt: changing one
+# here needs the owner's approval, not a better score.
+APPROVED_HOLDOUT_LABELS = {
+    "K01": "Complex",
+    "K02": "Complex",
+    "K03": "Complex",
+    "K04": "Complicated",
+    "K05": "Complicated",
+    "K06": "Complicated",
+    "K07": "Chaotic",
+    "K08": "Chaotic",
+}
+
+
+def test_approved_holdout_labels_are_unchanged():
+    holdout = classify_only.load_case_file(HOLDOUT_PATH)
+
+    assert {case["id"]: case["expected_domain"] for case in holdout} == APPROVED_HOLDOUT_LABELS
+    assert {case["label_status"] for case in holdout} == {"approved"}
 
 
 def test_holdout_estimate_needs_no_provider(no_provider, capsys):

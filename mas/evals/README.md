@@ -111,7 +111,9 @@ exist to detect overfitting of the classify prompt to the golden cases, so:
 
 - Their labels are fixed by the owner **before** any change to the classify
   prompt. `label_status` is `proposed` until the owner approves a label, then
-  `approved`. A label is never changed to agree with a prompt.
+  `approved` with an `approved_on` date. A label is never changed to agree with
+  a prompt. The owner approved all eight labels on 2026-12-10, before the
+  Cynefin domain rules of the classify prompt were rewritten.
 - They are not used to write or tune the classify prompt. They are only measured,
   before and after a change, with
   `python -m evals.run_classify_only --cases-file evals/classify_holdout_cases.jsonl`.
