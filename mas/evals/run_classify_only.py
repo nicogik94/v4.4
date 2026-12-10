@@ -40,8 +40,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import llm_client  # noqa: E402
 import orchestrator  # noqa: E402
 from config import MODEL_ROUTING, Provider, RUNTIME_LAYER  # noqa: E402
-from evals.run_evals import EVAL_CASES_PATH, _case_data_payload  # noqa: E402
-from provider_telemetry import ENTRY_POINT_EVALUATION_PHASE, telemetry_scope  # noqa: E402
+# The telemetry binding is taken from the eval harness, the same one Gate A runs
+# its phases under, rather than imported from the telemetry package directly.
+from evals.run_evals import (  # noqa: E402
+    ENTRY_POINT_EVALUATION_PHASE,
+    EVAL_CASES_PATH,
+    _case_data_payload,
+    telemetry_scope,
+)
 from runtime.provider_gateway import select_model_config  # noqa: E402
 from state import PhaseStatus, ProjectState  # noqa: E402
 
