@@ -1,0 +1,214 @@
+import asyncio
+import json
+
+import pytest
+
+import evals.run_classify_only as classify_only
+from config import MODEL_ROUTING, ModelConfig
+from state import ClassifyOutput, PhaseStatus
+
+
+def _fail(*args, **kwargs):
+    pytest.fail("no provider path may be reached here")
+
+
+async def _async_fail(*args, **kwargs):
+    pytest.fail("no provider path may be reached here")
+
+
+@pytest.fixture
+def no_provider(monkeypatch):
+    """Any attempt to reach a provider fails the test."""
+    monkeypatch.setattr(classify_only.orchestrator, "run_phase_node", _async_fail)
+    monkeypatch.setattr(classify_only.llm_client, "call_llm", _async_fail)
+    monkeypatch.setattr(classify_only, "run_once", _async_fail)
+
+
+def _write_cases(path, cases):
+    path.write_text("\n".join(json.dumps(case) for case in cases) + "\n")
+    return str(path)
+
+
+CASES = [
+    {"id": "T1", "brief": "A counterparty negotiation.", "expected_domain": "Complex"},
+    {"id": "T2", "brief": "A measurable technical choice.", "expected_domain": "Complicated"},
+]
+
+
+def test_default_run_calls_no_provider_and_prints_estimate(no_provider, monkeypatch, capsys):
+    monkeypatch.setattr(classify_only, "preflight_problems", _fail)
+
+    code = asyncio.run(classify_only.main(["--repeats", "2"]))
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "Dry run: no provider was called" in out
+    assert "worst case:" in out
+    assert "x 2 = " in out
+
+
+def test_golden_prompts_build_locally(no_provider):
+    for case in classify_only.load_case_file(classify_only.EVAL_CASES_PATH):
+        assert classify_only.classify_prompt_chars(case) > 0
+
+
+def test_estimate_arithmetic(monkeypatch):
+    monkeypatch.setattr(classify_only, "classify_prompt_chars", lambda case: 3_000)
+    max_tokens = MODEL_ROUTING["classify"].max_tokens
+
+    estimate = classify_only.estimate_cost(CASES, "claude-haiku-4-5-20251001", 3)
+
+    assert estimate["runs"] == 6
+    assert estimate["per_case"][0]["input_tokens_per_call"] == 1_000
+    assert estimate["typical"] == {
+        "calls": 6,
+        "input_tokens": 6_000,
+        "output_tokens": 6 * classify_only.TYPICAL_OUTPUT_TOKENS,
+        "usd": round((6_000 * 1.0 + 6 * classify_only.TYPICAL_OUTPUT_TOKENS * 5.0) / 1e6, 4),
+    }
+    assert estimate["worst_case"]["calls"] == 12
+    assert estimate["worst_case"]["output_tokens"] == max_tokens * 12
+    assert estimate["worst_case"]["usd"] == round((12_000 * 1.0 + max_tokens * 12 * 5.0) / 1e6, 4)
+
+    sonnet = classify_only.estimate_cost(CASES, "claude-sonnet-4-6", 3)
+    assert sonnet["typical"]["usd"] == pytest.approx(estimate["typical"]["usd"] * 3, rel=1e-3)
+
+
+def test_model_presets_and_unknown_models():
+    assert classify_only.resolve_model("haiku") == "claude-haiku-4-5-20251001"
+    assert classify_only.resolve_model("sonnet") == "claude-sonnet-4-6"
+    with pytest.raises(ValueError):
+        classify_only.resolve_model("claude-made-up")
+
+
+def test_case_selection_rejects_unknown_and_duplicate_ids(tmp_path):
+    first = _write_cases(tmp_path / "a.jsonl", CASES)
+    again = _write_cases(tmp_path / "b.jsonl", CASES[:1])
+
+    assert [c["id"] for c in classify_only.select_cases([first], {"T2"})] == ["T2"]
+    with pytest.raises(ValueError, match="unknown"):
+        classify_only.select_cases([first], {"T9"})
+    with pytest.raises(ValueError, match="duplicate"):
+        classify_only.select_cases([first, again])
+
+
+def test_spend_refuses_when_worst_case_exceeds_cap(no_provider, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(classify_only, "preflight_problems", _fail)
+    cases = _write_cases(tmp_path / "c.jsonl", CASES)
+
+    code = asyncio.run(
+        classify_only.main(["--cases-file", cases, "--spend", "--max-usd", "0.0001", "--report", str(tmp_path)])
+    )
+
+    assert code == 2
+    assert "REFUSED: worst-case estimate" in capsys.readouterr().out
+
+
+def test_spend_refuses_without_a_key(no_provider, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(classify_only.llm_client, "ANTHROPIC_API_KEY", "")
+    cases = _write_cases(tmp_path / "c.jsonl", CASES)
+
+    code = asyncio.run(classify_only.main(["--cases-file", cases, "--spend", "--report", str(tmp_path)]))
+
+    assert code == 2
+    assert "ANTHROPIC_API_KEY is not set" in capsys.readouterr().out
+
+
+def test_preflight_detects_routing_to_another_model(monkeypatch):
+    monkeypatch.setattr(classify_only.llm_client, "ANTHROPIC_API_KEY", "sk-test")
+
+    class Selection:
+        provider, model, reason = "anthropic", "claude-other", "phase_override"
+
+    monkeypatch.setattr(
+        classify_only,
+        "select_model_config",
+        lambda phase: (ModelConfig(provider=MODEL_ROUTING["classify"].provider, model="claude-other"), Selection),
+    )
+
+    problems = classify_only.preflight_problems("claude-sonnet-4-6")
+
+    assert any("claude-other" in problem for problem in problems)
+
+
+def test_classify_model_swaps_only_the_model_and_restores():
+    original = MODEL_ROUTING["classify"]
+    with pytest.raises(RuntimeError):
+        with classify_only.classify_model("claude-sonnet-4-6") as swapped:
+            assert MODEL_ROUTING["classify"].model == "claude-sonnet-4-6"
+            assert swapped.temperature == original.temperature
+            assert swapped.max_tokens == original.max_tokens
+            raise RuntimeError("boom")
+    assert MODEL_ROUTING["classify"] is original
+
+
+def test_spend_measures_accuracy_and_excludes_untrustworthy_runs(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(classify_only, "preflight_problems", lambda model: [])
+    original_route = MODEL_ROUTING["classify"]
+    calls = []
+    # T1: Complex, Complicated, Complex -> 2/3. T2: one run answered by another
+    # model and one from the cache, both excluded; one valid match.
+    answers = {
+        ("T1", 1): ("Complex", None, False),
+        ("T1", 2): ("Complicated", None, False),
+        ("T1", 3): ("Complex", None, False),
+        ("T2", 1): ("Complicated", "claude-fallback", False),
+        ("T2", 2): ("Complicated", None, True),
+        ("T2", 3): ("Complicated", None, False),
+    }
+
+    async def fake_run_phase_node(state, phase):
+        case_id = state.project_id.split("-")[2]
+        repeat = int(state.project_id.rsplit("-r", 1)[1])
+        domain, other_model, cache_hit = answers[(case_id, repeat)]
+        calls.append((case_id, repeat, MODEL_ROUTING["classify"].model))
+        state.classify = ClassifyOutput(domain=domain)
+        state.phase_status[phase] = PhaseStatus.COMPLETED
+        state.policy_audit_log.append(
+            {
+                "event_type": "llm_route",
+                "details": {
+                    "final_model": other_model or MODEL_ROUTING["classify"].model,
+                    "cache_hit": cache_hit,
+                    "input_tokens": 1_000,
+                    "output_tokens": 1_200,
+                    "stop_reason": "end_turn",
+                },
+            }
+        )
+        return state
+
+    monkeypatch.setattr(classify_only.orchestrator, "run_phase_node", fake_run_phase_node)
+    cases = _write_cases(tmp_path / "c.jsonl", CASES)
+    report = tmp_path / "report"
+
+    code = asyncio.run(
+        classify_only.main(
+            ["--cases-file", cases, "--repeats", "3", "--model", "sonnet", "--spend", "--report", str(report)]
+        )
+    )
+
+    assert code == 0
+    assert {model for _, _, model in calls} == {"claude-sonnet-4-6"}
+    assert MODEL_ROUTING["classify"] is original_route
+    written = json.loads(next(report.glob("classify_only_claude-sonnet-4-6_*.json")).read_text())
+    by_case = {item["case_id"]: item for item in written["summary"]["per_case"]}
+    assert by_case["T1"]["matches"] == 2 and by_case["T1"]["valid_runs"] == 3
+    assert by_case["T2"]["valid_runs"] == 1 and by_case["T2"]["matches"] == 1
+    assert by_case["T2"]["statuses"] == {"model_mismatch": 1, "cache_hit": 1, "ok": 1}
+    assert written["summary"]["cases_unstable"] == ["T1"]
+    assert written["summary"]["accuracy"] == pytest.approx(3 / 4)
+    assert written["summary"]["input_tokens"] == 6_000
+    assert "overall accuracy 75.0%" in capsys.readouterr().out
+
+
+def test_a_crashing_run_is_recorded_not_fatal(monkeypatch):
+    async def crash(state, phase):
+        raise RuntimeError("provider exploded")
+
+    monkeypatch.setattr(classify_only.orchestrator, "run_phase_node", crash)
+
+    run = asyncio.run(classify_only.run_once(CASES[0], "claude-haiku-4-5-20251001", 1))
+
+    assert run["status"] == classify_only.STATUS_ERROR
+    assert "provider exploded" in run["exception"]

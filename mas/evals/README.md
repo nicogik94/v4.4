@@ -84,6 +84,26 @@ python -m evals.run_evals --mock
 python -m evals.run_evals --report evals/out/
 ```
 
+### Classify-only stability check (`run_classify_only`)
+
+Runs only the classify phase, through `run_phase_node`, N times per case (5 by
+default), and reports per case how often the Cynefin domain matched. It is a
+measurement, not a gate. **By default it calls no provider**: it builds every
+prompt locally, prints the estimated cost and exits. `--spend` is required to
+call a provider, and `--max-usd` refuses to start when the worst-case estimate
+is higher.
+
+```bash
+python -m evals.run_classify_only                       # estimate only: golden cases, Haiku
+python -m evals.run_classify_only --model sonnet        # estimate only: Sonnet
+python -m evals.run_classify_only --repeats 5 --spend   # billable
+```
+
+Only the classify model is swapped (`haiku` = `claude-haiku-4-5-20251001`,
+`sonnet` = `claude-sonnet-4-6`); temperature and `max_tokens` stay as configured.
+Runs answered by a fallback model or by the response cache are recorded but
+excluded from the accuracy.
+
 ### Saved case outputs and judge window (observational)
 
 With `--report`, the directory receives `summary.json` and, under `cases/`, the
