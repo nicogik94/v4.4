@@ -119,6 +119,10 @@ exist to detect overfitting of the classify prompt to the golden cases, so:
   `python -m evals.run_classify_only --cases-file evals/classify_holdout_cases.jsonl`.
 - `label_rationale` states why each label follows from the causal nature of the
   situation, including the boundary each case is meant to test.
+- The classify domain rules are written in general terms.
+  `tests/test_classify_domain_rules.py` fails if they share a distinctive word
+  with any golden or holdout brief; reword the rule rather than widen the
+  allowed list.
 
 ### Saved case outputs and judge window (observational)
 

@@ -556,11 +556,11 @@ def build_system_prompt(phase: str, json_mode: bool = True, calibration_hint: st
 def build_classify_prompt(state: ProjectState) -> str:
     return f"""PHASE 0: Classify using Cynefin[#16], Bayes Factor, Requisite Variety[#30], OODA[#17], RPD[#12], Sensemaking[#13], DQ Frame, reference-class.
 
-Cynefin domain rules:
-- Simple: a clear operational choice with known cause/effect and an obvious best-practice response. Bounded ship/fix/delay decisions with a finite known defect set and clear quality gate are Simple unless safety, legal, or irreversible harm dominates.
-- Complicated: expert analysis can discover the answer through measurement, controls, validation, or technical review. Bounded pricing, channel, method-validation, market-entry, or offer-positioning choices with known alternatives and measurable criteria are Complicated even when they contain uncertainty.
-- Complex: nonlinear market, strategic, stakeholder, or adoption dynamics where the right move must be probed and learned. Do not choose Complex merely because a bounded optimization has uncertain outcomes.
-- Chaotic: an active disruption, sudden collapse, safety incident, or time-critical instability where the first move is stabilize, then sense/respond.
+Cynefin domain rules. The domain is set by the causal nature of the system the decision acts on, not by how the question is framed: a short, enumerated list of alternatives does not settle the domain.
+- Simple: cause and effect are clear and stable, and established practice gives the answer. A go/no-go or now/later call on a short, fully catalogued set of defects with a clear acceptance standard is Simple unless safety, legal exposure, or irreversible harm dominates.
+- Complicated: cause and effect are stable but not obvious; expert analysis can find the answer through measurement, controlled tests, or technical review before committing. This includes choices whose outcome follows from conditions that can be measured, such as the aggregate response of buyers or users, or the presence of established players who are a fixed condition rather than agents expected to answer this particular decision. Uncertainty in an estimate does not by itself make a decision Complex.
+- Complex: the outcome turns on how agents that adapt will respond to what the decision-maker does: a counterparty whose position shifts with ours, a platform or rule-setter changing the terms, competitors expected to answer, or several groups whose reactions shape one another. Also Complex when the system is new or nonlinear enough that no reliable reference exists and the right course is learned by acting and observing rather than by analysis. This holds even when the alternatives are enumerated: counting the alternatives does not make their consequences analyzable.
+- Chaotic: a loss or harm is under way and keeps accruing, and its cause is not yet understood, so the immediate priority is to stabilize (contain the damage or maintain the essential function) before diagnosing. A gradual deterioration that can be analyzed before acting, or a deadline with no ongoing loss, is not Chaotic.
 - Confused: the brief is too short, nonsensical, or lacks a concrete decision. Classify as Confused and request clarification rather than inventing a workflow.
 
 Return `domain` as exactly one of: Simple, Complicated, Complex, Chaotic, Confused.
