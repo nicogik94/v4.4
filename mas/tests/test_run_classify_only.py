@@ -240,3 +240,8 @@ def test_holdout_estimate_needs_no_provider(no_provider, capsys):
 
     assert code == 0
     assert "20 x 5 = 100 runs" in capsys.readouterr().out
+
+
+def test_production_classify_runs_at_temperature_zero():
+    assert MODEL_ROUTING["classify"].temperature == 0.0
+    assert MODEL_ROUTING["classify"].thinking_budget == 0  # thinking would force temperature 1
