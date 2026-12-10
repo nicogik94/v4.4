@@ -212,3 +212,31 @@ def test_a_crashing_run_is_recorded_not_fatal(monkeypatch):
 
     assert run["status"] == classify_only.STATUS_ERROR
     assert "provider exploded" in run["exception"]
+
+
+HOLDOUT_PATH = classify_only.EVAL_CASES_PATH.parent / "classify_holdout_cases.jsonl"
+CYNEFIN_DOMAINS = {"Simple", "Complicated", "Complex", "Chaotic", "Confused"}
+
+
+def test_holdout_cases_are_well_formed_and_separate_from_golden():
+    holdout = classify_only.load_case_file(HOLDOUT_PATH)
+    golden_ids = {case["id"] for case in classify_only.load_case_file(classify_only.EVAL_CASES_PATH)}
+
+    assert len(holdout) == 8
+    assert len({case["id"] for case in holdout}) == 8
+    assert not golden_ids & {case["id"] for case in holdout}
+    for case in holdout:
+        assert case["expected_domain"] in CYNEFIN_DOMAINS
+        assert case["label_status"] in {"proposed", "approved"}
+        assert case["label_rationale"]
+
+
+def test_holdout_estimate_needs_no_provider(no_provider, capsys):
+    code = asyncio.run(
+        classify_only.main(
+            ["--cases-file", str(classify_only.EVAL_CASES_PATH), "--cases-file", str(HOLDOUT_PATH)]
+        )
+    )
+
+    assert code == 0
+    assert "20 x 5 = 100 runs" in capsys.readouterr().out

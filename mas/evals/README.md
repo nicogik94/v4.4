@@ -104,6 +104,20 @@ Only the classify model is swapped (`haiku` = `claude-haiku-4-5-20251001`,
 Runs answered by a fallback model or by the response cache are recorded but
 excluded from the accuracy.
 
+### Classify holdout cases (`classify_holdout_cases.jsonl`)
+
+Eight classify-only control cases (K01–K08), separate from the golden set. They
+exist to detect overfitting of the classify prompt to the golden cases, so:
+
+- Their labels are fixed by the owner **before** any change to the classify
+  prompt. `label_status` is `proposed` until the owner approves a label, then
+  `approved`. A label is never changed to agree with a prompt.
+- They are not used to write or tune the classify prompt. They are only measured,
+  before and after a change, with
+  `python -m evals.run_classify_only --cases-file evals/classify_holdout_cases.jsonl`.
+- `label_rationale` states why each label follows from the causal nature of the
+  situation, including the boundary each case is meant to test.
+
 ### Saved case outputs and judge window (observational)
 
 With `--report`, the directory receives `summary.json` and, under `cases/`, the
