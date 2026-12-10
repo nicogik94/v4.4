@@ -44,6 +44,7 @@ from clarifications import current_authoritative_answers
 from knowledge.retrieval import evaluate_phase_retrieval
 import research_evidence_context
 import report_freshness
+import version
 from report_quality import (
     PROVISIONAL_CLARIFICATION_CAVEAT,
     SPARSE_CONFIDENCE_RULE,
@@ -2594,6 +2595,11 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
       - parse-success-but-empty-state-field is also caught and marked FAILED
     """
     logger.info(f"▶ Running phase: {phase}")
+
+    # P0-5: stamp the exact build that produces this run's evidence. Recorded
+    # once; later calls are a no-op, so the identity belongs to the process
+    # that ran the first phase rather than to whoever exports the archive.
+    version.record_build_provenance(state)
 
     # A Strategy execution is a replacement attempt. Invalidate its full
     # dependency cone before any boundary that can fail (policy, evidence
