@@ -327,6 +327,10 @@ async def run_once(case: dict, model: str, repeat: int) -> dict:
     phase_status = state.phase_status.get(PHASE)
     diagnostic = (state.phase_failure_details or {}).get(PHASE)
     failure = f"{diagnostic.category}: {diagnostic.message}" if diagnostic is not None else ""
+    # What run_phase_node recorded against the run's budget: the gateway's total
+    # for every billed attempt of every phase attempt, each priced by
+    # llm_client at the model that answered it, fallbacks included.
+    cost_usd = float((state.budget_consumed or {}).get("total_cost_usd", 0.0) or 0.0)
     completed = (
         not exception
         and state.phase_status.get(PHASE) == PhaseStatus.COMPLETED
@@ -352,6 +356,7 @@ async def run_once(case: dict, model: str, repeat: int) -> dict:
         "final_models": final_models,
         "input_tokens": sum(int(route.get("input_tokens") or 0) for route in routes),
         "output_tokens": sum(int(route.get("output_tokens") or 0) for route in routes),
+        "cost_usd": round(cost_usd, 6),
         "stop_reasons": [route.get("stop_reason", "") for route in routes],
         "phase_status": getattr(phase_status, "value", phase_status) or "",
         "failure": failure,
@@ -405,7 +410,9 @@ def summarize_runs(cases: list[dict], runs: list[dict], model: str) -> dict:
         "cases_unstable": [i["case_id"] for i in per_case if 0 < i["matches"] < i["valid_runs"]],
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
-        "usd": round(usd(input_tokens, output_tokens, model), 4),
+        # Summed from each run's recorded cost, not re-priced at the requested
+        # model: a run answered by a fallback is billed at the fallback's rate.
+        "usd": round(sum(run.get("cost_usd", 0.0) for run in runs), 4),
         "per_case": per_case,
     }
 
@@ -460,7 +467,10 @@ def print_results(summary: dict) -> None:
             f"{item['matches']}/{item['valid_runs']} ({accuracy})  [{domains}]{extra}"
         )
     if summary["accuracy"] is not None:
-        print(f"  overall accuracy {summary['accuracy']:.1%}; spent ~${summary['usd']:.2f}")
+        print(
+            f"  overall accuracy {summary['accuracy']:.1%}; spent ${summary['usd']:.2f} "
+            "(every billed attempt, at the model that answered it)"
+        )
 
 
 # ═══════════ CLI ═══════════

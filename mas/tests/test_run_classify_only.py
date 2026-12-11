@@ -5,6 +5,7 @@ import pytest
 
 import evals.run_classify_only as classify_only
 from config import MODEL_ROUTING, ModelConfig
+from policy import record_consumption_to_state
 from state import ClassifyOutput, PhaseFailureDiagnostic, PhaseStatus
 
 
@@ -226,6 +227,9 @@ def test_spend_measures_accuracy_and_excludes_untrustworthy_runs(monkeypatch, tm
         repeat = int(state.project_id.rsplit("-r", 1)[1])
         domain, other_model, cache_hit = answers[(case_id, repeat)]
         calls.append((case_id, repeat, MODEL_ROUTING["classify"].model))
+        # As run_phase_node does: the gateway's total for the call, each attempt
+        # priced at the model that answered it (a fallback costs more).
+        record_consumption_to_state(state, 2_200, 0.05 if other_model else 0.02, success=True)
         state.classify = ClassifyOutput(domain=domain, justification=f"reads as {domain}")
         state.phase_status[phase] = PhaseStatus.COMPLETED
         state.policy_audit_log.append(
@@ -266,6 +270,8 @@ def test_spend_measures_accuracy_and_excludes_untrustworthy_runs(monkeypatch, tm
     assert miss["justification"] == f"reads as {miss['domain']}"
     assert "model said: reads as" in classify_only.describe_run(miss)
     assert written["summary"]["input_tokens"] == 6_000
+    assert written["summary"]["usd"] == pytest.approx(5 * 0.02 + 0.05)
+    assert {run["cost_usd"] for run in written["runs"]} == {0.02, 0.05}
     assert "overall accuracy 75.0%" in capsys.readouterr().out
 
 
