@@ -28,8 +28,16 @@ A judgment counts only if the judge model itself answered: a case whose
 provider-observed model (provenance effective_model) is not JUDGE_MODEL, or
 whose call used a fallback, is recorded as invalid and not scored.
 
+--rescore DIR [DIR ...] calls nothing: it takes the raw judge responses saved
+by earlier --design a runs and scores them again under the current rules. A
+case is rescored only if its saved response rules on exactly the requirements
+the current rules put to the judge; the others are listed with the cost of
+judging them again, which needs --spend like any other run.
+
 Usage (from mas/):
     python -m evals.rejudge --report path/to/gate-a-report             # estimate only
+    python -m evals.rejudge --report path/to/gate-a-report \
+        --rescore evals/out/rejudge/RUN1 evals/out/rejudge/RUN2        # offline, free
     python -m evals.rejudge --report path/to/gate-a-report --design current
     python -m evals.rejudge --report path/to/gate-a-report --cases G01,G04
     python -m evals.rejudge --report path/to/gate-a-report \\
@@ -587,6 +595,136 @@ def review_markdown(rows: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def load_prior_rows(dirs: list[str]) -> dict[str, tuple[str, dict]]:
+    """The scored --design a rows of earlier rejudge runs, by case (a later directory wins)."""
+    rows: dict[str, tuple[str, dict]] = {}
+    for directory in dirs:
+        summary = json.loads((Path(directory) / "summary.json").read_text(encoding="utf-8"))
+        if summary.get("design", DESIGN_A) != DESIGN_A:
+            raise RefusedError(f"{directory} is not a --design a run")
+        for row in summary.get("cases", []):
+            if row.get("outcome") == OUTCOME_SCORED:
+                rows[row["case_id"]] = (str(directory), row)
+    return rows
+
+
+def rescore_item(item: Item, source: str, prior: dict) -> tuple[Optional[dict], str]:
+    """Score a saved response again under the current rules. Makes no call.
+
+    Returns (row, "") or (None, why the case needs a new judge call).
+    """
+    saved = prior["rejudge"]["judge_verdicts"]
+    raw = saved.get("raw_response") or ""
+    try:
+        data = ev.parse_json(raw)
+        answered = {entry.get("id") for entry in data.get("requirements", []) if isinstance(entry, dict)}
+    except Exception:  # noqa: BLE001 - an unreadable saved response needs a new call
+        return None, "the saved response cannot be read"
+    asked = {req["id"] for req in item.built.judged}
+    if answered != asked:
+        missing = sorted(asked - answered)
+        extra = sorted(answered - asked)
+        parts = []
+        if missing:
+            parts.append(f"no saved verdict for {', '.join(missing)}")
+        if extra:
+            parts.append(f"saved verdicts for {', '.join(extra)}, no longer put to the judge")
+        return None, "; ".join(parts)
+    response = ev.LLMResponse(
+        text=raw,
+        ok=True,
+        stop_reason=saved.get("stop_reason") or "",
+        model_used=saved.get("model_used") or "",
+        provider_used=saved.get("provider_used") or "",
+        input_tokens=saved.get("input_tokens"),
+        output_tokens=saved.get("output_tokens"),
+    )
+    judged = ev.score_judge_response(item.case, item.output, item.built, response)
+    result = ev.score_deterministic(item.case, item.output)
+    result.judge_window = ev.build_judge_window(item.output)
+    result.judge_overall, result.judge_rationale = judged.score, judged.rationale
+    result.judge_verdicts = judged.verdicts
+    result.provenance = prior["rejudge"].get("provenance") or {}
+    result.passed = ev.pass_fail(result)
+    outcome = outcome_of(judged.verdicts, True)
+    return {
+        "case_id": item.case["id"],
+        "design": DESIGN_A,
+        "outcome": outcome,
+        "invalid_reason": "",
+        "rescored_from": source,
+        "original": prior["original"],
+        "deterministic_differences": compare_deterministic(item.original, result),
+        "usd": 0.0,
+        "rejudge": dataclasses.asdict(result),
+    }, ""
+
+
+def write_results(out_dir: Path, summary: dict, rows: list[dict], design: str) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+    (out_dir / "table.md").write_text(table(rows) + "\n", encoding="utf-8")
+    if design == DESIGN_A:
+        (out_dir / "met_by_judge.md").write_text(review_markdown(rows), encoding="utf-8")
+
+
+def run_rescore(args, items: list[Item], notes: list[str], report_dir: Path, out_dir: Path) -> int:
+    try:
+        prior = load_prior_rows(args.rescore)
+    except (RefusedError, OSError, ValueError) as exc:
+        print(f"REFUSED: {exc}. No provider was called.")
+        return 2
+    rows, pending = [], []
+    for item in items:
+        case_id = item.case["id"]
+        if case_id not in prior:
+            pending.append((item, "no scored response saved"))
+            continue
+        row, why = rescore_item(item, *prior[case_id])
+        if row is None:
+            pending.append((item, why))
+        else:
+            rows.append(row)
+    print(f"Rescored offline (no provider called): {len(rows)} of {len(items)} cases")
+    for row in rows:
+        verdicts = row["rejudge"]["judge_verdicts"]
+        if row["outcome"] == OUTCOME_SCORED:
+            print(f"  [{row['case_id']}] {judge_verdicts.format_summary(verdicts)}")
+        else:
+            print(f"  [{row['case_id']}] {row['outcome']}: {row['rejudge']['judge_rationale'][:200]}")
+    estimate = None
+    if pending:
+        print("\nThese cases need a new judge call:")
+        for item, why in pending:
+            print(f"  [{item.case['id']}] {why}")
+        estimate = estimate_cost([item for item, _ in pending], DESIGN_A)
+        print()
+        print_estimate(estimate, report_dir=report_dir, notes=[])
+        cases = ",".join(item.case["id"] for item, _ in pending)
+        print(f"\nTo judge them: --design a --cases {cases} --spend --max-usd N")
+    summary = {
+        "kind": "rejudge",
+        "mode": "rescore",
+        "design": DESIGN_A,
+        "schema_version": judge_verdicts.SCHEMA_VERSION,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "source_report": str(report_dir),
+        "rescored_from": list(args.rescore),
+        "judge_model": ev.JUDGE_MODEL,
+        "formula": judge_verdicts.formula(),
+        "notes": notes,
+        "usd_actual": 0.0,
+        "needs_call": [{"case_id": item.case["id"], "reason": why} for item, why in pending],
+        "needs_call_estimate": estimate,
+        "cases": rows,
+    }
+    write_results(out_dir, summary, rows, DESIGN_A)
+    if rows:
+        print("\n" + table(rows))
+    print(f"\nWritten to {out_dir}/summary.json, table.md and met_by_judge.md")
+    return 0
+
+
 def default_out_dir() -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return Path(DEFAULT_OUT_ROOT) / stamp
@@ -609,6 +747,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--design", choices=DESIGNS, default=DESIGN_A, help="Judge to run (default: a)")
     parser.add_argument("--spend", action="store_true", help="Call the judge (billable)")
     parser.add_argument("--max-usd", type=float, help="Required with --spend: refuse if the worst case exceeds it")
+    parser.add_argument(
+        "--rescore",
+        nargs="+",
+        metavar="DIR",
+        help="Score saved --design a responses from these rejudge runs again, offline",
+    )
     return parser
 
 
@@ -626,6 +770,17 @@ async def main(argv: Optional[list[str]] = None) -> int:
     if not items:
         print("REFUSED: no case to rejudge. No provider was called.")
         return 2
+    if args.rescore:
+        if args.spend or args.design != DESIGN_A:
+            print("REFUSED: --rescore calls nothing and only rescores --design a; drop --spend/--design.")
+            return 2
+        for directory in args.rescore:
+            try:
+                check_out_dir(out_dir, Path(directory))
+            except RefusedError as exc:
+                print(f"REFUSED: {exc}. No provider was called.")
+                return 2
+        return run_rescore(args, items, notes, report_dir, out_dir)
     estimate = estimate_cost(items, args.design)
     print_estimate(estimate, report_dir=report_dir, notes=notes)
 
@@ -683,11 +838,7 @@ async def main(argv: Optional[list[str]] = None) -> int:
         "usd_unpriced_cases": [row["case_id"] for row in rows if row["usd"] is None],
         "cases": rows,
     }
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
-    (out_dir / "table.md").write_text(table(rows) + "\n", encoding="utf-8")
-    if args.design == DESIGN_A:
-        (out_dir / "met_by_judge.md").write_text(review_markdown(rows), encoding="utf-8")
+    write_results(out_dir, summary, rows, args.design)
     print("\n" + table(rows))
     spent = summary["usd_actual"]
     print(f"\nActual cost: {'unknown' if spent is None else f'${spent:.2f}'}")

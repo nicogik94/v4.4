@@ -279,3 +279,77 @@ def test_a_provider_failure_is_reported_as_such_and_not_scored(tmp_path, monkeyp
     assert row["outcome"] == rejudge.OUTCOME_PROVIDER_ERROR
     assert row["rejudge"]["judge_overall"] is None
     assert "quota_exceeded" in row["rejudge"]["judge_rationale"]
+
+
+# ─────────────────────────── offline rescore ───────────────────────────
+
+
+def _prior_run(tmp_path, monkeypatch, verdict_ids=None):
+    """A --design a run on G01 whose saved response rules on verdict_ids (default: all asked)."""
+    monkeypatch.setattr(llm_client, "ANTHROPIC_API_KEY", "test-key")
+    report = _report(tmp_path, ("G01",))
+    case = next(c for c in load_cases() if c["id"] == "G01")
+    output = json.loads(eval_runner.case_output_path(report, "G01").read_text(encoding="utf-8"))
+    asked = [r["id"] for r in eval_runner.build_judge_prompt(case, output).judged]
+    ids = asked if verdict_ids is None else verdict_ids
+    body = {
+        "requirements": [{"id": i, "verdict": "absent", "quote": ""} for i in ids],
+        "quality": {d: 4 for d in jv.QUALITY_DIMENSIONS},
+        "critical_failures": [],
+        "rationale": "saved",
+    }
+
+    async def fake_call_llm(phase, system, prompt, config_override=None, *, project_id="", before_attempt=None):
+        return LLMResponse(text=json.dumps(body), ok=True, stop_reason="end_turn",
+                           model_used="claude-sonnet-4-6", input_tokens=10, output_tokens=10)
+
+    monkeypatch.setattr(eval_runner, "call_llm", fake_call_llm)
+    monkeypatch.setattr(rejudge, "check_validity", lambda record: (True, ""))
+    prior = tmp_path / "prior"
+    assert _run(["--report", str(report), "--out", str(prior), "--spend", "--max-usd", "1000"]) == 0
+    if verdict_ids is not None:
+        # Simulate a response saved under rules that put other requirements to the judge.
+        summary = json.loads((prior / "summary.json").read_text(encoding="utf-8"))
+        summary["cases"][0]["outcome"] = "scored"
+        summary["cases"][0]["rejudge"]["judge_verdicts"]["raw_response"] = json.dumps(body)
+        (prior / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    return report, prior
+
+
+def test_rescore_scores_saved_responses_again_without_calling(tmp_path, monkeypatch, capsys):
+    report, prior = _prior_run(tmp_path, monkeypatch)
+    _no_calls(monkeypatch)
+    out = tmp_path / "rescored"
+
+    assert _run(["--report", str(report), "--rescore", str(prior), "--out", str(out)]) == 0
+
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert summary["mode"] == "rescore" and summary["usd_actual"] == 0.0
+    assert summary["needs_call"] == []
+    row = summary["cases"][0]
+    assert row["outcome"] == rejudge.OUTCOME_SCORED and row["rescored_from"] == str(prior)
+    assert row["rejudge"]["judge_overall"] == 30  # 0.4 * 75, every requirement absent
+    assert "Rescored offline (no provider called): 1 of 1" in capsys.readouterr().out
+
+
+def test_rescore_lists_cases_whose_saved_response_misses_a_requirement(tmp_path, monkeypatch, capsys):
+    report, prior = _prior_run(tmp_path, monkeypatch, verdict_ids=["fw1", "fw2", "fw3", "fw4"])
+    _no_calls(monkeypatch)
+    out = tmp_path / "rescored"
+
+    assert _run(["--report", str(report), "--rescore", str(prior), "--out", str(out)]) == 0
+
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert summary["cases"] == []
+    assert summary["needs_call"][0]["case_id"] == "G01"
+    assert "no saved verdict for mm1" in summary["needs_call"][0]["reason"]
+    assert summary["needs_call_estimate"]["typical"]["usd"] > 0
+    assert "--cases G01 --spend --max-usd N" in capsys.readouterr().out
+
+
+def test_rescore_never_spends(tmp_path, monkeypatch, capsys):
+    _no_calls(monkeypatch)
+    report = _report(tmp_path, ("G01",))
+    argv = ["--report", str(report), "--rescore", str(tmp_path), "--spend", "--max-usd", "1000"]
+    assert _run(argv) == 2
+    assert "--rescore calls nothing" in capsys.readouterr().out
