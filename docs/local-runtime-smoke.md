@@ -172,8 +172,7 @@ Do not commit local runtime or smoke artifacts:
 - downloaded PDF, ZIP, XLSX, DOCX smoke files
 - temporary scan or debug scripts
 
-Before committing runtime-check changes, restore tracked generated artifacts if they are dirty:
-
-```powershell
-git restore scenario_shadow.sqlite3 scenarios/__pycache__/__init__.cpython-312.pyc tools/__pycache__/scoring.cpython-312.pyc
-```
+`mas/scenario_shadow.sqlite3` and `__pycache__/` are untracked and git-ignored:
+runs create or update them locally without dirtying the tree, so there is
+nothing to restore. Before committing runtime-check changes, confirm that
+`git status --short` lists only intended changes.
