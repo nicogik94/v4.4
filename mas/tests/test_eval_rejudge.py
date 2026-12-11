@@ -409,3 +409,17 @@ def test_design_current_sends_exactly_what_gate_a_judge_case_sends(tmp_path, mon
     assert calls[0] == calls[1]
     assert calls[0][3].max_tokens == 1000
     assert (replay.score, replay.rationale) == gate_a == (80, "r")
+
+
+def test_actual_cost_uses_the_gateway_total_across_fallback_attempts():
+    # A Sonnet attempt then a Haiku answer: the gateway summed both at their own
+    # prices; repricing the summed tokens at Haiku would understate it.
+    record = {"cost_usd": 0.0342, "model_used": "claude-haiku-4-5-20251001", "input_tokens": 10000, "output_tokens": 1000}
+    assert rejudge.actual_usd(record) == 0.0342
+    without = {k: v for k, v in record.items() if k != "cost_usd"}
+    assert rejudge.actual_usd(without) == rejudge.usd(10000, 1000, "claude-haiku-4-5-20251001")
+
+
+def test_the_judge_record_keeps_the_gateway_cost():
+    resp = LLMResponse(text="x", ok=True, cost_usd=0.012, input_tokens=5, output_tokens=5)
+    assert jv.response_facts(resp)["cost_usd"] == 0.012

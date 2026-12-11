@@ -658,6 +658,8 @@ def response_facts(resp) -> dict:
         "provider_used": getattr(resp, "provider_used", "") or "",
         "input_tokens": getattr(resp, "input_tokens", None),
         "output_tokens": getattr(resp, "output_tokens", None),
+        # Summed by the gateway over every attempt, each at its own model's price.
+        "cost_usd": getattr(resp, "cost_usd", None),
     }
 
 

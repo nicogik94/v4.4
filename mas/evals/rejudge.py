@@ -479,7 +479,16 @@ def outcome_of(verdicts: dict, valid: bool) -> str:
 
 
 def actual_usd(record: dict) -> Optional[float]:
-    """The cost of one judge call, priced at the model that answered it."""
+    """The cost of one judge call.
+
+    The gateway's accumulated cost_usd when it is there: it sums every attempt,
+    each at its own model's price, whereas model_used names only the model that
+    answered last. Otherwise (records saved without it) the tokens are priced
+    at the model that answered.
+    """
+    cost = record.get("cost_usd")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0:
+        return round(float(cost), 6)
     model = str(record.get("model_used") or "")
     tokens_in, tokens_out = record.get("input_tokens"), record.get("output_tokens")
     if not isinstance(tokens_in, int) or not isinstance(tokens_out, int):
