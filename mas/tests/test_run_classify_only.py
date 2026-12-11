@@ -299,6 +299,27 @@ def test_second_holdout_is_well_formed_and_separate_from_every_other_case():
             assert case["approved_on"]
 
 
+# The owner approved these labels on 2026-12-11, before the second holdout was
+# measured. As with K01-K08, changing one needs the owner's approval.
+APPROVED_HOLDOUT_2_LABELS = {
+    "H01": "Complex",
+    "H02": "Complex",
+    "H03": "Complex",
+    "H04": "Complicated",
+    "H05": "Complicated",
+    "H06": "Chaotic",
+    "H07": "Simple",
+    "H08": "Confused",
+}
+
+
+def test_approved_second_holdout_labels_are_unchanged():
+    second = classify_only.load_case_file(HOLDOUT_2_PATH)
+
+    assert {case["id"]: case["expected_domain"] for case in second} == APPROVED_HOLDOUT_2_LABELS
+    assert {case["label_status"] for case in second} == {"approved"}
+
+
 def test_holdout_estimate_needs_no_provider(no_provider, capsys):
     code = asyncio.run(
         classify_only.main(

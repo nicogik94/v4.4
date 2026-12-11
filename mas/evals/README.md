@@ -132,6 +132,7 @@ control for the rules that came out of that work:
 
 - Same label protocol: `proposed` until the owner approves each label, then
   `approved` with `approved_on`; a label is never changed to agree with a prompt.
+  The owner approved all eight labels on 2026-12-11, before the set was measured.
 - They are measured **once**, after the rules are final, and their result is
   reported as it comes out. A miss is not answered with a rule change checked
   against these same cases: if the rules change again, a new holdout is needed.
