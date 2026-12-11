@@ -556,11 +556,11 @@ def build_system_prompt(phase: str, json_mode: bool = True, calibration_hint: st
 def build_classify_prompt(state: ProjectState) -> str:
     return f"""PHASE 0: Classify using Cynefin[#16], Bayes Factor, Requisite Variety[#30], OODA[#17], RPD[#12], Sensemaking[#13], DQ Frame, reference-class.
 
-Cynefin domain rules:
-- Simple: a clear operational choice with known cause/effect and an obvious best-practice response. Bounded ship/fix/delay decisions with a finite known defect set and clear quality gate are Simple unless safety, legal, or irreversible harm dominates.
-- Complicated: expert analysis can discover the answer through measurement, controls, validation, or technical review. Bounded pricing, channel, method-validation, market-entry, or offer-positioning choices with known alternatives and measurable criteria are Complicated even when they contain uncertainty.
-- Complex: nonlinear market, strategic, stakeholder, or adoption dynamics where the right move must be probed and learned. Do not choose Complex merely because a bounded optimization has uncertain outcomes.
-- Chaotic: an active disruption, sudden collapse, safety incident, or time-critical instability where the first move is stabilize, then sense/respond.
+Cynefin domain rules. The domain is set by the causal nature of the system the decision acts on, not by how the question is framed: a short, enumerated list of alternatives does not settle the domain. Check for Chaotic before the remaining domains: when its conditions hold, the domain is Chaotic whatever else is true.
+- Simple: cause and effect are clear and stable, and established practice gives the answer. A go/no-go or now/later call on a short, fully catalogued set of defects with a clear acceptance standard is Simple unless safety, legal exposure, or irreversible harm dominates.
+- Complicated: cause and effect are stable but not obvious; expert analysis can find the answer through measurement, controlled tests, or technical review before committing. This includes choices whose outcome follows from conditions that can be measured, such as how buyers or users respond in aggregate under terms that are stable, or the mere presence of competitors who are a fixed condition rather than agents expected to answer this particular decision. Uncertainty in an estimate does not by itself make a decision Complex.
+- Complex: the outcome turns on how specific agents that adapt will act, either in answer to what the decision-maker does or by reshaping on their own the terms the organization operates under, and the brief shows these agents, by name or through an action of theirs that is under way: a counterparty whose position shifts with ours, a platform or rule-setter changing the terms the organization operates under, a competitor whose action or expected answer is part of the situation, or several named groups whose reactions shape one another. Do not supply such agents when none appears in the brief: the purchase behavior of buyers, or competitors whose response the brief gives no reason to expect, are conditions to measure (Complicated). Also Complex when the system is new or nonlinear enough that no reliable reference exists and the right course is learned by acting and observing rather than by analysis. This holds even when the alternatives are enumerated: counting the alternatives does not make their consequences analyzable.
+- Chaotic: a loss or harm is under way and keeps accruing, and its cause is not yet understood, so the immediate priority is to stabilize (contain the damage or maintain the essential function) before diagnosing. A sharp, unexplained fall in a result the organization lives on, one that has not recovered, is such a loss. A gradual deterioration that can be analyzed before acting, or a deadline with no ongoing loss, is not Chaotic.
 - Confused: the brief is too short, nonsensical, or lacks a concrete decision. Classify as Confused and request clarification rather than inventing a workflow.
 
 Return `domain` as exactly one of: Simple, Complicated, Complex, Chaotic, Confused.
@@ -3314,13 +3314,17 @@ def _store_phase_output(state: ProjectState, phase: str, data: dict | list):
             if isinstance(data, list):
                 if len(data) == 1 and isinstance(data[0], dict):
                     data = data[0]
-            # Coerce explicit null on numeric/list fields to defaults so sparse
-            # LLM output (e.g. "bf": null, "dq": null) doesn't fail Pydantic.
+            # Sparse LLM output (a brief too thin to classify, for example) can
+            # carry explicit nulls for fields that do not apply, such as
+            # "bf": null, "dq": null or "variety_env": null. A null field takes
+            # its schema default instead of failing the phase. The domain is
+            # never defaulted: a null domain still fails validation.
             if isinstance(data, dict):
-                if data.get("bf") is None:
-                    data = {**data, "bf": 0.0}
-                if data.get("dq") is None:
-                    data = {**data, "dq": [0.0, 0.0, 0.0, 0.0]}
+                data = {
+                    key: value
+                    for key, value in data.items()
+                    if value is not None or key == "domain"
+                }
             state.classify = ClassifyOutput(**data)
         elif phase == "hypotheses":
             items = data if isinstance(data, list) else data.get("hypotheses", [])

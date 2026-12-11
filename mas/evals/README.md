@@ -84,6 +84,88 @@ python -m evals.run_evals --mock
 python -m evals.run_evals --report evals/out/
 ```
 
+### Classify-only stability check (`run_classify_only`)
+
+Runs only the classify phase, through `run_phase_node`, N times per case (5 by
+default), and reports per case how often the Cynefin domain matched. It is a
+measurement, not a gate. **By default it calls no provider**: it builds every
+prompt locally, prints the estimated cost and exits. `--spend` is required to
+call a provider, and `--max-usd` refuses to start when the worst case is
+higher.
+
+The estimate prints two figures. *Typical* is one call per run at the requested
+model. *Worst case* is a ceiling on what the code can bill, not a forecast: both
+`run_phase_node` attempts, every model the gateway may fall back to (from its
+own candidate list, filtered as the gateway filters it: only supported
+providers, today Anthropic alone, and only those with an API key), every
+gateway retry and every retry the provider SDK makes on its own, each answered
+at `max_tokens` and priced at that model's rate. A Haiku run can fall back to
+Sonnet, so the ceiling is far above the typical cost. If a model the gateway
+may call has no recorded price, the ceiling is unknown and `--spend` refuses.
+
+```bash
+python -m evals.run_classify_only                       # estimate only: golden cases, Haiku
+python -m evals.run_classify_only --model sonnet        # estimate only: Sonnet
+python -m evals.run_classify_only --repeats 5 --spend   # billable
+```
+
+Only the classify model is swapped (`haiku` = `claude-haiku-4-5-20251001`,
+`sonnet` = `claude-sonnet-4-6`); temperature and `max_tokens` stay as configured.
+Runs answered by a fallback model or by the response cache are recorded but
+excluded from the accuracy.
+
+### Classify holdout cases (`classify_holdout_cases.jsonl`)
+
+Eight classify-only control cases (K01–K08), separate from the golden set. They
+exist to detect overfitting of the classify prompt to the golden cases, so:
+
+- Their labels are fixed by the owner **before** any change to the classify
+  prompt. `label_status` is `proposed` until the owner approves a label, then
+  `approved` with an `approved_on` date. A label is never changed to agree with
+  a prompt. The owner approved all eight labels on 2026-12-10, before the
+  Cynefin domain rules of the classify prompt were rewritten.
+- They are not used to write or tune the classify prompt. They are only measured,
+  before and after a change, with
+  `python -m evals.run_classify_only --cases-file evals/classify_holdout_cases.jsonl`.
+- `label_rationale` states why each label follows from the causal nature of the
+  situation, including the boundary each case is meant to test.
+- The classify domain rules are written in general terms.
+  `tests/test_classify_domain_rules.py` fails if they share a distinctive word
+  with any golden or holdout brief; reword the rule rather than widen the
+  allowed list.
+
+### Second classify holdout (`classify_holdout_2_cases.jsonl`)
+
+K01–K08 were measured after each of several rule revisions in December 2026,
+so they no longer show overfitting reliably. H01–H08 replace them as the
+control for the rules that came out of that work:
+
+- Same label protocol: `proposed` until the owner approves each label, then
+  `approved` with `approved_on`; a label is never changed to agree with a prompt.
+  The owner approved all eight labels on 2026-12-11, before the set was measured.
+- They are measured **once**, after the rules are final, and their result is
+  reported as it comes out. A miss is not answered with a rule change checked
+  against these same cases: if the rules change again, a new holdout is needed.
+- They cover Simple and Confused as well as the Complex, Complicated and Chaotic
+  boundaries.
+
+### Saved case outputs and judge window (observational)
+
+With `--report`, the directory receives `summary.json` and, under `cases/`, the
+full output of every case that produced one (`cases/<case_id>.json`: the same
+object the deterministic checks and the judge were given). Shard artifacts carry
+their own `cases/`; aggregation copies the outputs of the shards it accepts into
+its report directory, so they travel with `eval-report-gate-a-anthropic-primary`.
+A missing output is printed, never an aggregation error.
+
+Each case in `summary.json` also carries `judge_window`: where every phase of the
+judge's view starts and ends inside the serialized judge input, and whether it is
+`full`, `partial` (the `JUDGE_INPUT_MAX_CHARS` cut falls inside it), `excluded`
+(the judge never sees it) or `absent` (not in the judge view). The offsets are
+exact, computed from the same compact view and bound the judge uses; they are
+not an estimate. Neither the saved outputs nor `judge_window` are read by
+`pass_fail()`, `passed`, `pass_rate` or `ok`, and the judge input is unchanged.
+
 ### Aggregate Diagnostics
 
 Shard aggregation classifies aggregate failures explicitly:
