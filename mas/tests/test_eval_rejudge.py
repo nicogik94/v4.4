@@ -233,3 +233,49 @@ def test_the_current_design_replays_the_holistic_judge_as_it_was(tmp_path, monke
     assert row["outcome"] == rejudge.OUTCOME_SCORED
     assert row["rejudge"]["judge_overall"] == 88
     assert summary["judge_max_tokens"] == 1000 and summary["formula"] is None
+
+
+def test_requirements_met_by_the_judge_are_exported_for_review(tmp_path, monkeypatch):
+    case = next(c for c in load_cases() if c["id"] == "G01")
+    built = eval_runner.build_judge_prompt(case, {
+        "classify": {"domain": case["expected_domain"]},
+        "strategy": {"executive_strategy": "Run control experiments first."},
+    })
+    fw1 = next(r for r in built.judged if r["id"] == "fw1")
+    body = {
+        "requirements": [
+            {
+                "id": r["id"],
+                "verdict": "present" if r["id"] == "fw1" else "absent",
+                "quote": "Run control experiments first." if r["id"] == "fw1" else "",
+            }
+            for r in built.judged
+        ],
+        "quality": {d: 3 for d in jv.QUALITY_DIMENSIONS},
+        "critical_failures": [],
+        "rationale": "r",
+    }
+    _paid(tmp_path, monkeypatch, text=json.dumps(body))
+    review = (tmp_path / "out-a" / "met_by_judge.md").read_text(encoding="utf-8")
+    assert "1 requirements." in review
+    assert (
+        f"| G01 | fw1 | framework | {fw1['term']} | contiguous | strategy | no | Run control experiments first. |"
+        in review
+    )
+
+
+def test_a_provider_failure_is_reported_as_such_and_not_scored(tmp_path, monkeypatch):
+    monkeypatch.setattr(llm_client, "ANTHROPIC_API_KEY", "test-key")
+
+    async def failing_call_llm(phase, system, prompt, config_override=None, *, project_id="", before_attempt=None):
+        return LLMResponse(text="", ok=False, error="Provider call failed: category=quota_exceeded", error_type="quota_exceeded")
+
+    monkeypatch.setattr(eval_runner, "call_llm", failing_call_llm)
+    monkeypatch.setattr(rejudge, "check_validity", lambda record: (False, "effective_model not observed (absent)"))
+    out = tmp_path / "out"
+    argv = ["--report", str(_report(tmp_path, ("G01",))), "--out", str(out), "--spend", "--max-usd", "1000"]
+    assert _run(argv) == 0
+    row = json.loads((out / "summary.json").read_text(encoding="utf-8"))["cases"][0]
+    assert row["outcome"] == rejudge.OUTCOME_PROVIDER_ERROR
+    assert row["rejudge"]["judge_overall"] is None
+    assert "quota_exceeded" in row["rejudge"]["judge_rationale"]

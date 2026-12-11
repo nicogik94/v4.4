@@ -427,9 +427,12 @@ async def judge_case_current(case: dict, output: dict, recorder, prompt: str) ->
 
 
 def outcome_of(verdicts: dict, valid: bool) -> str:
+    status = verdicts.get("status")
+    # No answer at all: a provider failure, whatever model would have answered.
+    if status == "provider_error":
+        return OUTCOME_PROVIDER_ERROR
     if not valid:
         return OUTCOME_INVALID_MODEL
-    status = verdicts.get("status")
     if status == "parse_error" and verdicts.get("stop_reason") == "max_tokens":
         return OUTCOME_CUT_AT_MAX_TOKENS
     return {
@@ -474,9 +477,10 @@ async def rejudge_item(item: Item, design: str = DESIGN_A) -> dict:
     outcome = outcome_of(judged.verdicts, valid)
     result.judge_verdicts = judged.verdicts
     result.provenance = {"judge": judge_record}
-    if outcome == OUTCOME_INVALID_MODEL:
-        # Not scored: it would not measure the judge model.
-        result.judge_overall, result.judge_rationale, result.passed = None, "", None
+    if outcome in (OUTCOME_INVALID_MODEL, OUTCOME_PROVIDER_ERROR):
+        # Not scored: no judgment by the judge model to measure.
+        result.judge_overall, result.passed = None, None
+        result.judge_rationale = judged.rationale if outcome == OUTCOME_PROVIDER_ERROR else ""
     else:
         result.judge_overall, result.judge_rationale = judged.score, judged.rationale
         result.passed = ev.pass_fail(result)
@@ -506,9 +510,9 @@ def _fmt(value) -> str:
 
 def table(rows: list[dict]) -> str:
     head = (
-        "| case | old score | old pass | new overall | Q | C | met/req | unverified | wrong section "
+        "| case | old score | old pass | new overall | Q | C | met/req | met literal/judge | unverified | wrong section "
         "| violations | disagreements | met w/o term | caps | new pass | outcome |\n"
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     )
     lines = [head]
     for row in rows:
@@ -530,6 +534,7 @@ def table(rows: list[dict]) -> str:
                     _fmt(verdicts.get("Q")),
                     _fmt(verdicts.get("C")),
                     met,
+                    f"{_fmt(counts.get('met_literal'))}/{_fmt(counts.get('met_judge'))}",
                     _fmt(counts.get("quotes_unverified")),
                     _fmt(counts.get("wrong_section")),
                     _fmt(counts.get("violations")),
@@ -542,6 +547,44 @@ def table(rows: list[dict]) -> str:
             ) + " |"
         )
     return "\n".join(lines)
+
+
+def _cell(text) -> str:
+    return str(text if text is not None else "").replace("|", "\\|").replace("\n", " ")
+
+
+def review_markdown(rows: list[dict]) -> str:
+    """Every requirement met on the judge's word (not by a literal match), for review."""
+    items = [
+        (row["case_id"], item)
+        for row in rows
+        for item in (row["rejudge"]["judge_verdicts"] or {}).get("requirements") or []
+        if item.get("status") == judge_verdicts.STATUS_MET
+        and item.get("origin") == judge_verdicts.ORIGIN_JUDGE
+    ]
+    lines = [
+        "# Requirements met by the judge (not by a literal match)",
+        "",
+        f"{len(items)} requirements. Each was counted as met because the judge said present",
+        "and its quote was found in what the judge received. Whether the quote really",
+        "shows the requirement is a judgment the code cannot check.",
+        "",
+        "| case | requirement | kind | term | quote found as | phase | term in quote | quote |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for case_id, item in items:
+        cells = (
+            case_id,
+            item["id"],
+            item["kind"],
+            item["term"],
+            item.get("quote_mode"),
+            ", ".join(item.get("quote_phases") or []),
+            "yes" if item.get("quote_contains_term") else "no",
+            item["quote"],
+        )
+        lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
+    return "\n".join(lines) + "\n"
 
 
 def default_out_dir() -> Path:
@@ -643,10 +686,13 @@ async def main(argv: Optional[list[str]] = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
     (out_dir / "table.md").write_text(table(rows) + "\n", encoding="utf-8")
+    if args.design == DESIGN_A:
+        (out_dir / "met_by_judge.md").write_text(review_markdown(rows), encoding="utf-8")
     print("\n" + table(rows))
     spent = summary["usd_actual"]
     print(f"\nActual cost: {'unknown' if spent is None else f'${spent:.2f}'}")
-    print(f"Written to {out_dir}/summary.json and table.md")
+    extra = " and met_by_judge.md" if args.design == DESIGN_A else ""
+    print(f"Written to {out_dir}/summary.json, table.md{extra}")
     return 0
 
 
