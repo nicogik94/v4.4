@@ -75,6 +75,9 @@ def test_adaptive_agents_make_a_decision_complex():
     ):
         assert agent in complex_rule
     assert "agents that adapt" in complex_rule
+    # An agent changing the terms counts even when it is not answering the
+    # decision-maker: the terms themselves are still moving.
+    assert "by reshaping on their own the terms the organization operates under" in complex_rule
 
 
 def test_complex_needs_agents_the_brief_shows():
@@ -88,7 +91,7 @@ def test_complex_needs_agents_the_brief_shows():
 def test_complicated_keeps_measurable_conditions_and_fixed_players():
     complicated_rule = domain_rules().split("- Complicated:")[1].split("- Complex:")[0]
 
-    assert "how buyers or users respond in aggregate" in complicated_rule
+    assert "how buyers or users respond in aggregate under terms that are stable" in complicated_rule
     assert "fixed condition rather than agents expected to answer" in complicated_rule
     assert "Uncertainty in an estimate does not by itself make a decision Complex" in complicated_rule
 
