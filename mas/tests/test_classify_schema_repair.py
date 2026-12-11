@@ -255,6 +255,41 @@ class TestClassifyPromptAndParser(unittest.TestCase):
         self.assertEqual(output.ooda.act, "five")
         self.assertEqual(output.ooda.freq, "weekly")
 
+    def test_store_phase_output_defaults_null_fields_of_a_sparse_classification(self):
+        state = make_state()
+        payload = {
+            **make_classify_payload(),
+            "domain": "Confused",
+            "variety_env": None,
+            "variety_sys": None,
+            "variety_decision": None,
+            "rpd_pattern": None,
+            "reference_class": None,
+            "maturity_assessment": None,
+            "spiral_depth": None,
+            "ooda": None,
+            "bf": None,
+            "dq": None,
+        }
+
+        _store_phase_output(state, "classify", payload)
+
+        self.assertEqual(state.classify.domain, "Confused")
+        for field in (
+            "variety_env", "variety_sys", "variety_decision", "rpd_pattern",
+            "reference_class", "maturity_assessment", "spiral_depth",
+        ):
+            self.assertEqual(getattr(state.classify, field), "")
+        self.assertEqual(state.classify.ooda.observe, "")
+        self.assertEqual(state.classify.bf, 0.0)
+        self.assertEqual(state.classify.dq, [0.0, 0.0, 0.0, 0.0])
+
+    def test_store_phase_output_never_defaults_a_null_domain(self):
+        state = make_state()
+        with self.assertRaises(Exception):
+            _store_phase_output(state, "classify", {**make_classify_payload(), "domain": None})
+        self.assertIsNone(state.classify)
+
     def test_store_phase_output_accepts_single_dict_wrapped_list(self):
         state = make_state()
         _store_phase_output(state, "classify", [make_classify_payload()])
@@ -279,6 +314,24 @@ class TestClassifySchemaRepair(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated.budget_consumed["llm_call_count"], 1)
         self.assertEqual(updated.budget_consumed["total_tokens"], 18)
         self.assertAlmostEqual(updated.budget_consumed["total_cost_usd"], 0.02, places=6)
+
+    async def test_sparse_confused_output_with_nulls_completes_without_retry(self):
+        payload = {
+            **make_classify_payload(),
+            "domain": "Confused",
+            "variety_env": None,
+            "variety_sys": None,
+            "variety_decision": None,
+        }
+        response = make_response(json.dumps(payload), 10, 6, 0.01)
+        with patch("orchestrator.call_llm", new=AsyncMock(return_value=response)) as call_llm_mock:
+            with patch("priors.get_prior_hint", new=AsyncMock(return_value="")):
+                updated = await run_phase_node(self.state, "classify")
+
+        self.assertEqual(call_llm_mock.await_count, 1)
+        self.assertEqual(updated.phase_status["classify"], PhaseStatus.COMPLETED)
+        self.assertEqual(updated.classify.domain, "Confused")
+        self.assertNotIn("classify", updated.phase_failure_details)
 
     async def test_list_response_triggers_repair_retry_and_succeeds(self):
         first = make_response(json.dumps(["wrong", "shape"]), 12, 4, 0.01)

@@ -11,6 +11,12 @@ Usage:
     python -m evals.run_evals --shard-index 0 --shard-count 4
     python -m evals.run_evals --aggregate /tmp/eval-shard-*
     python -m evals.run_evals --report evals/out/  # save per-case JSON
+
+With --report, the directory receives summary.json and, under cases/, the full
+output of every case that produced one (cases/<case_id>.json). Aggregation copies
+the case outputs of the shards it accepts into its own report directory, so they
+travel with the aggregate artifact. Neither the saved outputs nor the per-case
+judge_window entry are read by pass_fail() or by the summary's pass/fail fields.
 """
 import sys
 import json
@@ -38,6 +44,7 @@ from provider_telemetry import (
     response_shape_scope,
     telemetry_scope,
 )
+from evals import judge_window as judge_window_view
 from evals import provenance
 from evals import release_gates
 from config import ModelConfig, Provider
@@ -187,6 +194,9 @@ class CaseResult:
     errors: list[str] = field(default_factory=list)
     # Observational only. Never read by pass_fail(); see evals.provenance.
     provenance: dict = field(default_factory=dict)
+    # Observational only. Never read by pass_fail(): which phases of the
+    # judge's view fit inside JUDGE_INPUT_MAX_CHARS. See evals.judge_window.
+    judge_window: dict = field(default_factory=dict)
 
 
 def load_cases(subset: Optional[set[str]] = None) -> list[dict]:
@@ -265,6 +275,127 @@ def summarize_results(
 def write_summary(out_dir: Path, summary: dict) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str))
+
+
+# ═══════════ saved case outputs and judge window (observational) ═══════════
+#
+# Neither of these decides anything. The saved output is the same object the
+# deterministic checks and the judge were given; the judge window re-derives,
+# from the unchanged compact view and bound, what the judge could see. A failure
+# in either is logged and swallowed: a case is never lost because its evidence
+# could not be written.
+
+CASE_OUTPUTS_DIRNAME = "cases"
+
+
+def case_output_path(report_dir: Path, case_id: str) -> Path:
+    safe_id = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(case_id))
+    return Path(report_dir) / CASE_OUTPUTS_DIRNAME / f"{safe_id or '_'}.json"
+
+
+def write_case_output(report_dir: Path, case_id: str, output: dict) -> Optional[Path]:
+    """Write one case's full output. Returns the path, or None if it could not be written."""
+    try:
+        path = case_output_path(report_dir, case_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(output, indent=2, default=str), encoding="utf-8")
+        return path
+    except Exception as exc:  # noqa: BLE001 - evidence never breaks a case
+        print(f"     WARNING: could not write output for {case_id}: {exc}")
+        return None
+
+
+def discard_case_output(report_dir: Path, case_id: str) -> None:
+    """Remove a case's saved output left in this directory by an earlier run.
+
+    Called before the case runs (and before an aggregate collects it), so a case
+    that fails before producing output leaves no file behind, rather than an
+    earlier run's output to be taken as its evidence.
+    """
+    try:
+        case_output_path(report_dir, case_id).unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001 - evidence never breaks a case
+        print(f"     WARNING: could not remove an earlier output for {case_id}: {exc}")
+
+
+def build_judge_window(output: dict) -> dict:
+    """Which phases of the judge's view fit in JUDGE_INPUT_MAX_CHARS. Never raises."""
+    try:
+        return judge_window_view.describe_judge_window(
+            _compact_output_for_judge(output),
+            max_chars=JUDGE_INPUT_MAX_CHARS,
+            expected_phases=REAL_CASE_PHASES,
+        )
+    except Exception as exc:  # noqa: BLE001 - evidence never breaks a case
+        return {
+            "schema_version": judge_window_view.SCHEMA_VERSION,
+            "status": judge_window_view.STATUS_UNAVAILABLE,
+            "reason": f"error: {type(exc).__name__}",
+        }
+
+
+def collect_case_outputs(
+    report_dirs: list[str],
+    out_dir: Path,
+    *,
+    case_ids: list[str],
+    expect_gate: str | None = None,
+) -> dict:
+    """Copy the saved output of each aggregated case into ``out_dir/cases``.
+
+    Mirrors what aggregate_summaries() accepts: a shard whose recorded gate
+    differs from ``expect_gate`` contributes nothing, and the first shard that
+    reports a case is the one whose output is kept. A missing output is reported,
+    never an aggregation error: it does not change the summary or the exit code.
+
+    Reads each shard's own summary.json, so it must run before the aggregate
+    summary is written: ``out_dir`` may be one of the shard directories. A file
+    already in ``out_dir`` is kept only when it is that shard's own output for a
+    case it reports; any other is removed first, so an earlier run's output
+    cannot stand in for a case whose shard saved none this time.
+    """
+    expected_gate = release_gates.normalize_gate(expect_gate) if expect_gate is not None else None
+    out_resolved = Path(out_dir).resolve()
+    wanted = set(case_ids)
+    claimed: set[str] = set()
+    copied: list[str] = []
+    for report_dir in report_dirs:
+        try:
+            data = json.loads((Path(report_dir) / "summary.json").read_text())
+        except Exception:  # noqa: BLE001 - aggregate_summaries reports this
+            continue
+        if expected_gate is not None and (
+            release_gates.normalize_gate(data.get("provider_gate")) != expected_gate
+        ):
+            continue
+        for case_data in data.get("cases", []):
+            case_id = str(case_data.get("case_id", ""))
+            if case_id not in wanted or case_id in claimed:
+                continue
+            claimed.add(case_id)
+            source = case_output_path(Path(report_dir), case_id)
+            if Path(report_dir).resolve() == out_resolved:
+                # This shard's own output, already where it belongs.
+                if source.is_file():
+                    copied.append(case_id)
+                continue
+            discard_case_output(out_dir, case_id)
+            if not source.is_file():
+                continue
+            try:
+                target = case_output_path(out_dir, case_id)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(source.read_bytes())
+                copied.append(case_id)
+            except Exception as exc:  # noqa: BLE001 - evidence never breaks a summary
+                print(f"WARNING: could not copy output for {case_id}: {exc}")
+    for case_id in case_ids:
+        if case_id not in claimed:
+            discard_case_output(out_dir, case_id)
+    return {
+        "copied": [case_id for case_id in case_ids if case_id in copied],
+        "missing": [case_id for case_id in case_ids if case_id not in copied],
+    }
 
 
 def _case_result_from_dict(data: dict) -> CaseResult:
@@ -1021,8 +1152,22 @@ async def main():
         )
         if args.report:
             out_dir = Path(args.report)
+            # Collected first: it reads the shards' summaries, and out_dir may
+            # be one of the shards, whose summary write_summary replaces.
+            collected = collect_case_outputs(
+                args.aggregate,
+                out_dir,
+                case_ids=summary.get("case_ids", []),
+                expect_gate=args.expect_gate,
+            )
             write_summary(out_dir, summary)
             print(f"Report written to {out_dir}/summary.json")
+            print(
+                f"Case outputs collected into {out_dir}/{CASE_OUTPUTS_DIRNAME}/: "
+                f"{len(collected['copied'])}/{len(summary.get('case_ids', []))}"
+            )
+            if collected["missing"]:
+                print(f"Case outputs not found: {', '.join(collected['missing'])}")
         if not summary["ok"]:
             if summary.get("aggregation_errors"):
                 print("FAIL: aggregate report is incomplete or invalid")
@@ -1053,9 +1198,12 @@ async def main():
         shard_label = f" shard {args.shard_index}/{args.shard_count}"
     print(f"Running {len(cases)} cases ({mode.upper()}{shard_label})")
 
+    report_dir = Path(args.report) if args.report else None
     results = []
     for case in cases:
         print(f"  [{case['id']}] {case['brief'][:60]}...")
+        if report_dir is not None:
+            discard_case_output(report_dir, case["id"])
         try:
             recorder = None
             if args.mock:
@@ -1064,7 +1212,10 @@ async def main():
                 recorder = new_provenance_recorder(case["id"])
                 state = await run_case_real(case, recorder)
                 output = state.model_dump(mode="json")
+            if report_dir is not None:
+                write_case_output(report_dir, case["id"], output)
             r = score_deterministic(case, output)
+            r.judge_window = build_judge_window(output)
             if not args.mock:
                 r.judge_overall, r.judge_rationale = await judge_case(
                     case, output, recorder
@@ -1080,6 +1231,7 @@ async def main():
             results.append(r)
             status = "✓" if r.passed else "✗"
             print(f"     {status} judge={r.judge_overall} domain={r.domain_match} fw={r.frameworks_covered:.2f}")
+            print(f"     judge window: {judge_window_view.format_judge_window(r.judge_window)}")
         except Exception as e:
             r = CaseResult(case_id=case["id"], errors=[str(e)])
             results.append(r)
