@@ -812,6 +812,65 @@ class JudgeProvenanceTests(unittest.TestCase):
         self.assertFalse(record["input_truncated"])
         self.assertLess(record["input_chars_post_truncation"], JUDGE_INPUT_MAX_CHARS)
 
+    @staticmethod
+    def _sent_output(serialized_slice):
+        # The output section of JUDGE_PROMPT_TEMPLATE, delimited on both sides,
+        # so a match proves the judge got exactly this slice: no more, no less.
+        return "ACTUAL OUTPUT (JSON):\n" + serialized_slice + "\n\nScore the output"
+
+    def test_a_full_size_case_reaches_the_judge_whole(self):
+        # Every phase at the largest size measured in Gate A run 48824788635,
+        # so this view is larger than any real case of that run.
+        sizes = {
+            "classify": 4_711,
+            "hypotheses": 16_781,
+            "gauntlet": 11_459,
+            "audit": 18_009,
+            "strategy": 13_355,
+        }
+        output = {phase: {"text": "x" * size} for phase, size in sizes.items()}
+        serialized = json.dumps(eval_runner._compact_output_for_judge(output), default=str)
+        recorder = _recorder()
+
+        _, captured = self._judge_with_output(output, recorder=recorder)
+        record = recorder.judge_record
+
+        self.assertTrue(self._sent_output(serialized) in captured["prompt"])
+        self.assertEqual(record["input_chars_pre_truncation"], len(serialized))
+        self.assertEqual(record["input_chars_post_truncation"], len(serialized))
+        self.assertFalse(record["input_truncated"])
+
+    def test_an_output_over_the_bound_is_cut_at_the_tail_as_window_and_ledger_say(self):
+        output = {
+            "classify": {"domain": "Complicated"},
+            "hypotheses": [{"id": "H1", "text": "h" * JUDGE_INPUT_MAX_CHARS}],
+            "strategy": {"executive_strategy": "STRATEGY-BEYOND-THE-BOUND"},
+        }
+        serialized = json.dumps(eval_runner._compact_output_for_judge(output), default=str)
+        window = eval_runner.build_judge_window(output)
+        recorder = _recorder()
+
+        _, captured = self._judge_with_output(output, recorder=recorder)
+        record = recorder.judge_record
+
+        # The judge gets exactly the first JUDGE_INPUT_MAX_CHARS characters.
+        self.assertGreater(len(serialized), JUDGE_INPUT_MAX_CHARS)
+        self.assertTrue(
+            self._sent_output(serialized[:JUDGE_INPUT_MAX_CHARS]) in captured["prompt"]
+        )
+        self.assertNotIn("STRATEGY-BEYOND-THE-BOUND", captured["prompt"])
+        # The judge window describes that same cut...
+        self.assertTrue(window["truncated"])
+        self.assertEqual(window["cut_in_phase"], "hypotheses")
+        self.assertEqual(window["fully_visible_phases"], ["classify"])
+        self.assertEqual(window["excluded_phases"], ["strategy"])
+        # ...and agrees with the judge's provenance record on what was sent.
+        self.assertTrue(record["input_truncated"])
+        self.assertEqual(record["input_chars_pre_truncation"], len(serialized))
+        self.assertEqual(record["input_chars_post_truncation"], JUDGE_INPUT_MAX_CHARS)
+        self.assertEqual(window["pre_truncation_chars"], record["input_chars_pre_truncation"])
+        self.assertEqual(window["post_truncation_chars"], record["input_chars_post_truncation"])
+
     def test_the_judge_configuration_itself_is_observed_and_unchanged(self):
         recorder = _recorder()
         _, captured = self._judge_with_output(

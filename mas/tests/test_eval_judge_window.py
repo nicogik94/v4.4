@@ -1,6 +1,6 @@
 """Saved case outputs and the judge window are observational.
 
-They must describe exactly what the unchanged judge input contains, and they
+They must describe exactly what the judge input contains, and they
 must never change a case's verdict or the summary's pass/fail fields.
 """
 import asyncio
@@ -53,6 +53,29 @@ def _judge_slice(output: dict) -> str:
 # A phase that alone overflows the judge's bound, whatever the bound is set to.
 # Sized from the bound so the tests below keep exercising a real cut if it moves.
 OVERFLOWING_PHASE_CHARS = JUDGE_INPUT_MAX_CHARS + 4_000
+
+# The largest size of each phase in Gate A run 48824788635 (the eleven cases
+# that ran every phase). Together they make a view larger than any real case.
+GATE_A_LARGEST_PHASE_CHARS = {
+    "classify": 4_711,
+    "hypotheses": 16_781,
+    "gauntlet": 11_459,
+    "audit": 18_009,
+    "strategy": 13_355,
+}
+
+
+def test_a_full_size_case_is_seen_whole():
+    output = _output(GATE_A_LARGEST_PHASE_CHARS)
+
+    window = build_judge_window(output)
+
+    assert window["truncated"] is False
+    assert window["cut_in_phase"] is None
+    assert window["fully_visible_phases"] == list(REAL_CASE_PHASES)
+    assert window["partially_visible_phases"] == window["excluded_phases"] == []
+    assert window["post_truncation_chars"] == window["pre_truncation_chars"]
+    assert _judge_slice(output) == json.dumps(_compact_output_for_judge(output), default=str)
 
 
 def test_offsets_match_the_real_serialization():
