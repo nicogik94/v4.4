@@ -353,3 +353,37 @@ def test_rescore_never_spends(tmp_path, monkeypatch, capsys):
     argv = ["--report", str(report), "--rescore", str(tmp_path), "--spend", "--max-usd", "1000"]
     assert _run(argv) == 2
     assert "--rescore calls nothing" in capsys.readouterr().out
+
+
+def test_each_paid_row_saves_the_hash_of_the_prompt_sent(tmp_path, monkeypatch):
+    report, prior = _prior_run(tmp_path, monkeypatch)
+    row = json.loads((prior / "summary.json").read_text(encoding="utf-8"))["cases"][0]
+    case = next(c for c in load_cases() if c["id"] == "G01")
+    output = json.loads(eval_runner.case_output_path(report, "G01").read_text(encoding="utf-8"))
+    sent = eval_runner.build_judge_prompt(case, output).prompt
+    assert row["prompt_sha256"] == rejudge.prompt_sha256(sent)
+
+
+@pytest.mark.parametrize(
+    "saved_hash, reason",
+    [
+        ("0" * 64, "the saved response answered a different prompt"),
+        (None, "the saved row has no prompt hash"),
+    ],
+)
+def test_rescore_refuses_a_response_to_another_prompt(tmp_path, monkeypatch, saved_hash, reason):
+    report, prior = _prior_run(tmp_path, monkeypatch)
+    summary = json.loads((prior / "summary.json").read_text(encoding="utf-8"))
+    if saved_hash is None:
+        del summary["cases"][0]["prompt_sha256"]
+    else:
+        summary["cases"][0]["prompt_sha256"] = saved_hash
+    (prior / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    _no_calls(monkeypatch)
+    out = tmp_path / "rescored"
+
+    assert _run(["--report", str(report), "--rescore", str(prior), "--out", str(out)]) == 0
+
+    rescored = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert rescored["cases"] == []
+    assert rescored["needs_call"] == [{"case_id": "G01", "reason": reason}]

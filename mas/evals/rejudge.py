@@ -58,6 +58,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
+import hashlib
 import json
 import math
 import sys
@@ -502,6 +503,7 @@ async def rejudge_item(item: Item, design: str = DESIGN_A) -> dict:
             "judge_rationale": item.original.get("judge_rationale"),
             "passed": item.original.get("passed"),
         },
+        "prompt_sha256": prompt_sha256(prompt_for(item, design)),
         "deterministic_differences": compare_deterministic(item.original, result),
         "usd": actual_usd(judged.verdicts),
         "rejudge": dataclasses.asdict(result),
@@ -595,6 +597,11 @@ def review_markdown(rows: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def prompt_sha256(prompt: str) -> str:
+    """The hash of the prompt sent to the judge, saved with each row for --rescore."""
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
 def load_prior_rows(dirs: list[str]) -> dict[str, tuple[str, dict]]:
     """The scored --design a rows of earlier rejudge runs, by case (a later directory wins)."""
     rows: dict[str, tuple[str, dict]] = {}
@@ -613,6 +620,13 @@ def rescore_item(item: Item, source: str, prior: dict) -> tuple[Optional[dict], 
 
     Returns (row, "") or (None, why the case needs a new judge call).
     """
+    # A saved response answers the prompt it was given: rescore it only if the
+    # current rules build the same prompt for this output.
+    saved_hash = prior.get("prompt_sha256")
+    if not saved_hash:
+        return None, "the saved row has no prompt hash"
+    if saved_hash != prompt_sha256(item.built.prompt):
+        return None, "the saved response answered a different prompt"
     saved = prior["rejudge"]["judge_verdicts"]
     raw = saved.get("raw_response") or ""
     try:
@@ -653,6 +667,7 @@ def rescore_item(item: Item, source: str, prior: dict) -> tuple[Optional[dict], 
         "outcome": outcome,
         "invalid_reason": "",
         "rescored_from": source,
+        "prompt_sha256": saved_hash,
         "original": prior["original"],
         "deterministic_differences": compare_deterministic(item.original, result),
         "usd": 0.0,
