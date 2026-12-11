@@ -164,7 +164,18 @@ judge's view starts and ends inside the serialized judge input, and whether it i
 (the judge never sees it) or `absent` (not in the judge view). The offsets are
 exact, computed from the same compact view and bound the judge uses; they are
 not an estimate. Neither the saved outputs nor `judge_window` are read by
-`pass_fail()`, `passed`, `pass_rate` or `ok`, and the judge input is unchanged.
+`pass_fail()`, `passed`, `pass_rate` or `ok`.
+
+**What the judge sees.** The judge receives the whole compact view (`classify`,
+`hypotheses`, `gauntlet`, `audit`, `strategy` and `ingestion_metadata`),
+serialized and bounded by `JUDGE_INPUT_MAX_CHARS` = 200 000 characters. The
+bound used to be 16 000: in Gate A run 48824788635 the views measured 38 979 to
+59 945 characters, so in 11 of 12 cases the judge saw `classify` and part of
+`hypotheses` and never `audit` or `strategy`. Judge scores from before and after
+that change are not comparable. An output that ever exceeds the bound is cut at
+the tail, and `judge_window.truncated` and the judge provenance record's
+`input_truncated` say so. The nightly batch runner (`run_evals_batch.py`) builds
+its own judge input and is not affected by this bound.
 
 ### Aggregate Diagnostics
 

@@ -52,10 +52,19 @@ from config import ModelConfig, Provider
 PASS_THRESHOLD = 0.75  # fail CI if <75% of cases pass
 JUDGE_MODEL = "claude-sonnet-4-6"
 JUDGE_SYSTEM_PROMPT = "You are a harsh but fair evaluator. Return only JSON."
-# Unchanged bound on the judge's serialized view of a case. Named so the
-# provenance ledger can record how many characters were dropped by it without
-# anyone having to re-derive the number from a slice expression.
-JUDGE_INPUT_MAX_CHARS = 16000
+# Bound on the judge's serialized view of a case. Named so the provenance ledger
+# and the judge window can record how many characters it dropped without anyone
+# having to re-derive the number from a slice expression.
+#
+# It was 16000. In Gate A run 48824788635 the full compact view measured 38 979
+# to 59 945 characters for the eleven cases that run every phase, so the judge
+# saw classify, part of hypotheses and at most 41% of gauntlet, and never audit
+# or strategy, which hold most of what the rubric asks about. 200000 leaves
+# about 3x headroom over the largest case: today nothing is cut. An output that
+# ever exceeds it is still cut at the tail, and that cut is recorded in
+# judge_window (`truncated`, `cut_in_phase`) and in the judge's provenance
+# record (`input_truncated`).
+JUDGE_INPUT_MAX_CHARS = 200000
 # The phases a real eval case runs, in order. Previously a local list; named so
 # the provenance ledger walks exactly the phases the harness executed.
 REAL_CASE_PHASES = ("classify", "hypotheses", "gauntlet", "audit", "strategy")
@@ -281,7 +290,7 @@ def write_summary(out_dir: Path, summary: dict) -> None:
 #
 # Neither of these decides anything. The saved output is the same object the
 # deterministic checks and the judge were given; the judge window re-derives,
-# from the unchanged compact view and bound, what the judge could see. A failure
+# from the same compact view and bound the judge uses, what it could see. A failure
 # in either is logged and swallowed: a case is never lost because its evidence
 # could not be written.
 
@@ -1009,9 +1018,10 @@ Return JSON only: {{"score": 0-100, "rationale": "2-3 sentences", "critical_fail
 
 
 async def judge_case(case: dict, output: dict, recorder=None) -> tuple[int, str]:
-    # Serialized once so the ledger can record how many characters the unchanged
-    # 16000-character bound dropped. The bound, the slice and the judge's model,
-    # provider, token cap, temperature, system prompt and rubric are untouched.
+    # Serialized once so the ledger can record how many characters
+    # JUDGE_INPUT_MAX_CHARS dropped (none, for outputs of today's size). The
+    # judge's model, provider, token cap, temperature, system prompt and rubric
+    # are untouched.
     serialized_output = json.dumps(_compact_output_for_judge(output), default=str)
     judge_input = serialized_output[:JUDGE_INPUT_MAX_CHARS]
     prompt = JUDGE_PROMPT_TEMPLATE.format(
