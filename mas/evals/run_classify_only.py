@@ -57,6 +57,7 @@ from evals.run_evals import (  # noqa: E402
     _case_data_payload,
     telemetry_scope,
 )
+from runtime import provider_gateway  # noqa: E402
 from runtime.provider_gateway import select_model_candidates, select_model_config  # noqa: E402
 from state import PhaseStatus, ProjectState  # noqa: E402
 
@@ -185,18 +186,25 @@ def gateway_candidates(model: str) -> tuple[list, list]:
     """The models the gateway may call for one classify request, and those it skips.
 
     Taken from the gateway's own candidate list, with the requested model swapped
-    in, and filtered as the gateway filters it: a candidate whose provider has no
-    API key is skipped. The Anthropic provider is counted even without a key,
-    because --spend refuses to start without one anyway.
+    in, and filtered as the gateway filters it: DefaultProviderGateway.call keeps
+    only candidates of a supported provider (V7_SUPPORTED_PROVIDERS, read here
+    from the same module so the two cannot drift), and a candidate whose provider
+    has no API key is skipped. The Anthropic provider is counted even without a
+    key, because --spend refuses to start without one anyway.
     """
     available = {
         Provider.ANTHROPIC: True,
         Provider.OPENAI: bool(llm_client.OPENAI_API_KEY),
     }
+    supported = provider_gateway.V7_SUPPORTED_PROVIDERS
     with classify_model(model):
         candidates = [config for config, _ in select_model_candidates(PHASE)]
-    tried = [config for config in candidates if available.get(config.provider, False)]
-    skipped = [config for config in candidates if not available.get(config.provider, False)]
+
+    def called(config) -> bool:
+        return config.provider in supported and available.get(config.provider, False)
+
+    tried = [config for config in candidates if called(config)]
+    skipped = [config for config in candidates if not called(config)]
     return tried, skipped
 
 
@@ -451,7 +459,7 @@ def print_estimate(estimate: dict, *, case_files: list[str]) -> None:
     if worst["skipped_models"]:
         print(
             f"  not counted:  {', '.join(worst['skipped_models'])} "
-            "(the gateway skips a provider that has no API key)"
+            "(the gateway never calls them: unsupported provider or no API key)"
         )
 
 
@@ -526,8 +534,7 @@ async def main(argv: Optional[list[str]] = None) -> int:
         print(
             "\nREFUSED: the worst case cannot be bounded: no price is recorded for "
             f"{', '.join(estimate['worst_case']['unpriced_models'])}, which the gateway may call "
-            "as a fallback. Unset that provider's API key for this run, or record its price. "
-            "No provider was called."
+            "as a fallback. Record its price before spending. No provider was called."
         )
         return 2
     if args.max_usd is not None and estimate["worst_case"]["usd"] > args.max_usd:

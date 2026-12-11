@@ -96,13 +96,12 @@ higher.
 The estimate prints two figures. *Typical* is one call per run at the requested
 model. *Worst case* is a ceiling on what the code can bill, not a forecast: both
 `run_phase_node` attempts, every model the gateway may fall back to (from its
-own candidate list, skipping providers with no API key, as the gateway does),
-every gateway retry and every retry the provider SDK makes on its own, each
-answered at `max_tokens` and priced at that model's rate. A Haiku run can fall
-back to Sonnet, so the ceiling is far above the typical cost. If a model the
-gateway may call has no recorded price (an OpenAI fallback when
-`OPENAI_API_KEY` is set), the ceiling is unknown and `--spend` refuses; unset
-that key for the run.
+own candidate list, filtered as the gateway filters it: only supported
+providers, today Anthropic alone, and only those with an API key), every
+gateway retry and every retry the provider SDK makes on its own, each answered
+at `max_tokens` and priced at that model's rate. A Haiku run can fall back to
+Sonnet, so the ceiling is far above the typical cost. If a model the gateway
+may call has no recorded price, the ceiling is unknown and `--spend` refuses.
 
 ```bash
 python -m evals.run_classify_only                       # estimate only: golden cases, Haiku

@@ -115,8 +115,32 @@ def test_worst_case_assumptions_match_the_gateway_llm_client_builds():
     assert gateway._max_retries == classify_only.GATEWAY_TRIES_PER_CANDIDATE
 
 
-def test_worst_case_is_unknown_when_a_fallback_has_no_price(monkeypatch):
+def _support_openai(monkeypatch):
+    """A gateway that would also call OpenAI, whose models have no recorded price."""
+    monkeypatch.setattr(
+        classify_only.provider_gateway,
+        "V7_SUPPORTED_PROVIDERS",
+        frozenset({classify_only.Provider.ANTHROPIC, classify_only.Provider.OPENAI}),
+    )
     monkeypatch.setattr(classify_only.llm_client, "OPENAI_API_KEY", "sk-test")
+
+
+def test_an_openai_key_alone_does_not_change_the_worst_case(monkeypatch):
+    """The gateway calls only supported providers, so an OpenAI key adds no candidate."""
+    monkeypatch.setattr(classify_only, "classify_prompt_chars", lambda case: 3_000)
+    without_key = classify_only.estimate_cost(CASES, "claude-haiku-4-5-20251001", 1)["worst_case"]
+    monkeypatch.setattr(classify_only.llm_client, "OPENAI_API_KEY", "sk-test")
+
+    with_key = classify_only.estimate_cost(CASES, "claude-haiku-4-5-20251001", 1)["worst_case"]
+
+    assert classify_only.Provider.OPENAI not in classify_only.provider_gateway.V7_SUPPORTED_PROVIDERS
+    assert with_key == without_key
+    assert with_key["usd"] is not None
+    assert with_key["skipped_models"] == ["openai/gpt-5-mini", "openai/gpt-5"]
+
+
+def test_worst_case_is_unknown_when_a_fallback_has_no_price(monkeypatch):
+    _support_openai(monkeypatch)
     monkeypatch.setattr(classify_only, "classify_prompt_chars", lambda case: 3_000)
 
     worst = classify_only.estimate_cost(CASES, "claude-haiku-4-5-20251001", 1)["worst_case"]
@@ -127,7 +151,7 @@ def test_worst_case_is_unknown_when_a_fallback_has_no_price(monkeypatch):
 
 
 def test_spend_refuses_when_the_worst_case_cannot_be_bounded(no_provider, monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(classify_only.llm_client, "OPENAI_API_KEY", "sk-test")
+    _support_openai(monkeypatch)
     monkeypatch.setattr(classify_only, "preflight_problems", _fail)
     cases = _write_cases(tmp_path / "c.jsonl", CASES)
 
