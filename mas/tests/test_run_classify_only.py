@@ -162,7 +162,7 @@ def test_spend_measures_accuracy_and_excludes_untrustworthy_runs(monkeypatch, tm
         repeat = int(state.project_id.rsplit("-r", 1)[1])
         domain, other_model, cache_hit = answers[(case_id, repeat)]
         calls.append((case_id, repeat, MODEL_ROUTING["classify"].model))
-        state.classify = ClassifyOutput(domain=domain)
+        state.classify = ClassifyOutput(domain=domain, justification=f"reads as {domain}")
         state.phase_status[phase] = PhaseStatus.COMPLETED
         state.policy_audit_log.append(
             {
@@ -198,6 +198,9 @@ def test_spend_measures_accuracy_and_excludes_untrustworthy_runs(monkeypatch, tm
     assert by_case["T2"]["statuses"] == {"model_mismatch": 1, "cache_hit": 1, "ok": 1}
     assert written["summary"]["cases_unstable"] == ["T1"]
     assert written["summary"]["accuracy"] == pytest.approx(3 / 4)
+    miss = next(run for run in written["runs"] if run["status"] == "ok" and not run["match"])
+    assert miss["justification"] == f"reads as {miss['domain']}"
+    assert "model said: reads as" in classify_only.describe_run(miss)
     assert written["summary"]["input_tokens"] == 6_000
     assert "overall accuracy 75.0%" in capsys.readouterr().out
 

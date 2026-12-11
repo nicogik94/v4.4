@@ -247,6 +247,7 @@ async def run_once(case: dict, model: str, repeat: int) -> dict:
     ]
     final_models = [route.get("final_model", "") for route in routes]
     domain = state.classify.domain if state.classify is not None else ""
+    justification = state.classify.justification if state.classify is not None else ""
     phase_status = state.phase_status.get(PHASE)
     diagnostic = (state.phase_failure_details or {}).get(PHASE)
     failure = f"{diagnostic.category}: {diagnostic.message}" if diagnostic is not None else ""
@@ -269,6 +270,7 @@ async def run_once(case: dict, model: str, repeat: int) -> dict:
         "expected_domain": case["expected_domain"],
         "domain": domain,
         "match": domain == case["expected_domain"],
+        "justification": justification,
         "status": status,
         "attempts": len(routes),
         "final_models": final_models,
@@ -287,6 +289,8 @@ def describe_run(run: dict) -> str:
     if run["status"] == STATUS_ERROR:
         reason = run.get("exception") or run.get("failure") or f"phase status {run.get('phase_status') or 'unknown'}"
         line += f"  ({reason[:300]}; attempts={run['attempts']}, stop={run['stop_reasons']})"
+    elif not run.get("match"):
+        line += f"  (expected {run['expected_domain']}; model said: {(run.get('justification') or '-')[:300]})"
     return line
 
 
