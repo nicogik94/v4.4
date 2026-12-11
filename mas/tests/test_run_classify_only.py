@@ -5,7 +5,7 @@ import pytest
 
 import evals.run_classify_only as classify_only
 from config import MODEL_ROUTING, ModelConfig
-from state import ClassifyOutput, PhaseStatus
+from state import ClassifyOutput, PhaseFailureDiagnostic, PhaseStatus
 
 
 def _fail(*args, **kwargs):
@@ -216,6 +216,25 @@ def test_a_crashing_run_is_recorded_not_fatal(monkeypatch):
 
 HOLDOUT_PATH = classify_only.EVAL_CASES_PATH.parent / "classify_holdout_cases.jsonl"
 CYNEFIN_DOMAINS = {"Simple", "Complicated", "Complex", "Chaotic", "Confused"}
+
+
+def test_a_failed_phase_records_its_diagnostic(monkeypatch):
+    async def fail(state, phase):
+        state.phase_status[phase] = classify_only.PhaseStatus.FAILED
+        state.phase_failure_details[phase] = PhaseFailureDiagnostic(
+            phase=phase, category="parse_error", message="no JSON object in the response"
+        )
+        return state
+
+    monkeypatch.setattr(classify_only.orchestrator, "run_phase_node", fail)
+    case = {"id": "T9", "brief": "hi", "expected_domain": "Confused"}
+
+    run = asyncio.run(classify_only.run_once(case, classify_only.MODEL_PRESETS["haiku"], 1))
+
+    assert run["status"] == classify_only.STATUS_ERROR
+    assert run["phase_status"] == classify_only.PhaseStatus.FAILED.value
+    assert run["failure"] == "parse_error: no JSON object in the response"
+    assert "parse_error: no JSON object in the response" in classify_only.describe_run(run)
 
 
 def test_holdout_cases_are_well_formed_and_separate_from_golden():

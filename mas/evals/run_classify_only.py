@@ -247,6 +247,9 @@ async def run_once(case: dict, model: str, repeat: int) -> dict:
     ]
     final_models = [route.get("final_model", "") for route in routes]
     domain = state.classify.domain if state.classify is not None else ""
+    phase_status = state.phase_status.get(PHASE)
+    diagnostic = (state.phase_failure_details or {}).get(PHASE)
+    failure = f"{diagnostic.category}: {diagnostic.message}" if diagnostic is not None else ""
     completed = (
         not exception
         and state.phase_status.get(PHASE) == PhaseStatus.COMPLETED
@@ -272,8 +275,19 @@ async def run_once(case: dict, model: str, repeat: int) -> dict:
         "input_tokens": sum(int(route.get("input_tokens") or 0) for route in routes),
         "output_tokens": sum(int(route.get("output_tokens") or 0) for route in routes),
         "stop_reasons": [route.get("stop_reason", "") for route in routes],
+        "phase_status": getattr(phase_status, "value", phase_status) or "",
+        "failure": failure,
         "exception": exception,
     }
+
+
+def describe_run(run: dict) -> str:
+    """One console line per run; an error says why, so it can be read without the JSON."""
+    line = f"  [{run['case_id']} #{run['repeat']}] {run['status']}: {run['domain'] or '-'}"
+    if run["status"] == STATUS_ERROR:
+        reason = run.get("exception") or run.get("failure") or f"phase status {run.get('phase_status') or 'unknown'}"
+        line += f"  ({reason[:300]}; attempts={run['attempts']}, stop={run['stop_reasons']})"
+    return line
 
 
 def summarize_runs(cases: list[dict], runs: list[dict], model: str) -> dict:
@@ -421,7 +435,7 @@ async def main(argv: Optional[list[str]] = None) -> int:
             for repeat in range(1, args.repeats + 1):
                 run = await run_once(case, model, repeat)
                 runs.append(run)
-                print(f"  [{case['id']} #{repeat}] {run['status']}: {run['domain'] or '-'}")
+                print(describe_run(run))
 
     summary = summarize_runs(cases, runs, model)
     print_results(summary)
