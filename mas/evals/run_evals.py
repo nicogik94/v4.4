@@ -305,6 +305,19 @@ def write_case_output(report_dir: Path, case_id: str, output: dict) -> Optional[
         return None
 
 
+def discard_case_output(report_dir: Path, case_id: str) -> None:
+    """Remove a case's saved output left in this directory by an earlier run.
+
+    Called before the case runs (and before an aggregate collects it), so a case
+    that fails before producing output leaves no file behind, rather than an
+    earlier run's output to be taken as its evidence.
+    """
+    try:
+        case_output_path(report_dir, case_id).unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001 - evidence never breaks a case
+        print(f"     WARNING: could not remove an earlier output for {case_id}: {exc}")
+
+
 def build_judge_window(output: dict) -> dict:
     """Which phases of the judge's view fit in JUDGE_INPUT_MAX_CHARS. Never raises."""
     try:
@@ -336,6 +349,13 @@ def collect_case_outputs(
     never an aggregation error: it does not change the summary or the exit code.
     """
     expected_gate = release_gates.normalize_gate(expect_gate) if expect_gate is not None else None
+    # An output left in out_dir by an earlier aggregate must not stand in for a
+    # case whose shard saved none this time. Skipped when out_dir is itself one
+    # of the shard directories, where that file is the shard's own output.
+    shard_dirs = {Path(report_dir).resolve() for report_dir in report_dirs}
+    if Path(out_dir).resolve() not in shard_dirs:
+        for case_id in case_ids:
+            discard_case_output(out_dir, case_id)
     wanted = set(case_ids)
     claimed: set[str] = set()
     copied: list[str] = []
@@ -1171,6 +1191,8 @@ async def main():
     results = []
     for case in cases:
         print(f"  [{case['id']}] {case['brief'][:60]}...")
+        if report_dir is not None:
+            discard_case_output(report_dir, case["id"])
         try:
             recorder = None
             if args.mock:

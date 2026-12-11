@@ -221,6 +221,57 @@ def test_aggregate_collects_outputs_only_from_accepted_shards(tmp_path):
     assert not case_output_path(out_dir, ids[half]).exists()
 
 
+def test_a_failed_case_leaves_no_earlier_output_in_a_reused_report_dir(tmp_path, monkeypatch):
+    case_id = load_cases()[0]["id"]
+    report_dir = tmp_path / "out"
+    eval_runner.write_case_output(report_dir, case_id, {"classify": {"domain": "from an earlier run"}})
+
+    async def fail(case):
+        raise RuntimeError("case failed before producing output")
+
+    monkeypatch.setattr(eval_runner, "run_case_mock", fail)
+    monkeypatch.setattr(sys, "argv", ["run_evals", "--mock", "--cases", case_id, "--report", str(report_dir)])
+
+    with pytest.raises(SystemExit):
+        asyncio.run(eval_runner.main())
+
+    summary = json.loads((report_dir / "summary.json").read_text())
+    assert summary["cases"][0]["errors"] == ["case failed before producing output"]
+    assert not case_output_path(report_dir, case_id).exists()
+
+
+def test_aggregate_drops_an_earlier_aggregate_output_for_a_case_now_missing(tmp_path):
+    ids = [case["id"] for case in load_cases()]
+    shard = tmp_path / "shard"
+    _write_shard(
+        shard,
+        [CaseResult(case_id=i) for i in ids],
+        outputs={i: {"classify": {"domain": "current"}} for i in ids[1:]},
+    )
+    out_dir = tmp_path / "agg"
+    eval_runner.write_case_output(out_dir, ids[0], {"classify": {"domain": "from an earlier aggregate"}})
+
+    collected = collect_case_outputs([str(shard)], out_dir, case_ids=ids)
+
+    assert collected["missing"] == [ids[0]]
+    assert not case_output_path(out_dir, ids[0]).exists()
+
+
+def test_aggregate_into_a_shard_dir_keeps_that_shard_outputs(tmp_path):
+    ids = [case["id"] for case in load_cases()]
+    shard = tmp_path / "shard"
+    _write_shard(
+        shard,
+        [CaseResult(case_id=i) for i in ids],
+        outputs={i: {"classify": {"domain": "current"}} for i in ids},
+    )
+
+    collected = collect_case_outputs([str(shard)], shard, case_ids=ids)
+
+    assert collected["missing"] == []
+    assert json.loads(case_output_path(shard, ids[0]).read_text())["classify"]["domain"] == "current"
+
+
 def test_case_output_path_cannot_escape_the_report_dir(tmp_path):
     path = case_output_path(tmp_path, "../../etc/passwd")
 
