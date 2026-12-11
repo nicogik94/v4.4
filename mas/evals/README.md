@@ -128,6 +128,11 @@ python -m evals.rejudge --report path/to/report                      # estimate 
 python -m evals.rejudge --report path/to/report --spend --max-usd 15 # billable
 ```
 
+`--rescore DIR [DIR ...]` calls nothing: it scores again, under the current
+rules, the raw responses saved by earlier `--design a` runs, for every case
+whose saved response rules on exactly the requirements now put to the judge,
+and lists the other cases with the cost of judging them again.
+
 `--design a` (default) runs the per-requirement judge; `--design current` replays
 the earlier holistic 0–100 judge exactly as it ran (same template, `max_tokens`
 1000), as a control for run-to-run noise on the same outputs. A case whose
@@ -217,11 +222,11 @@ Forbidden terms are judged by meaning: `present` only if the strategy recommends
 or relies on the term, not when it mentions it to reject it. The domain and the
 hypothesis count are checked by code and given to the judge only as context.
 
-A `strategy_must_mention` term that the harness's `_term_present` finds in the
-text values of the strategy the judge received is met by code, with `origin:
-"literal"`, and is not put to the judge; `literal_match` records how it matched
-(`exact_phrase`, `substring` inside a longer word, or `all_tokens`, every
-significant word somewhere in the strategy). Every other requirement has
+A `strategy_must_mention` term whose exact normalized phrase occurs, as whole
+words, in the text values of the strategy the judge received is met by code,
+with `origin: "literal"`, and is not put to the judge. A term whose words occur
+only apart, or only inside longer words ("reversibility" in "irreversibility"),
+is not literal and goes to the judge with a quote. Every other requirement has
 `origin: "judge"`.
 
 The judge is asked for one contiguous passage of at most about 25 words from a
@@ -230,7 +235,10 @@ single text value, without key names. Code then checks every quote
 if, after the harness's text normalization, its whole words lie inside one text
 value of a phase the judge received (`quote_mode: "contiguous"`), or if it
 crosses fields only where a JSON key separates two values, with every piece
-literal in a value and key names copied or left out (`"key_value_boundary"`).
+literal in a value and key names copied or left out (`"key_value_boundary"`);
+such a quote counts only if its value pieces hold at least 8 words that are not
+words of the requirement's name (`KEY_VALUE_MIN_VALUE_WORDS`), and
+`quote_rejected` says why one did not.
 Values with nothing between them (array items) are not joined, and a quote that
 is only nearly verbatim stays unverified.
 For a strategy requirement the quote must be inside `strategy`; the code finds
@@ -258,6 +266,13 @@ the checked verdicts, `Q`, `C`, the caps applied and the token usage. The batch
 runner still sends the earlier holistic 0–100 rubric (`JUDGE_PROMPT_TEMPLATE`);
 aligning it is pending. Scores from before and after this change are not
 comparable.
+
+**The 65 bar under these rules.** `judge_overall >= 65` and `PASS_THRESHOLD`
+are unchanged. In the rejudge of the outputs of Gate A run 48844214053 with
+the per-requirement judge (2026-12-11), no case that is otherwise valid fell
+below 65: the lowest valid score was 69 (G02), and the only case under 65 was
+G01 at 60, capped by its domain mismatch, which `domain_match` already fails.
+With these rules the 65 bar separates no case today.
 
 ### Aggregate Diagnostics
 
