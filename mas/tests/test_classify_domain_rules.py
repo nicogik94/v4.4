@@ -68,15 +68,27 @@ def test_domain_follows_causal_nature_not_enumerated_alternatives():
 def test_adaptive_agents_make_a_decision_complex():
     complex_rule = domain_rules().split("- Complex:")[1].split("- Chaotic:")[0]
 
-    for agent in ("counterparty", "platform or rule-setter changing the terms", "competitors expected to answer"):
+    for agent in (
+        "counterparty",
+        "platform or rule-setter changing the terms",
+        "competitor whose action or expected answer is part of the situation",
+    ):
         assert agent in complex_rule
     assert "agents that adapt" in complex_rule
+
+
+def test_complex_needs_agents_the_brief_shows():
+    complex_rule = domain_rules().split("- Complex:")[1].split("- Chaotic:")[0]
+
+    assert "the brief shows these agents" in complex_rule
+    assert "Do not supply such agents when none appears in the brief" in complex_rule
+    assert "purchase behavior of buyers" in complex_rule
 
 
 def test_complicated_keeps_measurable_conditions_and_fixed_players():
     complicated_rule = domain_rules().split("- Complicated:")[1].split("- Complex:")[0]
 
-    assert "aggregate response of buyers or users" in complicated_rule
+    assert "how buyers or users respond in aggregate" in complicated_rule
     assert "fixed condition rather than agents expected to answer" in complicated_rule
     assert "Uncertainty in an estimate does not by itself make a decision Complex" in complicated_rule
 
@@ -84,7 +96,9 @@ def test_complicated_keeps_measurable_conditions_and_fixed_players():
 def test_chaotic_is_loss_under_way_with_unknown_cause_stabilize_first():
     chaotic_rule = domain_rules().split("- Chaotic:")[1].split("- Confused:")[0]
 
+    assert "Check for Chaotic before the remaining domains" in domain_rules()
     assert "under way and keeps accruing" in chaotic_rule
+    assert "sharp, unexplained fall" in chaotic_rule
     assert "cause is not yet understood" in chaotic_rule
     assert "stabilize" in chaotic_rule and "before diagnosing" in chaotic_rule
     assert "gradual deterioration that can be analyzed before acting" in chaotic_rule
