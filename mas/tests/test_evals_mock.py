@@ -30,7 +30,23 @@ from evals.run_evals import (
     summarize_results,
     write_summary,
 )
+from evals import judge_verdicts
 from llm_client import LLMResponse
+
+
+def _verdicts_text(case, rationale, quality=4):
+    """A well-formed per-requirement judge response: every requirement absent."""
+    return json.dumps(
+        {
+            "requirements": [
+                {"id": req["id"], "verdict": "absent", "quote": ""}
+                for req in judge_verdicts.build_requirements(case)
+            ],
+            "quality": {dim: quality for dim in judge_verdicts.QUALITY_DIMENSIONS},
+            "critical_failures": [],
+            "rationale": rationale,
+        }
+    )
 
 
 def _mock_score(case):
@@ -433,16 +449,16 @@ def test_judge_case_calls_current_call_llm_interface(monkeypatch):
                 "before_attempt": before_attempt,
             }
         )
-        return LLMResponse(
-            text='{"score": 82, "rationale": "valid judge parse", "critical_failures": []}',
-            ok=True,
-        )
+        return LLMResponse(text=_verdicts_text(case, "valid judge parse"), ok=True)
 
     monkeypatch.setattr("evals.run_evals.call_llm", fake_call_llm)
 
-    score, rationale = asyncio.run(judge_case(case, output))
+    outcome = asyncio.run(judge_case(case, output))
 
-    assert (score, rationale) == (82, "valid judge parse")
+    # Every requirement absent (C = 0), every rating 4 (Q = 75): 0.4 * 75.
+    assert (outcome.score, outcome.rationale) == (30, "valid judge parse")
+    assert outcome.verdicts["status"] == "scored"
+    assert outcome.verdicts["judge_overall"] == outcome.score
     assert len(calls) == 1
     call = calls[0]
     assert call["phase"] == "eval_judge"
@@ -473,33 +489,47 @@ def _run_judge_case_with_text(monkeypatch, text):
 
 
 def test_judge_case_parses_fenced_json_response(monkeypatch):
-    score, rationale = _run_judge_case_with_text(
+    case = load_cases()[0]
+    outcome = _run_judge_case_with_text(
         monkeypatch,
-        """```json
-{"score": 82, "rationale": "valid fenced judge parse", "critical_failures": []}
-```""",
+        "```json\n" + _verdicts_text(case, "valid fenced judge parse", quality=5) + "\n```",
     )
 
-    assert (score, rationale) == (82, "valid fenced judge parse")
+    assert (outcome.score, outcome.rationale) == (40, "valid fenced judge parse")
 
 
 def test_judge_case_parses_prose_wrapped_json_response(monkeypatch):
-    score, rationale = _run_judge_case_with_text(
+    case = load_cases()[0]
+    outcome = _run_judge_case_with_text(
         monkeypatch,
-        'Here is the score:\n{"score": 81, "rationale": "valid prose-wrapped judge parse", "critical_failures": []}\nDone.',
+        "Here is the score:\n" + _verdicts_text(case, "valid prose-wrapped judge parse", quality=3) + "\nDone.",
     )
 
-    assert (score, rationale) == (81, "valid prose-wrapped judge parse")
+    assert (outcome.score, outcome.rationale) == (20, "valid prose-wrapped judge parse")
 
 
 def test_judge_case_reports_malformed_json_response(monkeypatch):
-    score, rationale = _run_judge_case_with_text(
+    outcome = _run_judge_case_with_text(
         monkeypatch,
         "I cannot provide a JSON score for this output.",
     )
 
-    assert score == 0
-    assert rationale.startswith("judge parse error:")
+    assert outcome.score == 0
+    assert outcome.rationale.startswith("judge parse error:")
+    assert outcome.verdicts["status"] == "parse_error"
+    assert outcome.verdicts["raw_response"] == "I cannot provide a JSON score for this output."
+
+
+def test_judge_case_refuses_the_old_holistic_score(monkeypatch):
+    # A bare 0-100 score is no longer a judgment: the score is computed from
+    # per-requirement verdicts and ratings, so this is a parse error, not 82.
+    outcome = _run_judge_case_with_text(
+        monkeypatch,
+        '{"score": 82, "rationale": "old format", "critical_failures": []}',
+    )
+
+    assert outcome.score == 0
+    assert outcome.rationale.startswith("judge parse error:")
 
 
 def test_judge_case_preserves_enriched_provider_failure_rationale(monkeypatch):
@@ -524,12 +554,14 @@ def test_judge_case_preserves_enriched_provider_failure_rationale(monkeypatch):
 
     monkeypatch.setattr("evals.run_evals.call_llm", fake_call_llm)
 
-    score, rationale = asyncio.run(
+    outcome = asyncio.run(
         judge_case(case, {"classify": {"domain": case["expected_domain"]}})
     )
+    score, rationale = outcome.score, outcome.rationale
 
     assert score == 0
     assert rationale.startswith("judge error:")
+    assert outcome.verdicts["status"] == "provider_error"
     assert "Provider call failed: category=invalid_request" in rationale
     assert "; provider_detail=status_code=400" in rationale
     assert "error_type=invalid_request_error" in rationale

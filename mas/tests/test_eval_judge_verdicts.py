@@ -1,0 +1,336 @@
+"""The per-requirement judge: validation, quote verification and the computed score.
+
+No provider is called: judge responses are fixed strings.
+"""
+import asyncio
+import json
+from dataclasses import asdict
+
+import pytest
+
+import evals.run_evals as eval_runner
+import evals.run_evals_batch as batch
+from evals import judge_verdicts as jv
+from evals.run_evals import (
+    JUDGE_INPUT_MAX_CHARS,
+    JUDGE_MAX_TOKENS,
+    CaseResult,
+    _case_result_from_dict,
+    build_judge_prompt,
+    load_cases,
+    score_judge_response,
+    summarize_results,
+)
+from llm_client import LLMResponse
+
+CASE = {
+    "id": "GT1",
+    "brief": "Decide whether to launch a pilot.",
+    "expected_domain": "Complicated",
+    "min_hypotheses": 1,
+    "max_hypotheses": 5,
+    "must_contain_frameworks": ["FMEA", "Pre-mortem"],
+    "strategy_must_mention": ["control experiments", "pilot program"],
+    "strategy_must_not_mention": ["skip controls"],
+    "data_based_expected": False,
+}
+
+OUTPUT = {
+    "classify": {"domain": "Complicated", "reference_class": "lab method launches"},
+    "hypotheses": [{"id": "H1", "statement": "A pilot program in two labs cuts the risk."}],
+    "gauntlet": [{"fw": "FMEA", "finding": "Septum leakage has the highest RPN=288."}],
+    "audit": {"data_based": False, "notes": "Pre-mortem: the launch failed because nobody ran blanks."},
+    "strategy": {
+        "executive_strategy": "Run control experiments before any claim; do not skip controls.",
+        "actions": ["Start a pilot program with two partner labs – owner: QA lead."],
+    },
+}
+
+QUALITY = {"grounding": 4, "concreteness": 3, "data_labeling_honesty": 5, "coherence": 4}  # Q = 75
+
+
+def _response(verdicts, quality=QUALITY, **extra):
+    body = {
+        "requirements": [{"id": k, "verdict": v[0], "quote": v[1]} for k, v in verdicts.items()],
+        "quality": quality,
+        "critical_failures": [],
+        "rationale": "r",
+        **extra,
+    }
+    return LLMResponse(text=json.dumps(body), ok=True, stop_reason="end_turn")
+
+
+ALL_ABSENT = {"fw1": ("absent", ""), "fw2": ("absent", ""), "mm1": ("absent", ""), "mm2": ("absent", ""), "mnm1": ("absent", "")}
+
+
+def _judge(verdicts, output=OUTPUT, case=CASE, **kwargs):
+    built = build_judge_prompt(case, output)
+    return score_judge_response(case, output, built, _response(verdicts, **kwargs))
+
+
+def _by_id(outcome):
+    return {item["id"]: item for item in outcome.verdicts["requirements"]}
+
+
+# ─────────────────────────── requirements ───────────────────────────
+
+
+def test_requirements_follow_the_case_in_order_with_stable_ids():
+    reqs = jv.build_requirements(CASE)
+    assert [(r["id"], r["kind"], r["term"]) for r in reqs] == [
+        ("fw1", jv.KIND_FRAMEWORK, "FMEA"),
+        ("fw2", jv.KIND_FRAMEWORK, "Pre-mortem"),
+        ("mm1", jv.KIND_MUST_MENTION, "control experiments"),
+        ("mm2", jv.KIND_MUST_MENTION, "pilot program"),
+        ("mnm1", jv.KIND_MUST_NOT_MENTION, "skip controls"),
+    ]
+
+
+def test_every_requirement_is_listed_in_the_prompt_and_the_output_section_is_unchanged():
+    built = build_judge_prompt(CASE, OUTPUT)
+    for req in built.requirements:
+        assert f"- {req['id']} [{req['kind']}] {req['term']}" in built.prompt
+    assert "ACTUAL OUTPUT (JSON):\n" + built.judge_input + "\n\nScore the output" in built.prompt
+
+
+def test_a_case_without_requirements_scores_on_quality_alone():
+    case = next(c for c in load_cases() if not jv.build_requirements(c))
+    outcome = _judge({}, case=case, output={"classify": {"domain": case["expected_domain"]}})
+    assert outcome.verdicts["C"] == 1.0
+    assert outcome.score == round(0.4 * 75 + 0.6 * 100)
+
+
+# ─────────────────────────── validation ───────────────────────────
+
+
+@pytest.mark.parametrize(
+    "mutate, message",
+    [
+        (lambda b: b["requirements"].pop(), "no verdict for mnm1"),
+        (lambda b: b["requirements"].append(dict(b["requirements"][0])), "duplicate verdict for fw1"),
+        (lambda b: b["requirements"].append({"id": "zz9", "verdict": "absent", "quote": ""}), "unknown requirement id"),
+        (lambda b: b["requirements"][0].update(verdict="partly"), "verdict must be"),
+        (lambda b: b["quality"].update(grounding=6), "quality.grounding"),
+        (lambda b: b["quality"].update(coherence=True), "quality.coherence"),
+        (lambda b: b["quality"].update(concreteness=3.5), "quality.concreteness"),
+        (lambda b: b.pop("quality"), "missing 'quality'"),
+        (lambda b: b.update(critical_failures="none"), "critical_failures"),
+    ],
+)
+def test_a_malformed_response_is_a_parse_error_never_a_partial_score(mutate, message):
+    body = json.loads(_response(ALL_ABSENT).text)
+    mutate(body)
+    built = build_judge_prompt(CASE, OUTPUT)
+    outcome = score_judge_response(CASE, OUTPUT, built, LLMResponse(text=json.dumps(body), ok=True))
+    assert outcome.score == 0
+    assert outcome.rationale.startswith("judge parse error:")
+    assert message in outcome.rationale
+    assert outcome.verdicts["status"] == "parse_error"
+    assert outcome.verdicts["raw_response"] == json.dumps(body)
+
+
+def test_an_integral_float_rating_and_a_capitalized_verdict_are_accepted():
+    verdicts = dict(ALL_ABSENT, fw1=("Present", "Septum leakage has the highest RPN=288."))
+    outcome = _judge(verdicts, quality={**QUALITY, "grounding": 4.0})
+    assert outcome.verdicts["status"] == "scored"
+    assert _by_id(outcome)["fw1"]["status"] == jv.STATUS_MET
+
+
+def test_a_response_cut_at_max_tokens_says_so():
+    built = build_judge_prompt(CASE, OUTPUT)
+    cut = _response(ALL_ABSENT).text[:120]
+    outcome = score_judge_response(CASE, OUTPUT, built, LLMResponse(text=cut, ok=True, stop_reason="max_tokens"))
+    assert outcome.score == 0
+    assert outcome.verdicts["status"] == "parse_error"
+    assert outcome.verdicts["stop_reason"] == "max_tokens"
+
+
+# ─────────────────────────── quote verification ───────────────────────────
+
+
+def test_a_verbatim_quote_in_strategy_meets_a_strategy_requirement():
+    outcome = _judge(dict(ALL_ABSENT, mm1=("present", "Run control experiments before any claim")))
+    item = _by_id(outcome)["mm1"]
+    assert item["status"] == jv.STATUS_MET
+    assert item["quote_verified"] is True
+    assert item["quote_phases"] == ["strategy"]
+    assert item["quote_contains_term"] is True
+
+
+def test_case_punctuation_and_dashes_do_not_matter_but_words_do():
+    outcome = _judge(dict(ALL_ABSENT, mm2=("present", "start a PILOT program with two partner labs - owner: QA lead")))
+    assert _by_id(outcome)["mm2"]["status"] == jv.STATUS_MET
+    cut_word = _judge(dict(ALL_ABSENT, mm2=("present", "Start a pilot program with two partner la")))
+    assert _by_id(cut_word)["mm2"]["status"] == jv.STATUS_UNVERIFIED
+
+
+def test_a_fabricated_quote_is_unverified_and_counts_as_not_met():
+    outcome = _judge(dict(ALL_ABSENT, fw2=("present", "A pre-mortem was run with every stakeholder")))
+    item = _by_id(outcome)["fw2"]
+    assert item["status"] == jv.STATUS_UNVERIFIED
+    assert item["quote_verified"] is False
+    assert outcome.verdicts["counts"]["quotes_unverified"] == 1
+    assert outcome.verdicts["requirements_met"] == 0
+
+
+def test_a_strategy_requirement_quoted_from_another_phase_is_wrong_section():
+    outcome = _judge(dict(ALL_ABSENT, mm2=("present", "A pilot program in two labs cuts the risk.")))
+    item = _by_id(outcome)["mm2"]
+    assert item["status"] == jv.STATUS_WRONG_SECTION
+    assert item["quote_phases"] == ["hypotheses"]
+    assert outcome.verdicts["requirements_met"] == 0
+
+
+def test_a_framework_may_be_quoted_from_any_phase():
+    outcome = _judge(dict(ALL_ABSENT, fw2=("present", "Pre-mortem: the launch failed because nobody ran blanks.")))
+    assert _by_id(outcome)["fw2"]["status"] == jv.STATUS_MET
+    assert _by_id(outcome)["fw2"]["quote_phases"] == ["audit"]
+
+
+def test_a_json_key_is_not_a_quote():
+    # "reference class" occurs only as the key classify.reference_class.
+    case = dict(CASE, must_contain_frameworks=["Reference class forecasting"])
+    built = build_judge_prompt(case, OUTPUT)
+    assert "reference_class" in built.judge_input
+    verdicts = {"fw1": ("present", "reference class"), "mm1": ("absent", ""), "mm2": ("absent", ""), "mnm1": ("absent", "")}
+    outcome = score_judge_response(case, OUTPUT, built, _response(verdicts))
+    assert _by_id(outcome)["fw1"]["status"] == jv.STATUS_UNVERIFIED
+
+
+def test_a_quote_beyond_the_cut_was_not_received_and_is_unverified():
+    output = {
+        "classify": {"domain": "Complicated"},
+        "hypotheses": [{"id": "H1", "text": "h " * JUDGE_INPUT_MAX_CHARS}],
+        "strategy": {"executive_strategy": "Run control experiments before any claim."},
+    }
+    outcome = _judge(dict(ALL_ABSENT, mm1=("present", "Run control experiments before any claim.")), output=output)
+    assert _by_id(outcome)["mm1"]["status"] == jv.STATUS_UNVERIFIED
+
+
+def test_a_quote_copied_with_json_escapes_is_verified():
+    # The judge reads json.dumps output, where "–" is the escape \\u2013.
+    built = build_judge_prompt(CASE, OUTPUT)
+    assert "\\u2013" in built.judge_input
+    outcome = _judge(dict(ALL_ABSENT, mm2=("present", "two partner labs \\u2013 owner: QA lead")))
+    assert _by_id(outcome)["mm2"]["status"] == jv.STATUS_MET
+
+
+def test_a_verified_quote_without_the_term_is_met_but_counted():
+    outcome = _judge(dict(ALL_ABSENT, fw1=("present", "Septum leakage has the highest RPN=288.")))
+    item = _by_id(outcome)["fw1"]
+    assert item["status"] == jv.STATUS_MET
+    assert item["quote_contains_term"] is False
+    assert outcome.verdicts["counts"]["met_without_term_in_quote"] == 1
+
+
+# ─────────────────────────── forbidden terms ───────────────────────────
+
+
+def test_a_negated_forbidden_term_judged_absent_is_clear_and_flagged_as_disagreement():
+    # Strategy says "do not skip controls": a literal mention, but a negation.
+    outcome = _judge(ALL_ABSENT)
+    item = _by_id(outcome)["mnm1"]
+    assert item["status"] == jv.STATUS_CLEAR
+    assert item["disagreement"] is True
+    assert outcome.verdicts["counts"]["violations"] == 0
+    assert outcome.verdicts["caps_applied"] == []
+
+
+def test_a_recommended_forbidden_term_with_a_verified_strategy_quote_caps_the_score():
+    outcome = _judge(dict(ALL_ABSENT, mnm1=("present", "do not skip controls")), quality={d: 5 for d in QUALITY})
+    assert _by_id(outcome)["mnm1"]["status"] == jv.STATUS_VIOLATION
+    assert outcome.verdicts["uncapped"] == 40.0
+    assert {"cap": "forbidden_term_recommended", "max": jv.SCORE_CAP_FORBIDDEN} in outcome.verdicts["caps_applied"]
+    assert outcome.score <= jv.SCORE_CAP_FORBIDDEN
+
+
+def test_a_forbidden_term_with_an_unverified_quote_is_not_a_violation():
+    outcome = _judge(dict(ALL_ABSENT, mnm1=("present", "we will skip controls to save time")))
+    assert _by_id(outcome)["mnm1"]["status"] == jv.STATUS_UNVERIFIED
+    assert outcome.verdicts["caps_applied"] == []
+
+
+def test_a_must_mention_judged_absent_while_literal_in_strategy_is_a_disagreement():
+    outcome = _judge(ALL_ABSENT)
+    assert _by_id(outcome)["mm1"]["disagreement"] is True
+    assert _by_id(outcome)["mm1"]["status"] == jv.STATUS_ABSENT
+
+
+# ─────────────────────────── score ───────────────────────────
+
+
+def test_q_is_the_mean_rating_rescaled_from_1_5_to_0_100():
+    assert jv.quality_score({d: 1 for d in jv.QUALITY_DIMENSIONS}) == 0
+    assert jv.quality_score({d: 5 for d in jv.QUALITY_DIMENSIONS}) == 100
+    assert jv.quality_score(QUALITY) == (4 - 1) / 4 * 100
+
+
+def test_the_score_is_computed_from_q_and_c_and_every_component_is_recorded():
+    verdicts = dict(
+        ALL_ABSENT,
+        fw1=("present", "FMEA"),  # "FMEA" alone occurs as a gauntlet value
+        mm1=("present", "Run control experiments before any claim"),
+    )
+    outcome = _judge(verdicts)
+    record = outcome.verdicts
+    assert record["requirements_met"] == 2 and record["requirements_required"] == 4
+    assert record["C"] == 0.5 and record["Q"] == 75.0
+    assert record["uncapped"] == 0.4 * 75 + 0.6 * 100 * 0.5
+    assert outcome.score == record["judge_overall"] == 60
+    assert record["formula"]["weights"] == {"W_QUALITY": 0.4, "W_COVERAGE": 0.6}
+    assert record["formula"]["Q"].startswith("(mean(")
+
+
+def test_a_domain_mismatch_caps_the_score():
+    output = dict(OUTPUT, classify={"domain": "Complex"})
+    verdicts = {k: ("absent", "") for k in ALL_ABSENT}
+    outcome = _judge(verdicts, output=output, quality={d: 5 for d in QUALITY})
+    assert outcome.verdicts["uncapped"] == 40.0
+    full = {
+        "fw1": ("present", "FMEA"),
+        "fw2": ("present", "Pre-mortem: the launch failed because nobody ran blanks."),
+        "mm1": ("present", "Run control experiments before any claim"),
+        "mm2": ("present", "Start a pilot program with two partner labs"),
+        "mnm1": ("absent", ""),
+    }
+    capped = _judge(full, output=output, quality={d: 5 for d in QUALITY})
+    assert capped.verdicts["uncapped"] == 100.0
+    assert capped.score == jv.SCORE_CAP_DOMAIN_MISMATCH
+
+
+# ─────────────────────────── wiring ───────────────────────────
+
+
+def test_judge_case_sends_the_verdict_prompt_with_the_judge_settings(monkeypatch):
+    captured = {}
+
+    async def fake_call_llm(phase, system, prompt, config_override=None, *, project_id="", before_attempt=None):
+        captured.update(system=system, prompt=prompt, config=config_override)
+        return _response(ALL_ABSENT)
+
+    monkeypatch.setattr(eval_runner, "call_llm", fake_call_llm)
+    outcome = asyncio.run(eval_runner.judge_case(CASE, OUTPUT))
+
+    assert captured["prompt"] == build_judge_prompt(CASE, OUTPUT).prompt
+    assert captured["system"] == eval_runner.JUDGE_SYSTEM_PROMPT
+    assert captured["config"].model == eval_runner.JUDGE_MODEL == "claude-sonnet-4-6"
+    assert captured["config"].temperature == 0.0
+    assert captured["config"].max_tokens == JUDGE_MAX_TOKENS
+    assert outcome.verdicts["raw_response"] == _response(ALL_ABSENT).text
+
+
+def test_the_judge_record_reaches_summary_json_and_survives_aggregation():
+    outcome = _judge(dict(ALL_ABSENT, mm1=("present", "Run control experiments before any claim")))
+    result = CaseResult(case_id="GT1", judge_overall=outcome.score, judge_verdicts=outcome.verdicts)
+    summary = summarize_results([result], threshold=0.75, mode="real", case_ids=["GT1"])
+    case_summary = json.loads(json.dumps(summary["cases"][0], default=str))
+    assert case_summary["judge_verdicts"]["requirements"][2]["status"] == jv.STATUS_MET
+    assert case_summary["judge_verdicts"]["raw_response"]
+    assert asdict(_case_result_from_dict(case_summary))["judge_verdicts"] == case_summary["judge_verdicts"]
+
+
+def test_the_batch_route_still_sends_the_holistic_template():
+    # Aligning the batch route is a separate change: it keeps the 0-100 rubric.
+    assert batch.JUDGE_PROMPT_TEMPLATE is eval_runner.JUDGE_PROMPT_TEMPLATE
+    assert '{{"score": 0-100' in eval_runner.JUDGE_PROMPT_TEMPLATE
+    assert "score" not in json.loads(_response(ALL_ABSENT).text)
