@@ -39,7 +39,7 @@ def _verdicts_text(case, rationale, quality=4):
     return json.dumps(
         {
             "requirements": [
-                {"id": req["id"], "verdict": "absent", "quote": ""}
+                {"id": req["id"], "verdict": "absent", "quotes": []}
                 for req in judge_verdicts.build_requirements(case)
             ],
             "quality": {dim: quality for dim in judge_verdicts.QUALITY_DIMENSIONS},

@@ -2,18 +2,19 @@
 
 The judge no longer returns a holistic score. For every requirement of a golden
 case (each required framework, each term the strategy must mention and each term
-it must not mention) it returns a verdict and a short verbatim quote from the
-output. This module, which makes no provider call and has no side effects:
+it must not mention) it returns a verdict and, for "present", one to three short
+verbatim passages ("quotes") from the output. This module, which makes no provider call and has no side effects:
 
 * builds the requirement list from the case (``build_requirements``);
 * validates the judge's JSON strictly (``validate_response``): a response that
   does not cover every requirement exactly once, or whose quality ratings are
   not integers from 1 to 5, is a parse error, never a partial score;
-* verifies every quote in code (``verify``): a quote counts only if, after the
-  harness's own text normalization, it occurs in a text *value* (never a JSON
-  key) of a phase the judge received, and, for strategy requirements, inside
-  the ``strategy`` phase. The phase is located by the code, not taken from the
-  judge;
+* verifies every passage in code (``verify``): each counts only if, after the
+  harness's own text normalization, it lies inside one text *value* (never a
+  JSON key) of a phase the judge received, and, for strategy requirements,
+  inside the ``strategy`` phase; together the passages must hold
+  QUOTE_MIN_OWN_WORDS words beyond the requirement's name. The phase is located
+  by the code, not taken from the judge;
 * computes the score from the verified verdicts (``score``).
 
 The score formula is provisional: its weights and caps are named constants so
@@ -36,11 +37,11 @@ VERDICT_ABSENT = "absent"
 VERDICTS = (VERDICT_PRESENT, VERDICT_ABSENT)
 
 # Per-requirement status after verification.
-STATUS_MET = "met"                      # present, quote verified in scope
+STATUS_MET = "met"                      # present, every passage verified in scope
 STATUS_ABSENT = "absent"                # the judge says absent
-STATUS_UNVERIFIED = "unverified"        # present, but the quote is not in what the judge received
-STATUS_WRONG_SECTION = "wrong_section"  # present, quote verified but outside strategy
-STATUS_VIOLATION = "violation"          # forbidden term recommended, quote verified in strategy
+STATUS_UNVERIFIED = "unverified"        # present, but a passage is not found or they are too short
+STATUS_WRONG_SECTION = "wrong_section"  # present, passages found but one is outside strategy
+STATUS_VIOLATION = "violation"          # forbidden term recommended, passages verified in strategy
 STATUS_CLEAR = "clear"                  # forbidden term absent
 
 # Who decided a requirement.
@@ -51,15 +52,12 @@ ORIGIN_JUDGE = "judge"      # ruled on by the judge, with a quote
 # whole words ("reversibility" does not match "irreversibility").
 LITERAL_EXACT_PHRASE = "exact_phrase"
 
-# Every quote, contiguous or across a key/value boundary, counts only if the
-# part of it found in values holds at least this many words that are not words
-# of the requirement's name: a bare name, a label such as "PREMORTEM, FMEA" or a
-# key named after the requirement plus a few words is not evidence.
+# A "present" verdict carries 1 to MAX_QUOTES passages. Each must lie inside one
+# text value; together (duplicates counted once) they must hold at least
+# QUOTE_MIN_OWN_WORDS words that are not words of the requirement's name: a bare
+# name or a label such as "PREMORTEM, FMEA" is not evidence.
+MAX_QUOTES = 3
 QUOTE_MIN_OWN_WORDS = 8
-
-# How a verified quote was found.
-QUOTE_MODE_CONTIGUOUS = "contiguous"            # inside one text value
-QUOTE_MODE_KEY_VALUE = "key_value_boundary"     # split only where a JSON key separates values
 
 QUALITY_DIMENSIONS = ("grounding", "concreteness", "data_labeling_honesty", "coherence")
 QUALITY_MIN, QUALITY_MAX = 1, 5
@@ -168,7 +166,7 @@ def validate_response(data: Any, requirements: list[dict]) -> tuple[dict, list[s
             continue
         req_id = item.get("id")
         verdict = item.get("verdict")
-        quote = item.get("quote", "")
+        quotes = item.get("quotes")
         if req_id not in expected_ids:
             errors.append(f"unknown requirement id {req_id!r}")
             continue
@@ -179,12 +177,18 @@ def validate_response(data: Any, requirements: list[dict]) -> tuple[dict, list[s
         if verdict not in VERDICTS:
             errors.append(f"{req_id}: verdict must be 'present' or 'absent', got {item.get('verdict')!r}")
             continue
-        if quote is None:
-            quote = ""
-        if not isinstance(quote, str):
-            errors.append(f"{req_id}: quote must be a string")
+        if quotes is None:
+            quotes = []
+        if not isinstance(quotes, list) or not all(isinstance(q, str) for q in quotes):
+            errors.append(f"{req_id}: 'quotes' must be a list of strings")
             continue
-        verdicts[req_id] = {"verdict": verdict, "quote": quote}
+        quotes = [q for q in quotes if q.strip()]
+        if verdict == VERDICT_PRESENT and not 1 <= len(quotes) <= MAX_QUOTES:
+            errors.append(f"{req_id}: a 'present' verdict needs 1 to {MAX_QUOTES} quotes, got {len(quotes)}")
+            continue
+        if verdict == VERDICT_ABSENT:
+            quotes = []  # an absent verdict needs no evidence; anything given is ignored
+        verdicts[req_id] = {"verdict": verdict, "quotes": quotes}
     missing = [req_id for req_id in expected_ids if req_id not in verdicts]
     if missing:
         errors.append(f"no verdict for {', '.join(missing)}")
@@ -287,54 +291,6 @@ def phase_value_text(segments: list[tuple], phase: str, normalize) -> str:
     ).strip()
 
 
-def _phase_streams(segments: list[tuple], normalize) -> dict[str, list[tuple]]:
-    """Per phase, the normalized words in serialization order: (word, kind, segment index)."""
-    streams: dict[str, list[tuple]] = {}
-    for index, (phase, kind, text) in enumerate(segments):
-        if phase is None:
-            continue
-        stream = streams.setdefault(phase, [])
-        if kind == "key" and text == phase and not stream:
-            continue  # the phase's own top-level key
-        stream.extend((word, kind, index) for word in normalize(text).split())
-    return streams
-
-
-def _match_across_keys(words: list[str], stream: list[tuple]) -> Optional[str]:
-    """Match a quote that crosses fields only where a JSON key separates them.
-
-    Every word of the quote that is not a copied key name must match, in order,
-    the words of consecutive text values; a key between two values may be
-    copied into the quote or left out. Two values with no key between them
-    (array items) are not joined. Returns the matched value text (the pieces,
-    without key names), or None.
-    """
-    for start in range(len(stream)):
-        qi, si = 0, start
-        last_segment, key_since, keys_copied, pieces = None, False, 0, []
-        while qi < len(words) and si < len(stream):
-            word, kind, segment = stream[si]
-            si += 1
-            if kind == "key":
-                if word == words[qi]:
-                    qi += 1
-                    keys_copied += 1
-                key_since = True
-                continue
-            if word != words[qi]:
-                break
-            if segment != last_segment:
-                if last_segment is not None and not key_since:
-                    break
-                pieces.append([])
-            pieces[-1].append(word)
-            last_segment, key_since = segment, False
-            qi += 1
-        if qi == len(words) and pieces and (len(pieces) > 1 or keys_copied):
-            return " ".join(" ".join(piece) for piece in pieces)
-    return None
-
-
 def verify(
     normalized: dict,
     requirements: list[dict],
@@ -343,24 +299,24 @@ def verify(
     visible_phases: Iterable[str],
     literal: Optional[dict] = None,
 ) -> list[dict]:
-    """Check every verdict's quote against what the judge received.
+    """Check every verdict's passages against what the judge received.
 
     ``compact`` is the judge view, ``received`` the exact serialized text the
     judge was sent and ``visible_phases`` the phases at least partly inside it
-    (from the judge window). A quote is verified when its normalized text is a
-    whole-token substring of one text value of a visible phase, as received, or
-    when it crosses fields only at key/value boundaries and each piece is
-    literal in a value (see _match_across_keys). ``literal`` holds the
-    strategy_must_mention terms met by a literal match, which the judge was not
-    asked about.
+    (from the judge window). A passage is verified when its normalized text is a
+    whole-token substring of one text value of a visible phase, as received.
+    A "present" verdict is met only if every passage is verified, every passage
+    of a strategy requirement lies in strategy, and the passages together hold
+    QUOTE_MIN_OWN_WORDS words beyond the requirement's name. ``literal`` holds
+    the strategy_must_mention terms met by a literal match, which the judge was
+    not asked about.
     """
     literal = literal or {}
     normalize, term_present = _text_ops()
     segments = received_segments(received)
-    streams = _phase_streams(segments, normalize)
     visible = [phase for phase in visible_phases if phase in compact]
     # Each text value the judge received, normalized, per visible phase: a
-    # contiguous quote must lie inside one of them.
+    # passage must lie inside one of them.
     phase_values = {
         phase: [normalize(text) for seg_phase, kind, text in segments if seg_phase == phase and kind == "value"]
         for phase in visible
@@ -368,6 +324,24 @@ def verify(
     phase_text = {phase: " ".join(values) for phase, values in phase_values.items()}
     all_values = " ".join(phase_text.values())
     strategy_text = phase_text.get(STRATEGY_PHASE, "")
+
+    def check_passage(text: str) -> dict:
+        # The judge reads JSON-escaped text (json.dumps escapes non-ASCII as
+        # \uXXXX), so it may copy an escape sequence rather than the character.
+        # Both readings are tried.
+        first = ""
+        for candidate in dict.fromkeys(normalize(t) for t in (text, decode_json_text(text)) if t):
+            first = first or candidate
+            phases = [phase for phase, values in phase_values.items() if any(_contains(v, candidate) for v in values)]
+            if phases:
+                return {"text": text, "normalized": candidate, "verified": True, "phases": phases, "reason": ""}
+        return {
+            "text": text,
+            "normalized": first,
+            "verified": False,
+            "phases": [],
+            "reason": "not found inside any single text value the judge received",
+        }
 
     results: list[dict] = []
     for req in requirements:
@@ -380,11 +354,11 @@ def verify(
                     "origin": ORIGIN_LITERAL,
                     "literal_match": literal[req["id"]]["match"],
                     "verdict": None,
-                    "quote": "",
+                    "quotes": [],
                     "status": STATUS_MET,
                     "quote_verified": None,
-                    "quote_mode": None,
                     "quote_rejected": "",
+                    "quote_own_words": None,
                     "quote_phases": [STRATEGY_PHASE],
                     "quote_contains_term": None,
                     "disagreement": False,
@@ -392,48 +366,26 @@ def verify(
             )
             continue
         verdict = normalized["verdicts"][req["id"]]
-        quote = verdict["quote"]
-        quote_norm = ""
-        phases: list[str] = []
-        verified = False
-        mode = None
-        term_text = ""
+        passages = [check_passage(text) for text in verdict["quotes"]]
+        for passage in passages:
+            if passage["verified"] and req["kind"] != KIND_FRAMEWORK and STRATEGY_PHASE not in passage["phases"]:
+                passage["reason"] = "found outside the strategy section"
+        name_words = set(normalize(req["term"]).split())
+        distinct = list(dict.fromkeys(p["normalized"] for p in passages if p["verified"]))
+        own_words = sum(1 for text in distinct for word in text.split() if word not in name_words)
+        not_found = [p for p in passages if not p["verified"]]
+        outside = [p for p in passages if p["verified"] and p["reason"]]
         rejected = ""
-        # The judge reads JSON-escaped text (json.dumps escapes non-ASCII as
-        # \uXXXX), so it may copy an escape sequence rather than the character.
-        # Both readings are tried; either must be found in the same places.
-        for candidate in dict.fromkeys(normalize(text) for text in (quote, decode_json_text(quote)) if text):
-            candidate_phases = [
-                phase for phase, values in phase_values.items() if any(_contains(v, candidate) for v in values)
-            ]
-            if candidate_phases:
-                quote_norm, phases, verified = candidate, candidate_phases, True
-                mode, term_text = QUOTE_MODE_CONTIGUOUS, candidate
-                break
-            if not quote_norm:
-                quote_norm, phases = candidate, candidate_phases
-        if not verified:
-            for candidate in dict.fromkeys(normalize(text) for text in (quote, decode_json_text(quote)) if text):
-                matched = {
-                    phase: _match_across_keys(candidate.split(), streams.get(phase, []))
-                    for phase in phase_text
-                }
-                matched = {phase: text for phase, text in matched.items() if text}
-                if matched:
-                    # Only the value pieces count as evidence.
-                    phases, verified, mode = list(matched), True, QUOTE_MODE_KEY_VALUE
-                    term_text = next(iter(matched.values()))
-                    break
-        if verified:
-            name_words = set(normalize(req["term"]).split())
-            own_words = sum(1 for word in term_text.split() if word not in name_words)
-            if own_words < QUOTE_MIN_OWN_WORDS:
-                verified = False
-                rejected = (
-                    f"{mode} quote with {own_words} words beyond the requirement's name "
-                    f"(fewer than {QUOTE_MIN_OWN_WORDS})"
-                )
-                mode = None
+        if not_found:
+            rejected = "; ".join(f"{p['text']!r}: {p['reason']}" for p in not_found)
+        elif passages and own_words < QUOTE_MIN_OWN_WORDS:
+            rejected = (
+                f"the passages hold {own_words} words beyond the requirement's name "
+                f"(fewer than {QUOTE_MIN_OWN_WORDS})"
+            )
+        verified = bool(passages) and not rejected
+        phases = sorted({phase for p in passages for phase in p["phases"]})
+
         term_norm = normalize(req["term"])
         scope_text = all_values if req["kind"] == KIND_FRAMEWORK else strategy_text
         literal_in_scope = _contains(scope_text, term_norm)
@@ -444,8 +396,9 @@ def verify(
             status = STATUS_UNVERIFIED
         elif req["kind"] == KIND_FRAMEWORK:
             status = STATUS_MET
-        elif STRATEGY_PHASE not in phases:
+        elif outside:
             status = STATUS_WRONG_SECTION
+            rejected = "; ".join(f"{p['text']!r}: {p['reason']}" for p in outside)
         else:
             status = STATUS_VIOLATION if req["kind"] == KIND_MUST_NOT_MENTION else STATUS_MET
 
@@ -457,14 +410,18 @@ def verify(
                 "origin": ORIGIN_JUDGE,
                 "literal_match": None,
                 "verdict": verdict["verdict"],
-                "quote": quote,
+                "quotes": [
+                    {"text": p["text"], "verified": p["verified"], "phases": p["phases"], "reason": p["reason"]}
+                    for p in passages
+                ],
                 "status": status,
                 "quote_verified": verified,
-                "quote_mode": mode,
                 "quote_rejected": rejected,
+                "quote_own_words": own_words if passages else None,
                 "quote_phases": phases,
-                "quote_contains_term": bool(term_text or quote_norm)
-                and term_present(req["term"].lower(), term_text or quote_norm),
+                "quote_contains_term": any(
+                    p["normalized"] and term_present(req["term"].lower(), p["normalized"]) for p in passages
+                ),
                 # The judge says absent, yet the term occurs literally where the
                 # rubric looks for it (strategy; anywhere for a framework). The
                 # verdict stands: for a forbidden term a literal mention may be a
@@ -542,7 +499,6 @@ def counts(results: list[dict]) -> dict:
         "disagreements": n(lambda r: r["disagreement"]),
         "met_literal": n(lambda r: r["status"] == STATUS_MET and r.get("origin") == ORIGIN_LITERAL),
         "met_judge": n(lambda r: r["status"] == STATUS_MET and r.get("origin") == ORIGIN_JUDGE),
-        "quotes_key_value_boundary": n(lambda r: r.get("quote_mode") == QUOTE_MODE_KEY_VALUE),
         # Met on a verified quote that does not contain the term: a judgment of
         # meaning the code cannot check, counted so a reader can review it.
         "met_without_term_in_quote": n(

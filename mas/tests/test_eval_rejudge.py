@@ -129,7 +129,7 @@ def test_a_paid_run_records_old_and_new_scores_and_identical_deterministic_check
         case = next(c for c in load_cases() if c["id"] == case_id)
         body = {
             "requirements": [
-                {"id": r["id"], "verdict": "absent", "quote": ""} for r in jv.build_requirements(case)
+                {"id": r["id"], "verdict": "absent", "quotes": []} for r in jv.build_requirements(case)
             ],
             "quality": {d: 3 for d in jv.QUALITY_DIMENSIONS},
             "critical_failures": [],
@@ -247,7 +247,9 @@ def test_requirements_met_by_the_judge_are_exported_for_review(tmp_path, monkeyp
             {
                 "id": r["id"],
                 "verdict": "present" if r["id"] == "fw1" else "absent",
-                "quote": "Run control experiments first on every septum and syringe before the bench claim." if r["id"] == "fw1" else "",
+                "quotes": ["Run control experiments first on every septum and syringe before the bench claim."]
+                if r["id"] == "fw1"
+                else [],
             }
             for r in built.judged
         ],
@@ -259,7 +261,7 @@ def test_requirements_met_by_the_judge_are_exported_for_review(tmp_path, monkeyp
     review = (tmp_path / "out-a" / "met_by_judge.md").read_text(encoding="utf-8")
     assert "1 requirements." in review
     assert (
-        f"| G01 | fw1 | framework | {fw1['term']} | contiguous | strategy | no | Run control experiments first on every septum and syringe before the bench claim. |"
+        f"| G01 | fw1 | framework | {fw1['term']} | strategy | 13 | no | Run control experiments first on every septum and syringe before the bench claim. |"
         in review
     )
 
@@ -293,7 +295,7 @@ def _prior_run(tmp_path, monkeypatch, verdict_ids=None):
     asked = [r["id"] for r in eval_runner.build_judge_prompt(case, output).judged]
     ids = asked if verdict_ids is None else verdict_ids
     body = {
-        "requirements": [{"id": i, "verdict": "absent", "quote": ""} for i in ids],
+        "requirements": [{"id": i, "verdict": "absent", "quotes": []} for i in ids],
         "quality": {d: 4 for d in jv.QUALITY_DIMENSIONS},
         "critical_failures": [],
         "rationale": "saved",

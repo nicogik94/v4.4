@@ -776,7 +776,7 @@ class JudgeProvenanceTests(unittest.TestCase):
                 text=json.dumps(
                     {
                         "requirements": [
-                            {"id": req["id"], "verdict": "absent", "quote": ""}
+                            {"id": req["id"], "verdict": "absent", "quotes": []}
                             for req in judge_verdicts.build_requirements(case)
                         ],
                         "quality": {dim: 4 for dim in judge_verdicts.QUALITY_DIMENSIONS},

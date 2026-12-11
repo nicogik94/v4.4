@@ -91,7 +91,8 @@ DEFAULT_OUT_ROOT = "evals/out/rejudge"
 # run 48844214053 (artifact 16556928100). 3.0 overestimates on purpose.
 CHARS_PER_TOKEN_ESTIMATE = 3.0
 # Not measured yet: a judge response is about 300 tokens of ratings, failures
-# and rationale plus about 60 per requirement (a quote of at most 30 words).
+# and rationale plus about 60 per requirement (passages of about 25 words in
+# all). The worst case does not use these: it bills every call at max_tokens.
 TYPICAL_OUTPUT_TOKENS_BASE = 300
 TYPICAL_OUTPUT_TOKENS_PER_REQUIREMENT = 60
 # The holistic judge answered in 114-372 output tokens in that run.
@@ -576,10 +577,11 @@ def review_markdown(rows: list[dict]) -> str:
         "# Requirements met by the judge (not by a literal match)",
         "",
         f"{len(items)} requirements. Each was counted as met because the judge said present",
-        "and its quote was found in what the judge received. Whether the quote really",
-        "shows the requirement is a judgment the code cannot check.",
+        "and every one of its passages was found in what the judge received. Whether the",
+        "passages really show the requirement is a judgment the code cannot check.",
+        "Passages are separated by ` ‖ `.",
         "",
-        "| case | requirement | kind | term | quote found as | phase | term in quote | quote |",
+        "| case | requirement | kind | term | phase | words beyond name | term in passages | passages |",
         "|---|---|---|---|---|---|---|---|",
     ]
     for case_id, item in items:
@@ -588,10 +590,10 @@ def review_markdown(rows: list[dict]) -> str:
             item["id"],
             item["kind"],
             item["term"],
-            item.get("quote_mode"),
             ", ".join(item.get("quote_phases") or []),
+            item.get("quote_own_words"),
             "yes" if item.get("quote_contains_term") else "no",
-            item["quote"],
+            " ‖ ".join(q["text"] for q in item.get("quotes") or []),
         )
         lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     return "\n".join(lines) + "\n"

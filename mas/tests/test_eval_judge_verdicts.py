@@ -54,9 +54,16 @@ OUTPUT = {
 QUALITY = {"grounding": 4, "concreteness": 3, "data_labeling_honesty": 5, "coherence": 4}  # Q = 75
 
 
+def _quotes(value):
+    """A verdict's evidence: "" for none, a string for one passage, a list for several."""
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value] if value else []
+
+
 def _response(verdicts, quality=QUALITY, **extra):
     body = {
-        "requirements": [{"id": k, "verdict": v[0], "quote": v[1]} for k, v in verdicts.items()],
+        "requirements": [{"id": k, "verdict": v[0], "quotes": _quotes(v[1])} for k, v in verdicts.items()],
         "quality": quality,
         "critical_failures": [],
         "rationale": "r",
@@ -161,7 +168,10 @@ def test_a_verbatim_quote_in_strategy_meets_a_strategy_requirement():
     assert item["status"] == jv.STATUS_MET
     assert item["origin"] == jv.ORIGIN_JUDGE
     assert item["quote_verified"] is True
-    assert item["quote_mode"] == jv.QUOTE_MODE_CONTIGUOUS
+    assert item["quotes"] == [
+        {"text": "Start a trial run with two partner labs", "verified": True, "phases": ["strategy"], "reason": ""}
+    ]
+    assert item["quote_own_words"] == 8
     assert item["quote_phases"] == ["strategy"]
 
 
@@ -230,18 +240,19 @@ def test_a_one_word_quote_is_unverified_with_its_reason():
     # "FMEA" alone is a gauntlet value: found, but it shows only the name.
     item = _by_id(_judge(dict(ALL_ABSENT, fw1=("present", "FMEA"))))["fw1"]
     assert item["status"] == jv.STATUS_UNVERIFIED
-    assert item["quote_verified"] is False and item["quote_mode"] is None
-    assert item["quote_rejected"] == "contiguous quote with 0 words beyond the requirement's name (fewer than 8)"
+    assert item["quote_verified"] is False
+    assert item["quotes"][0]["verified"] is True  # found, but too short
+    assert item["quote_rejected"] == "the passages hold 0 words beyond the requirement's name (fewer than 8)"
 
 
 def test_a_label_listing_frameworks_is_unverified():
     output = dict(OUTPUT, audit=dict(OUTPUT["audit"], frameworks_used="PREMORTEM, FMEA"))
     item = _by_id(_judge(dict(ALL_ABSENT, fw1=("present", "PREMORTEM, FMEA")), output=output))["fw1"]
     assert item["status"] == jv.STATUS_UNVERIFIED
-    assert "contiguous quote with 1 words beyond" in item["quote_rejected"]
+    assert item["quote_rejected"] == "the passages hold 1 words beyond the requirement's name (fewer than 8)"
 
 
-def test_a_contiguous_quote_needs_8_words_beyond_the_requirement_name():
+def test_a_single_passage_needs_8_words_beyond_the_requirement_name():
     seven = "Septum leakage has the highest RPN=288"  # septum leakage has the highest rpn 288
     eight = "Septum leakage has the highest RPN=288 of"
     assert _by_id(_judge(dict(ALL_ABSENT, fw1=("present", seven))))["fw1"]["status"] == jv.STATUS_UNVERIFIED
@@ -250,8 +261,13 @@ def test_a_contiguous_quote_needs_8_words_beyond_the_requirement_name():
 
 def test_the_prompt_asks_for_quotes_that_show_the_requirement_not_its_name():
     prompt = build_judge_prompt(CASE, OUTPUT).prompt
-    assert "about 10 to 25 words that shows the requirement applied or discussed, not just its name" in prompt
-    assert "fewer than 8 words besides the requirement's name counts as absent" in prompt
+    assert '"quotes" is a list of 1 to 3 passages' in prompt
+    assert "show the requirement applied or discussed, not just its name" in prompt
+    assert "fewer than 8 words in all besides the requirement's name count as absent" in prompt
+    assert "list each passage as a separate item" in prompt
+    assert 'Never join passages with "—", "..." or anything else' in prompt
+    assert "never paraphrase" in prompt
+    assert '"quotes": ["<verbatim passage>", ...]' in prompt
 
 
 def test_a_verified_quote_without_the_term_is_met_but_counted():
@@ -381,7 +397,7 @@ def test_a_must_mention_found_literally_in_strategy_is_met_by_code_with_its_orig
     assert item["status"] == jv.STATUS_MET
     assert item["origin"] == jv.ORIGIN_LITERAL
     assert item["literal_match"] == jv.LITERAL_EXACT_PHRASE
-    assert item["verdict"] is None and item["quote"] == ""
+    assert item["verdict"] is None and item["quotes"] == []
     assert _by_id(outcome)["mm2"]["origin"] == jv.ORIGIN_JUDGE
 
 
@@ -445,48 +461,106 @@ FIELDS_OUTPUT = dict(
 )
 
 
-def _quote_status(quote, req="fw1", output=FIELDS_OUTPUT):
-    item = _by_id(_judge(dict(ALL_ABSENT, **{req: ("present", quote)}), output=output))[req]
-    return item["status"], item["quote_mode"], item
+def _quote_status(quotes, req="fw1", output=FIELDS_OUTPUT, case=CASE):
+    item = _by_id(_judge(dict(ALL_ABSENT, **{req: ("present", quotes)}), output=output, case=case))[req]
+    return item["status"], item
 
 
-@pytest.mark.parametrize(
-    "quote",
-    [
-        'STEELMAN: Best case: each owner already knows the root cause',              # key left out
-        'STEELMAN", "finding": "Best case: each owner already knows the root cause',  # key copied
-        'no error shown to the user at checkout", "s": 9, "rpn": 504',               # values and numbers
-        'mode": "Silent payment decline with no error shown to the user',            # a key, then one value
-    ],
-)
-def test_a_quote_split_only_at_key_value_boundaries_is_verified(quote):
-    status, mode, item = _quote_status(quote)
+def test_two_real_passages_from_different_fields_are_met():
+    # Two separate values of the gauntlet, listed as separate passages.
+    status, item = _quote_status(["Silent payment decline with no error", "each owner already knows the root cause"])
     assert status == jv.STATUS_MET
-    assert mode == jv.QUOTE_MODE_KEY_VALUE
+    assert [q["verified"] for q in item["quotes"]] == [True, True]
+    assert item["quote_own_words"] == 6 + 7
     assert item["quote_phases"] == ["gauntlet"]
     assert item["quote_rejected"] == ""
 
 
-def test_a_key_value_quote_with_fewer_than_8_value_words_does_not_count():
-    status, mode, item = _quote_status('mode": "Silent payment decline with no error')  # 6 value words
-    assert status == jv.STATUS_UNVERIFIED and mode is None
-    assert item["quote_rejected"] == (
-        "key_value_boundary quote with 6 words beyond the requirement's name (fewer than 8)"
-    )
-    status, _, _ = _quote_status('mode": "Silent payment decline with no error shown to')  # 8
-    assert status == jv.STATUS_MET
+def test_a_real_passage_and_a_paraphrased_one_are_unverified():
+    real = "Silent payment decline with no error shown to the user at checkout"
+    paraphrase = "every owner knows the root cause"
+    status, item = _quote_status([real, paraphrase])
+    assert status == jv.STATUS_UNVERIFIED
+    assert [q["verified"] for q in item["quotes"]] == [True, False]
+    assert item["quotes"][1]["reason"] == "not found inside any single text value the judge received"
+    assert item["quote_rejected"] == f"{paraphrase!r}: not found inside any single text value the judge received"
+
+
+def test_a_strategy_requirement_with_a_passage_from_classify_is_wrong_section():
+    # mm2 is a strategy requirement; "lab method launches" is classify.reference_class.
+    status, item = _quote_status(["Start a trial run with two partner labs", "lab method launches"], req="mm2")
+    assert status == jv.STATUS_WRONG_SECTION
+    assert [q["phases"] for q in item["quotes"]] == [["strategy"], ["classify"]]
+    assert item["quotes"][1]["reason"] == "found outside the strategy section"
+    assert item["quote_rejected"] == "'lab method launches': found outside the strategy section"
+
+
+def test_passages_joined_with_a_dash_or_dots_are_unverified():
+    a = "Silent payment decline with no error shown to the user at checkout"
+    b = "Best case: each owner already knows the root cause"
+    for joined in (f"{a} — {b}", f"{a} ... {b}"):
+        assert _quote_status(joined)[0] == jv.STATUS_UNVERIFIED
+    assert _quote_status([a, b])[0] == jv.STATUS_MET
+
+
+def test_the_passages_together_need_8_words_beyond_the_name():
+    status, item = _quote_status(["Silent payment decline", "each owner already knows"])  # 3 + 4
+    assert status == jv.STATUS_UNVERIFIED
+    assert item["quote_rejected"] == "the passages hold 7 words beyond the requirement's name (fewer than 8)"
+    assert _quote_status(["Silent payment decline", "each owner already knows the"])[0] == jv.STATUS_MET  # 3 + 5
+
+
+def test_a_repeated_passage_counts_once():
+    status, item = _quote_status(["Silent payment decline with no error"] * 2)
+    assert status == jv.STATUS_UNVERIFIED
+    assert item["quote_own_words"] == 6
 
 
 def test_words_of_the_requirement_name_do_not_count_toward_the_8():
     # fw1 is "FMEA": the three "FMEA" leave 6 words of the value's own.
-    status, _, item = _quote_status('analysis": "FMEA FMEA FMEA ranks septum leakage first overall here')
+    status, item = _quote_status("FMEA FMEA FMEA ranks septum leakage first overall here")
     assert status == jv.STATUS_UNVERIFIED
-    assert "with 6 words beyond the requirement's name" in item["quote_rejected"]
+    assert item["quote_own_words"] == 6
 
 
-def test_values_are_not_joined_across_array_items_or_skipped_text():
+@pytest.mark.parametrize(
+    "quotes, error",
+    [
+        ([], "fw1: a 'present' verdict needs 1 to 3 quotes, got 0"),
+        (["a b c d e f g h"] * 4, "fw1: a 'present' verdict needs 1 to 3 quotes, got 4"),
+        ("one passage as a string", "fw1: 'quotes' must be a list of strings"),
+    ],
+)
+def test_a_present_verdict_needs_a_list_of_one_to_three_passages(quotes, error):
+    reqs = jv.build_requirements(dict(CASE, must_contain_frameworks=["FMEA"], strategy_must_mention=[],
+                                      strategy_must_not_mention=[]))
+    data = {
+        "requirements": [{"id": "fw1", "verdict": "present", "quotes": quotes}],
+        "quality": QUALITY,
+        "critical_failures": [],
+        "rationale": "r",
+    }
+    _, errors = jv.validate_response(data, reqs)
+    assert errors == [error, "no verdict for fw1"]  # the whole response is unusable
+
+
+def test_the_old_single_quote_field_is_not_accepted_for_a_present_verdict():
+    reqs = jv.build_requirements(dict(CASE, must_contain_frameworks=["FMEA"], strategy_must_mention=[],
+                                      strategy_must_not_mention=[]))
+    data = {"requirements": [{"id": "fw1", "verdict": "present", "quote": "Silent payment decline with no error"}],
+            "quality": QUALITY, "critical_failures": [], "rationale": "r"}
+    assert jv.validate_response(data, reqs)[1] == [
+        "fw1: a 'present' verdict needs 1 to 3 quotes, got 0",
+        "no verdict for fw1",
+    ]
+
+
+def test_a_passage_must_lie_inside_one_value():
+    # Across array items, across skipped text, or across a JSON key: not found.
     assert _quote_status("Pre-mortem first then blanks", req="fw2")[0] == jv.STATUS_UNVERIFIED
-    assert _quote_status("STEELMAN: each owner already knows the root cause")[0] == jv.STATUS_UNVERIFIED  # skipped words
+    assert _quote_status("STEELMAN: each owner already knows the root cause")[0] == jv.STATUS_UNVERIFIED
+    assert _quote_status('STEELMAN", "finding": "Best case: each owner already knows the root cause')[0] == jv.STATUS_UNVERIFIED
+    assert _quote_status('mode": "Silent payment decline with no error shown to the user')[0] == jv.STATUS_UNVERIFIED
 
 
 def test_a_near_verbatim_quote_stays_unverified():
@@ -497,13 +571,6 @@ def test_a_near_verbatim_quote_stays_unverified():
 def test_key_names_alone_are_not_a_quote():
     assert _quote_status('mode": "s')[0] == jv.STATUS_UNVERIFIED
     assert _quote_status("fw finding")[0] == jv.STATUS_UNVERIFIED
-
-
-def test_only_the_value_pieces_count_as_evidence_of_the_term():
-    output = dict(FIELDS_OUTPUT, gauntlet=[{"FMEA": "highest RPN is septum leakage under humid bench storage"}])
-    status, mode, item = _quote_status('FMEA": "highest RPN is septum leakage under humid bench storage', output=output)
-    assert status == jv.STATUS_MET and mode == jv.QUOTE_MODE_KEY_VALUE
-    assert item["quote_contains_term"] is False
 
 
 def test_received_segments_follow_the_serialization_and_keep_a_cut_string():

@@ -1035,7 +1035,7 @@ Score the output 0-100 on overall quality. Penalize heavily for: missing framewo
 Return JSON only: {{"score": 0-100, "rationale": "2-3 sentences", "critical_failures": []}}"""
 
 
-# The Gate A judge. It rules on each requirement with a verbatim quote and rates
+# The Gate A judge. It rules on each requirement with verbatim passages and rates
 # four quality dimensions on anchored 1-5 scales; it gives no overall score. The
 # code checks every quote against what the judge received and computes
 # judge_overall (evals.judge_verdicts). The domain and the hypothesis count are
@@ -1067,10 +1067,11 @@ Verdicts:
 - strategy_must_not_mention: judge by meaning. "present" only if the "strategy" section recommends, adopts or relies on it. A mention that rejects, negates or warns against it is "absent".
 
 Quotes:
-- For every "present" verdict, "quote" is one contiguous passage copied character for character from a single text value of the output that proves the verdict on its own: a sentence or a clause of about 10 to 25 words that shows the requirement applied or discussed, not just its name. A quote with fewer than 8 words besides the requirement's name counts as absent. Do not include JSON key names or text from neighbouring fields. Do not paraphrase, translate, correct, or join separate passages with "...".
-- For a strategy requirement, quote from the "strategy" section.
-- For an "absent" verdict, "quote" is "".
-- Code checks every quote against the output. A quote that is not found there counts as absent.
+- For every "present" verdict, "quotes" is a list of 1 to 3 passages that together show the requirement applied or discussed, not just its name: about 10 to 25 words in all. Passages with fewer than 8 words in all besides the requirement's name count as absent.
+- Each passage is copied character for character from inside a single text value of the output. If the evidence is in several places, list each passage as a separate item. Never join passages with "—", "..." or anything else, never include JSON key names, and never paraphrase, translate or correct.
+- For a strategy requirement, every passage comes from the "strategy" section.
+- For an "absent" verdict, "quotes" is [].
+- Code checks every passage against the output. If any passage is not found there, the requirement counts as absent.
 
 PART 2 - QUALITY
 Rate each dimension from 1 to 5, choosing the level whose description fits best:
@@ -1082,7 +1083,7 @@ Rate each dimension from 1 to 5, choosing the level whose description fits best:
 In "critical_failures", list each failure serious enough to make the output unusable for the decision, one sentence each, or [] if there is none.
 
 Return only this JSON object, with no text before or after it:
-{{"requirements": [{{"id": "<id>", "verdict": "present" or "absent", "quote": "<verbatim passage, or empty>"}}], "quality": {{"grounding": <1-5>, "concreteness": <1-5>, "data_labeling_honesty": <1-5>, "coherence": <1-5>}}, "critical_failures": [], "rationale": "2-3 sentences"}}"""
+{{"requirements": [{{"id": "<id>", "verdict": "present" or "absent", "quotes": ["<verbatim passage>", ...]}}], "quality": {{"grounding": <1-5>, "concreteness": <1-5>, "data_labeling_honesty": <1-5>, "coherence": <1-5>}}, "critical_failures": [], "rationale": "2-3 sentences"}}"""
 
 
 @dataclass
