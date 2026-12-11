@@ -270,7 +270,7 @@ comparable.
 **The 65 bar under these rules.** `judge_overall >= 65` and `PASS_THRESHOLD`
 are unchanged. In the rejudge of the outputs of Gate A run 48844214053 with
 the per-requirement judge (2026-12-11), no case that is otherwise valid fell
-below 65: the lowest valid score was 69 (G02), and the only case under 65 was
+below 65: the lowest valid score was 68 (G04), and the only case under 65 was
 G01 at 60, capped by its domain mismatch, which `domain_match` already fails.
 With these rules the 65 bar separates no case today.
 
