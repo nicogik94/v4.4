@@ -529,6 +529,24 @@ def test_a_repeated_passage_counts_once():
     assert item["quote_own_words"] == 6
 
 
+def test_overlapping_or_nested_passages_count_each_output_word_once():
+    # Codex's example: the output holds 4 words beyond the name; three nested
+    # passages of it must not add up to 11.
+    output = dict(FIELDS_OUTPUT, gauntlet=[{"fw": "x", "finding": "FMEA ranks failure modes now"}])
+    quotes = ["FMEA ranks failure modes now", "ranks failure modes now", "failure modes now"]
+    status, item = _quote_status(quotes, output=output)
+    assert status == jv.STATUS_UNVERIFIED
+    assert item["quote_own_words"] == 4
+    assert item["quote_rejected"] == "the passages hold 4 words beyond the requirement's name (fewer than 8)"
+
+
+def test_overlapping_passages_still_add_their_new_words():
+    # "Silent payment decline with no" (5) + "with no error shown to the user" (7), 2 shared: 10.
+    status, item = _quote_status(["Silent payment decline with no", "with no error shown to the user"])
+    assert status == jv.STATUS_MET
+    assert item["quote_own_words"] == 5 + 7 - 2
+
+
 def test_words_of_the_requirement_name_do_not_count_toward_the_8():
     # fw1 is "FMEA": the three "FMEA" leave 6 words of the value's own.
     status, item = _quote_status("FMEA FMEA FMEA ranks septum leakage first overall here")

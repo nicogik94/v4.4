@@ -60,7 +60,8 @@ ORIGIN_JUDGE = "judge"      # ruled on by the judge, with a quote
 LITERAL_EXACT_PHRASE = "exact_phrase"
 
 # A "present" verdict carries 1 to MAX_QUOTES passages. Each must lie inside one
-# text value; together (duplicates counted once) they must hold at least
+# text value; together (each word of the output counted once, however many
+# passages cover it) they must hold at least
 # QUOTE_MIN_OWN_WORDS words that are not words of the requirement's name: a bare
 # name or a label such as "PREMORTEM, FMEA" is not evidence.
 MAX_QUOTES = 3
@@ -305,6 +306,19 @@ def phase_values(segments: list[tuple], phase: str, normalize) -> list[str]:
     return [normalize(text) for seg_phase, kind, text in segments if seg_phase == phase and kind == "value"]
 
 
+def _first_span(values_by_phase: dict[str, list[str]], needle_norm: str) -> list[tuple]:
+    """The word positions (phase, value index, word index) of the first place a
+    normalized passage occurs, in phase order then value order."""
+    needle = needle_norm.split()
+    for phase, values in values_by_phase.items():
+        for value_index, value in enumerate(values):
+            words = value.split()
+            for start in range(len(words) - len(needle) + 1):
+                if words[start : start + len(needle)] == needle:
+                    return [(phase, value_index, start + k) for k in range(len(needle))]
+    return []
+
+
 def _in_any(values: list[str], needle_norm: str) -> bool:
     return any(_contains(value, needle_norm) for value in values)
 
@@ -337,6 +351,10 @@ def verify(
     # passage must lie inside one of them.
     values_by_phase = {phase: phase_values(segments, phase, normalize) for phase in visible}
     all_values = [value for values in values_by_phase.values() for value in values]
+
+    def word_at(position: tuple) -> str:
+        phase, value_index, word_index = position
+        return values_by_phase[phase][value_index].split()[word_index]
     strategy_values = values_by_phase.get(STRATEGY_PHASE, [])
 
     def check_passage(text: str) -> dict:
@@ -348,7 +366,14 @@ def verify(
             first = first or candidate
             phases = [phase for phase, values in values_by_phase.items() if any(_contains(v, candidate) for v in values)]
             if phases:
-                return {"text": text, "normalized": candidate, "verified": True, "phases": phases, "reason": ""}
+                return {
+                    "text": text,
+                    "normalized": candidate,
+                    "verified": True,
+                    "phases": phases,
+                    "reason": "",
+                    "span": _first_span(values_by_phase, candidate),
+                }
         return {
             "text": text,
             "normalized": first,
@@ -385,8 +410,10 @@ def verify(
             if passage["verified"] and req["kind"] != KIND_FRAMEWORK and STRATEGY_PHASE not in passage["phases"]:
                 passage["reason"] = "found outside the strategy section"
         name_words = set(normalize(req["term"]).split())
-        distinct = list(dict.fromkeys(p["normalized"] for p in passages if p["verified"]))
-        own_words = sum(1 for text in distinct for word in text.split() if word not in name_words)
+        # Words are counted by position in the output, so overlapping, nested
+        # or repeated passages count the same words once.
+        covered = {position for p in passages if p["verified"] for position in p["span"]}
+        own_words = sum(1 for position in covered if word_at(position) not in name_words)
         not_found = [p for p in passages if not p["verified"]]
         outside = [p for p in passages if p["verified"] and p["reason"]]
         rejected = ""
