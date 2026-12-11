@@ -361,21 +361,34 @@ def test_a_verdict_for_a_literal_term_is_refused_as_unknown():
     assert "unknown requirement id 'mm1'" in outcome.rationale
 
 
-def test_literal_matches_use_strategy_values_only_and_record_how_they_matched():
+LITERAL_OUTPUT = dict(OUTPUT, strategy={
+    "executive_strategy": "Run control experiments; the decision has low irreversibility.",
+    "actions": ["Partner labs act first", "the owner signs off"],
+    "pilot_program": "a key is never a literal match",
+})
+
+
+def test_only_the_exact_phrase_as_whole_words_in_strategy_values_is_literal():
     terms = ["control experiments", "reversibility", "partner owner", "pilot program"]
     reqs = jv.build_requirements(dict(CASE, strategy_must_mention=terms))
-    output = dict(OUTPUT, strategy={
-        "executive_strategy": "Run control experiments; the decision has low irreversibility.",
-        "actions": ["Partner labs act first", "the owner signs off"],
-        "pilot_program": "a key is never a literal match",
-    })
-    received = json.dumps(eval_runner._compact_output_for_judge(output), default=str)
-    found = jv.literal_must_mentions(reqs, received)
-    assert found == {
-        "mm1": {"match": jv.LITERAL_EXACT_PHRASE},
-        "mm2": {"match": jv.LITERAL_SUBSTRING},   # inside "irreversibility"
-        "mm3": {"match": jv.LITERAL_ALL_TOKENS},  # "partner" and "owner" apart
-    }
+    received = json.dumps(eval_runner._compact_output_for_judge(LITERAL_OUTPUT), default=str)
+    # "reversibility" only inside "irreversibility", "partner" and "owner" only
+    # apart, "pilot program" only as a key: none of them is literal.
+    assert jv.literal_must_mentions(reqs, received) == {"mm1": {"match": jv.LITERAL_EXACT_PHRASE}}
+
+
+def test_reversibility_inside_irreversibility_goes_to_the_judge_with_a_quote():
+    case = dict(CASE, strategy_must_mention=["reversibility"])
+    built = build_judge_prompt(case, LITERAL_OUTPUT)
+    assert built.literal == {}
+    assert "- mm1 [strategy_must_mention] reversibility" in built.prompt
+    verdicts = {"fw1": ("absent", ""), "fw2": ("absent", ""), "mnm1": ("absent", ""),
+                "mm1": ("present", "the decision has low irreversibility.")}
+    outcome = score_judge_response(case, LITERAL_OUTPUT, built, _response(verdicts))
+    item = _by_id(outcome)["mm1"]
+    assert item["origin"] == jv.ORIGIN_JUDGE
+    assert item["status"] == jv.STATUS_MET
+    assert outcome.verdicts["counts"]["met_literal"] == 0
 
 
 def test_a_literal_match_needs_the_term_in_the_strategy_the_judge_received():
@@ -392,8 +405,10 @@ def test_a_literal_match_needs_the_term_in_the_strategy_the_judge_received():
 FIELDS_OUTPUT = dict(
     OUTPUT,
     gauntlet=[
-        {"fw": "STEELMAN", "finding": "Best case: each owner knows the root cause."},
-        {"fw": "FMEA", "mode": "Silent decline with no error", "s": 9, "rpn": 504},
+        {"fw": "STEELMAN", "finding": "Best case: each owner already knows the root cause."},
+        {"fw": "FMEA", "mode": "Silent payment decline with no error shown to the user at checkout",
+         "s": 9, "rpn": 504},
+        {"analysis": "FMEA FMEA FMEA ranks septum leakage first overall here"},
     ],
     audit={"data_based": False, "notes": ["Pre-mortem first", "then blanks"]},
 )
@@ -407,10 +422,10 @@ def _quote_status(quote, req="fw1", output=FIELDS_OUTPUT):
 @pytest.mark.parametrize(
     "quote",
     [
-        'STEELMAN: Best case: each owner knows',               # key left out between two values
-        'STEELMAN", "finding": "Best case: each owner knows',   # key copied between two values
-        'Silent decline with no error", "s": 9, "rpn": 504',     # values, numbers and keys
-        'mode": "Silent decline with no error',                  # a copied key, then one value
+        'STEELMAN: Best case: each owner already knows the root cause',              # key left out
+        'STEELMAN", "finding": "Best case: each owner already knows the root cause',  # key copied
+        'no error shown to the user at checkout", "s": 9, "rpn": 504',               # values and numbers
+        'mode": "Silent payment decline with no error shown to the user',            # a key, then one value
     ],
 )
 def test_a_quote_split_only_at_key_value_boundaries_is_verified(quote):
@@ -418,16 +433,32 @@ def test_a_quote_split_only_at_key_value_boundaries_is_verified(quote):
     assert status == jv.STATUS_MET
     assert mode == jv.QUOTE_MODE_KEY_VALUE
     assert item["quote_phases"] == ["gauntlet"]
+    assert item["quote_rejected"] == ""
+
+
+def test_a_key_value_quote_with_fewer_than_8_value_words_does_not_count():
+    status, mode, item = _quote_status('mode": "Silent payment decline with no error')  # 6 value words
+    assert status == jv.STATUS_UNVERIFIED and mode is None
+    assert item["quote_rejected"] == "key_value_boundary with 6 value words (fewer than 8)"
+    status, _, _ = _quote_status('mode": "Silent payment decline with no error shown to')  # 8
+    assert status == jv.STATUS_MET
+
+
+def test_words_of_the_requirement_name_do_not_count_toward_the_8():
+    # fw1 is "FMEA": the three "FMEA" leave 6 words of the value's own.
+    status, _, item = _quote_status('analysis": "FMEA FMEA FMEA ranks septum leakage first overall here')
+    assert status == jv.STATUS_UNVERIFIED
+    assert "with 6 value words" in item["quote_rejected"]
 
 
 def test_values_are_not_joined_across_array_items_or_skipped_text():
     assert _quote_status("Pre-mortem first then blanks", req="fw2")[0] == jv.STATUS_UNVERIFIED
-    assert _quote_status("STEELMAN: each owner knows")[0] == jv.STATUS_UNVERIFIED  # value words skipped
+    assert _quote_status("STEELMAN: each owner already knows the root cause")[0] == jv.STATUS_UNVERIFIED  # skipped words
 
 
 def test_a_near_verbatim_quote_stays_unverified():
-    assert _quote_status("Silent decline with no error message")[0] == jv.STATUS_UNVERIFIED
-    assert _quote_status("Silent declines with no error")[0] == jv.STATUS_UNVERIFIED
+    assert _quote_status("Silent payment decline with no error message shown to the user")[0] == jv.STATUS_UNVERIFIED
+    assert _quote_status("Silent payment declines with no error shown to the user")[0] == jv.STATUS_UNVERIFIED
 
 
 def test_key_names_alone_are_not_a_quote():
@@ -436,8 +467,8 @@ def test_key_names_alone_are_not_a_quote():
 
 
 def test_only_the_value_pieces_count_as_evidence_of_the_term():
-    output = dict(FIELDS_OUTPUT, gauntlet=[{"FMEA": "highest RPN is septum leakage"}])
-    status, mode, item = _quote_status('FMEA": "highest RPN is septum leakage', output=output)
+    output = dict(FIELDS_OUTPUT, gauntlet=[{"FMEA": "highest RPN is septum leakage under humid bench storage"}])
+    status, mode, item = _quote_status('FMEA": "highest RPN is septum leakage under humid bench storage', output=output)
     assert status == jv.STATUS_MET and mode == jv.QUOTE_MODE_KEY_VALUE
     assert item["quote_contains_term"] is False
 

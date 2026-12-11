@@ -47,10 +47,14 @@ STATUS_CLEAR = "clear"                  # forbidden term absent
 ORIGIN_LITERAL = "literal"  # strategy_must_mention found in strategy by _term_present; not asked
 ORIGIN_JUDGE = "judge"      # ruled on by the judge, with a quote
 
-# How _term_present found a literal strategy_must_mention.
+# A literal strategy_must_mention is only the exact normalized phrase, as
+# whole words ("reversibility" does not match "irreversibility").
 LITERAL_EXACT_PHRASE = "exact_phrase"
-LITERAL_SUBSTRING = "substring"
-LITERAL_ALL_TOKENS = "all_tokens"
+
+# A quote verified across a key/value boundary counts only if its value pieces
+# hold at least this many words that are not words of the requirement's name,
+# so a key named after the requirement plus a few words is not evidence.
+KEY_VALUE_MIN_VALUE_WORDS = 8
 
 # How a verified quote was found.
 QUOTE_MODE_CONTIGUOUS = "contiguous"            # inside one text value
@@ -110,31 +114,20 @@ def build_requirements(case: dict) -> list[dict]:
 
 
 def literal_must_mentions(requirements: list[dict], received: str) -> dict[str, dict]:
-    """The strategy_must_mention terms found in the strategy the judge received.
+    """The strategy_must_mention terms found literally in the strategy the judge received.
 
-    Matched with the harness's own _term_present on the normalized text values
-    (never the keys) of the "strategy" phase inside ``received``. Such a term is
-    met without asking the judge. ``match`` says how _term_present found it:
-    the whole phrase as whole words, the phrase inside longer words (its plain
-    substring test: "reversibility" in "irreversibility"), or, its fallback for
-    multi-word terms, every significant word somewhere in the strategy.
+    Literal means the exact normalized phrase, as whole words, inside the text
+    values (never the keys) of the "strategy" phase in ``received``. Such a term
+    is met without asking the judge. A term whose words occur only apart, or
+    only inside longer words, is put to the judge like any other.
     """
-    normalize, term_present = _text_ops()
+    normalize, _ = _text_ops()
     strategy = phase_value_text(received_segments(received), STRATEGY_PHASE, normalize)
-    found: dict[str, dict] = {}
-    for req in requirements:
-        if req["kind"] != KIND_MUST_MENTION:
-            continue
-        if term_present(req["term"], strategy):
-            term = normalize(req["term"])
-            if _contains(strategy, term):
-                match = LITERAL_EXACT_PHRASE
-            elif term and term in strategy:
-                match = LITERAL_SUBSTRING
-            else:
-                match = LITERAL_ALL_TOKENS
-            found[req["id"]] = {"match": match}
-    return found
+    return {
+        req["id"]: {"match": LITERAL_EXACT_PHRASE}
+        for req in requirements
+        if req["kind"] == KIND_MUST_MENTION and _contains(strategy, normalize(req["term"]))
+    }
 
 
 def format_requirements(requirements: list[dict]) -> str:
@@ -390,6 +383,7 @@ def verify(
                     "status": STATUS_MET,
                     "quote_verified": None,
                     "quote_mode": None,
+                    "quote_rejected": "",
                     "quote_phases": [STRATEGY_PHASE],
                     "quote_contains_term": None,
                     "disagreement": False,
@@ -403,6 +397,7 @@ def verify(
         verified = False
         mode = None
         term_text = ""
+        rejected = ""
         # The judge reads JSON-escaped text (json.dumps escapes non-ASCII as
         # \uXXXX), so it may copy an escape sequence rather than the character.
         # Both readings are tried; either must be found in the same places.
@@ -424,9 +419,20 @@ def verify(
                 }
                 matched = {phase: text for phase, text in matched.items() if text}
                 if matched:
-                    phases, verified, mode = list(matched), True, QUOTE_MODE_KEY_VALUE
-                    # Only the value pieces count as evidence of the term.
-                    term_text = next(iter(matched.values()))
+                    # Only the value pieces count, and only with enough words of
+                    # their own beyond the requirement's name.
+                    name_words = set(normalize(req["term"]).split())
+                    value_text = next(iter(matched.values()))
+                    value_words = sum(1 for word in value_text.split() if word not in name_words)
+                    if value_words >= KEY_VALUE_MIN_VALUE_WORDS:
+                        phases, verified, mode = list(matched), True, QUOTE_MODE_KEY_VALUE
+                        term_text = value_text
+                    else:
+                        phases = list(matched)
+                        rejected = (
+                            f"key_value_boundary with {value_words} value words "
+                            f"(fewer than {KEY_VALUE_MIN_VALUE_WORDS})"
+                        )
                     break
         term_norm = normalize(req["term"])
         scope_text = all_values if req["kind"] == KIND_FRAMEWORK else strategy_text
@@ -455,6 +461,7 @@ def verify(
                 "status": status,
                 "quote_verified": verified,
                 "quote_mode": mode,
+                "quote_rejected": rejected,
                 "quote_phases": phases,
                 "quote_contains_term": bool(term_text or quote_norm)
                 and term_present(req["term"].lower(), term_text or quote_norm),
