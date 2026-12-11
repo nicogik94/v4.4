@@ -129,16 +129,18 @@ def literal_must_mentions(requirements: list[dict], received: str) -> dict[str, 
     """The strategy_must_mention terms found literally in the strategy the judge received.
 
     Literal means the exact normalized phrase, as whole words, inside the text
-    values (never the keys) of the "strategy" phase in ``received``. Such a term
-    is met without asking the judge. A term whose words occur only apart, or
-    only inside longer words, is put to the judge like any other.
+    values (never the keys) of the "strategy" phase in ``received``, each value
+    on its own: a phrase that only spans the end of one value and the start of
+    the next is not there. Such a term is met without asking the judge. A term
+    whose words occur only apart, or only inside longer words, is put to the
+    judge like any other.
     """
     normalize, _ = _text_ops()
-    strategy = phase_value_text(received_segments(received), STRATEGY_PHASE, normalize)
+    strategy = phase_values(received_segments(received), STRATEGY_PHASE, normalize)
     return {
         req["id"]: {"match": LITERAL_EXACT_PHRASE}
         for req in requirements
-        if req["kind"] == KIND_MUST_MENTION and _contains(strategy, normalize(req["term"]))
+        if req["kind"] == KIND_MUST_MENTION and _in_any(strategy, normalize(req["term"]))
     }
 
 
@@ -298,10 +300,13 @@ def received_segments(received: str) -> list[tuple]:
     return segments
 
 
-def phase_value_text(segments: list[tuple], phase: str, normalize) -> str:
-    return " ".join(
-        normalize(text) for seg_phase, kind, text in segments if seg_phase == phase and kind == "value"
-    ).strip()
+def phase_values(segments: list[tuple], phase: str, normalize) -> list[str]:
+    """The phase's text values, normalized, one by one (never joined)."""
+    return [normalize(text) for seg_phase, kind, text in segments if seg_phase == phase and kind == "value"]
+
+
+def _in_any(values: list[str], needle_norm: str) -> bool:
+    return any(_contains(value, needle_norm) for value in values)
 
 
 def verify(
@@ -330,13 +335,9 @@ def verify(
     visible = [phase for phase in visible_phases if phase in compact]
     # Each text value the judge received, normalized, per visible phase: a
     # passage must lie inside one of them.
-    phase_values = {
-        phase: [normalize(text) for seg_phase, kind, text in segments if seg_phase == phase and kind == "value"]
-        for phase in visible
-    }
-    phase_text = {phase: " ".join(values) for phase, values in phase_values.items()}
-    all_values = " ".join(phase_text.values())
-    strategy_text = phase_text.get(STRATEGY_PHASE, "")
+    values_by_phase = {phase: phase_values(segments, phase, normalize) for phase in visible}
+    all_values = [value for values in values_by_phase.values() for value in values]
+    strategy_values = values_by_phase.get(STRATEGY_PHASE, [])
 
     def check_passage(text: str) -> dict:
         # The judge reads JSON-escaped text (json.dumps escapes non-ASCII as
@@ -345,7 +346,7 @@ def verify(
         first = ""
         for candidate in dict.fromkeys(normalize(t) for t in (text, decode_json_text(text)) if t):
             first = first or candidate
-            phases = [phase for phase, values in phase_values.items() if any(_contains(v, candidate) for v in values)]
+            phases = [phase for phase, values in values_by_phase.items() if any(_contains(v, candidate) for v in values)]
             if phases:
                 return {"text": text, "normalized": candidate, "verified": True, "phases": phases, "reason": ""}
         return {
@@ -400,8 +401,8 @@ def verify(
         phases = sorted({phase for p in passages for phase in p["phases"]})
 
         term_norm = normalize(req["term"])
-        scope_text = all_values if req["kind"] == KIND_FRAMEWORK else strategy_text
-        literal_in_scope = _contains(scope_text, term_norm)
+        scope_values = all_values if req["kind"] == KIND_FRAMEWORK else strategy_values
+        literal_in_scope = _in_any(scope_values, term_norm)
 
         if verdict["verdict"] == VERDICT_ABSENT:
             status = STATUS_CLEAR if req["kind"] == KIND_MUST_NOT_MENTION else STATUS_ABSENT

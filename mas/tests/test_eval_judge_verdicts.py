@@ -416,6 +416,27 @@ def test_only_the_exact_phrase_as_whole_words_in_strategy_values_is_literal():
     assert jv.literal_must_mentions(reqs, received) == {"mm1": {"match": jv.LITERAL_EXACT_PHRASE}}
 
 
+def test_a_phrase_spanning_two_strategy_values_is_not_literal():
+    # "control" ends one value and "experiments" starts the next: the phrase is in neither.
+    output = dict(OUTPUT, strategy={
+        "action": "Keep spending under control",
+        "next_action": "Experiments are deferred until next year",
+    })
+    received = json.dumps(eval_runner._compact_output_for_judge(output), default=str)
+    reqs = jv.build_requirements(dict(CASE, strategy_must_mention=["control experiments"]))
+    assert jv.literal_must_mentions(reqs, received) == {}
+    built = build_judge_prompt(dict(CASE, strategy_must_mention=["control experiments"]), output)
+    assert "- mm1 [strategy_must_mention] control experiments" in built.prompt
+
+
+def test_a_term_spanning_two_values_is_not_a_disagreement():
+    # Judged absent; "skip" ends one value and "controls" starts the next.
+    output = dict(OUTPUT, strategy={"a": "Never skip", "b": "controls are cheap", "c": "Run control experiments now"})
+    item = _by_id(_judge(ALL_ABSENT, output=output))["mnm1"]
+    assert item["status"] == jv.STATUS_CLEAR
+    assert item["disagreement"] is False
+
+
 def test_reversibility_inside_irreversibility_goes_to_the_judge_with_a_quote():
     case = dict(CASE, strategy_must_mention=["reversibility"])
     built = build_judge_prompt(case, LITERAL_OUTPUT)
