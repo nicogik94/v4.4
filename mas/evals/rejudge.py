@@ -1,0 +1,654 @@
+"""Rejudge saved case outputs with the current Gate A judge. Observational: not a release gate.
+
+Takes a report directory written by run_evals (its summary.json and the full
+output of each case in cases/<id>.json, as Gate A uploads them) and runs only
+the judge again, through the same judge_case() Gate A uses: same prompt, model,
+max_tokens, temperature and system prompt. No phase of the workflow runs, so the
+outputs, and therefore the deterministic checks, are exactly those of the
+original run; the script recomputes them and reports any difference.
+
+Before anything else it checks that the saved outputs are what the original
+judge saw: the serialized compact view of every case must have the length the
+original run recorded (provenance judge.input_chars_pre_truncation). A case
+whose length differs is refused.
+
+By default it calls no provider: it builds every judge prompt locally, prints
+the estimated cost and exits. Calling the judge requires --spend and --max-usd,
+and is refused when the worst case exceeds --max-usd.
+
+Two judges can be run on the same outputs (--design):
+
+* ``a`` (default): the current Gate A judge, judge_case(): per-requirement
+  verdicts with verified quotes; judge_overall computed in code.
+* ``current``: the holistic 0-100 judge Gate A ran before it, reproduced
+  exactly as judge_case() was at 709d8aa (JUDGE_PROMPT_TEMPLATE, max_tokens
+  1000), as a control for run-to-run noise.
+
+A judgment counts only if the judge model itself answered: a case whose
+provider-observed model (provenance effective_model) is not JUDGE_MODEL, or
+whose call used a fallback, is recorded as invalid and not scored.
+
+Usage (from mas/):
+    python -m evals.rejudge --report path/to/gate-a-report             # estimate only
+    python -m evals.rejudge --report path/to/gate-a-report --design current
+    python -m evals.rejudge --report path/to/gate-a-report --cases G01,G04
+    python -m evals.rejudge --report path/to/gate-a-report \\
+        --spend --max-usd 15                                            # billable
+
+The results go to a new directory (default evals/out/rejudge/<UTC time>), never
+into the report directory: summary.json with, per case, the original score and
+verdict, the new judge record (raw response, verified verdicts, Q, C, caps) and
+the recomputed deterministic checks; and table.md, one row per case.
+
+The worst case is a ceiling on what the code can bill, not a forecast: every
+request the judge call may send (every model the gateway may fall back to,
+every gateway retry and every retry the provider SDK makes on its own), each
+answered at that model's max_tokens and priced at that model.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import dataclasses
+import json
+import math
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import llm_client  # noqa: E402
+from config import ModelConfig, Provider, RUNTIME_LAYER  # noqa: E402
+from evals import judge_verdicts  # noqa: E402
+from evals import provenance  # noqa: E402
+from evals import run_evals as ev  # noqa: E402
+# Prices and retry counts are taken from the classify-only check so the two
+# estimates cannot drift apart.
+from evals.run_classify_only import (  # noqa: E402
+    GATEWAY_TRIES_PER_CANDIDATE,
+    PRICING_USD_PER_MTOK,
+    SDK_REQUESTS_PER_TRY,
+    usd,
+)
+from runtime import provider_gateway  # noqa: E402
+from runtime.provider_gateway import select_model_candidates  # noqa: E402
+
+PHASE = "eval_judge"
+DEFAULT_OUT_ROOT = "evals/out/rejudge"
+
+# Measured 3.40-3.86 characters per input token on the judge prompts of Gate A
+# run 48844214053 (artifact 16556928100). 3.0 overestimates on purpose.
+CHARS_PER_TOKEN_ESTIMATE = 3.0
+# Not measured yet: a judge response is about 300 tokens of ratings, failures
+# and rationale plus about 60 per requirement (a quote of at most 30 words).
+TYPICAL_OUTPUT_TOKENS_BASE = 300
+TYPICAL_OUTPUT_TOKENS_PER_REQUIREMENT = 60
+# The holistic judge answered in 114-372 output tokens in that run.
+CURRENT_TYPICAL_OUTPUT_TOKENS = 400
+# judge_case() at 709d8aa asked for at most 1000 output tokens.
+CURRENT_JUDGE_MAX_TOKENS = 1000
+
+DESIGN_A = "a"
+DESIGN_CURRENT = "current"
+DESIGNS = (DESIGN_A, DESIGN_CURRENT)
+
+# How a case ended, so a response that could not be scored is never read as a
+# low score.
+OUTCOME_SCORED = "scored"
+OUTCOME_PARSE_ERROR = "parse_error"
+OUTCOME_CUT_AT_MAX_TOKENS = "cut_at_max_tokens"
+OUTCOME_PROVIDER_ERROR = "provider_error"
+OUTCOME_VERIFICATION_ERROR = "verification_error"
+OUTCOME_INVALID_MODEL = "invalid_model"
+# judge_case() makes one judge call per case; a response that does not parse is
+# scored 0, never retried.
+JUDGE_CALLS_PER_CASE = 1
+
+# The deterministic fields of a case, as run_evals records them.
+DETERMINISTIC_FIELDS = (
+    "domain_match",
+    "hypothesis_count_ok",
+    "frameworks_covered",
+    "must_mention_hits",
+    "must_not_mention_violations",
+    "data_labeling_correct",
+    "citation_resolvability_ok",
+)
+
+
+class RefusedError(Exception):
+    """A reason to stop before any provider call."""
+
+
+# ═══════════ inputs ═══════════
+
+
+@dataclasses.dataclass
+class Item:
+    case: dict
+    output: dict
+    original: dict  # the case's entry in the report's summary.json
+    built: ev.JudgePrompt
+
+    def current_prompt(self) -> str:
+        """The prompt judge_case() sent at 709d8aa (the holistic judge)."""
+        case = self.case
+        return ev.JUDGE_PROMPT_TEMPLATE.format(
+            brief=case["brief"],
+            expected_domain=case["expected_domain"],
+            min_h=case["min_hypotheses"],
+            max_h=case["max_hypotheses"],
+            required_fw=", ".join(case.get("must_contain_frameworks", [])),
+            must_mention=", ".join(case.get("strategy_must_mention", [])),
+            must_not_mention=", ".join(case.get("strategy_must_not_mention", [])),
+            data_based=case.get("data_based_expected", False),
+            output=self.built.judge_input,
+        )
+
+
+def load_items(report_dir: Path, subset: Optional[set[str]] = None) -> tuple[list[Item], list[str]]:
+    """The cases of a report that can be rejudged, and notes on those that cannot."""
+    summary_path = report_dir / "summary.json"
+    if not summary_path.is_file():
+        raise RefusedError(f"{summary_path} not found")
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    golden = {case["id"]: case for case in ev.load_cases()}
+    items: list[Item] = []
+    notes: list[str] = []
+    mismatched: list[str] = []
+    for original in summary.get("cases", []):
+        case_id = str(original.get("case_id", ""))
+        if subset is not None and case_id not in subset:
+            continue
+        if case_id not in golden:
+            notes.append(f"{case_id}: not a golden case; skipped")
+            continue
+        path = ev.case_output_path(report_dir, case_id)
+        if not path.is_file():
+            notes.append(f"{case_id}: no saved output ({path.name}); skipped")
+            continue
+        output = json.loads(path.read_text(encoding="utf-8"))
+        built = ev.build_judge_prompt(golden[case_id], output)
+        recorded = ((original.get("provenance") or {}).get("judge") or {}).get(
+            "input_chars_pre_truncation"
+        )
+        if recorded is None:
+            notes.append(f"{case_id}: the original judge input length was not recorded; not checked")
+        elif recorded != len(built.serialized_output):
+            mismatched.append(f"{case_id} (recorded {recorded}, rebuilt {len(built.serialized_output)})")
+        items.append(Item(golden[case_id], output, original, built))
+    if subset is not None:
+        found = {item.case["id"] for item in items}
+        notes.extend(f"{case_id}: not in the report; skipped" for case_id in sorted(subset - found))
+    if mismatched:
+        raise RefusedError(
+            "the saved outputs do not rebuild what the original judge saw: " + ", ".join(mismatched)
+        )
+    return items, notes
+
+
+# ═══════════ estimate ═══════════
+
+
+def judge_config_for(design: str) -> ModelConfig:
+    if design == DESIGN_CURRENT:
+        return ModelConfig(
+            provider=Provider.ANTHROPIC,
+            model=ev.JUDGE_MODEL,
+            max_tokens=CURRENT_JUDGE_MAX_TOKENS,
+            temperature=0.0,
+        )
+    return ev.judge_config()
+
+
+def prompt_for(item: Item, design: str) -> str:
+    return item.current_prompt() if design == DESIGN_CURRENT else item.built.prompt
+
+
+def input_tokens_estimate(item: Item, design: str = DESIGN_A) -> int:
+    chars = len(ev.JUDGE_SYSTEM_PROMPT) + len(prompt_for(item, design))
+    return math.ceil(chars / CHARS_PER_TOKEN_ESTIMATE)
+
+
+def typical_output_tokens(item: Item, design: str = DESIGN_A) -> int:
+    if design == DESIGN_CURRENT:
+        return CURRENT_TYPICAL_OUTPUT_TOKENS
+    return TYPICAL_OUTPUT_TOKENS_BASE + TYPICAL_OUTPUT_TOKENS_PER_REQUIREMENT * len(item.built.requirements)
+
+
+def _label(config) -> str:
+    return f"{config.provider.value}/{config.model}"
+
+
+def gateway_candidates(design: str = DESIGN_A) -> tuple[list, list]:
+    """The models the gateway may call for one judge request, and those it skips.
+
+    The gateway's own candidate list for the judge's config_override, filtered as
+    DefaultProviderGateway.call filters it: a supported provider with an API key.
+    Anthropic is counted even without a key, because --spend refuses without one.
+    """
+    available = {Provider.ANTHROPIC: True, Provider.OPENAI: bool(llm_client.OPENAI_API_KEY)}
+    supported = provider_gateway.V7_SUPPORTED_PROVIDERS
+    candidates = [
+        config for config, _ in select_model_candidates(PHASE, config_override=judge_config_for(design))
+    ]
+
+    def called(config) -> bool:
+        return config.provider in supported and available.get(config.provider, False)
+
+    return [c for c in candidates if called(c)], [c for c in candidates if not called(c)]
+
+
+def estimate_cost(items: list[Item], design: str = DESIGN_A) -> dict:
+    per_case = [
+        {
+            "case_id": item.case["id"],
+            "requirements": len(item.built.requirements),
+            "input_tokens": input_tokens_estimate(item, design),
+            "typical_output_tokens": typical_output_tokens(item, design),
+        }
+        for item in items
+    ]
+    total_in = sum(row["input_tokens"] for row in per_case)
+    total_out = sum(row["typical_output_tokens"] for row in per_case)
+    tried, skipped = gateway_candidates(design)
+    unpriced = [
+        _label(c) for c in tried if c.model not in PRICING_USD_PER_MTOK or c.provider not in SDK_REQUESTS_PER_TRY
+    ]
+    per_model = []
+    for config in tried:
+        if _label(config) in unpriced:
+            continue
+        requests = JUDGE_CALLS_PER_CASE * GATEWAY_TRIES_PER_CANDIDATE * SDK_REQUESTS_PER_TRY[config.provider]
+        input_tokens = total_in * requests
+        output_tokens = config.max_tokens * requests * len(items)
+        per_model.append(
+            {
+                "model": _label(config),
+                "calls": requests * len(items),
+                "max_tokens": config.max_tokens,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "usd": round(usd(input_tokens, output_tokens, config.model), 4),
+            }
+        )
+    return {
+        "design": design,
+        "model": ev.JUDGE_MODEL,
+        "max_tokens": judge_config_for(design).max_tokens,
+        "cases": len(items),
+        "chars_per_token_estimate": CHARS_PER_TOKEN_ESTIMATE,
+        "per_case": per_case,
+        "typical": {
+            "calls": len(items) * JUDGE_CALLS_PER_CASE,
+            "input_tokens": total_in,
+            "output_tokens": total_out,
+            "usd": round(usd(total_in, total_out, ev.JUDGE_MODEL), 4),
+        },
+        "worst_case": {
+            "usd": None if unpriced else round(sum(row["usd"] for row in per_model), 4),
+            "gateway_tries_per_model": GATEWAY_TRIES_PER_CANDIDATE,
+            "sdk_requests_per_try": {p.value: n for p, n in SDK_REQUESTS_PER_TRY.items()},
+            "per_model": per_model,
+            "unpriced_models": unpriced,
+            "skipped_models": [_label(c) for c in skipped],
+        },
+    }
+
+
+def print_estimate(estimate: dict, *, report_dir: Path, notes: list[str]) -> None:
+    print("Rejudge (only the judge runs; the saved outputs are reused)")
+    print(f"  report:       {report_dir}")
+    print(f"  design:       {estimate['design']}")
+    print(f"  judge:        {estimate['model']}  max_tokens: {estimate['max_tokens']}  temperature: 0.0")
+    print(f"  cases:        {estimate['cases']}")
+    for note in notes:
+        print(f"  note:         {note}")
+    typical, worst = estimate["typical"], estimate["worst_case"]
+    print(
+        f"  typical:      {typical['calls']} calls, ~{typical['input_tokens']:,} in + "
+        f"~{typical['output_tokens']:,} out tokens = ${typical['usd']:.2f}"
+    )
+    if worst["usd"] is None:
+        print(f"  worst case:   unknown: no price is recorded for {', '.join(worst['unpriced_models'])}")
+    else:
+        sdk = ", ".join(f"{n} {p}" for p, n in worst["sdk_requests_per_try"].items())
+        print(
+            f"  worst case:   ${worst['usd']:.2f}, the most the code can bill: per case "
+            f"{len(worst['per_model'])} models x {worst['gateway_tries_per_model']} gateway tries x "
+            f"SDK requests per try ({sdk}), every response at that model's max_tokens"
+        )
+        for row in worst["per_model"]:
+            print(f"                {row['model']} (max_tokens {row['max_tokens']}): {row['calls']} calls = ${row['usd']:.2f}")
+    if worst["skipped_models"]:
+        print(f"  not counted:  {', '.join(worst['skipped_models'])} (unsupported provider or no API key)")
+
+
+# ═══════════ execution (only with --spend) ═══════════
+
+
+def preflight_problems() -> list[str]:
+    """Reasons not to call a provider at all. Makes no provider call."""
+    problems = []
+    if not llm_client.ANTHROPIC_API_KEY:
+        problems.append("ANTHROPIC_API_KEY is not set")
+    if RUNTIME_LAYER.cache_enabled:
+        problems.append(
+            "the semantic response cache is enabled (SEMANTIC_CACHE_ENABLED); "
+            "a cached answer would not be a new judgment"
+        )
+    # Taken from the eval harness, as run_classify_only takes its telemetry binding.
+    if ev.configured_posture() != "off":
+        problems.append(
+            "provider telemetry is configured for this process; the eval-local recorder "
+            "that observes which model answered cannot be used"
+        )
+    return problems
+
+
+def make_recorder(case_id: str):
+    """The eval-local recorder that observes which model answered the judge call."""
+    return provenance.EvalProvenanceRecorder(case_id=case_id)
+
+
+def check_validity(judge_record: dict) -> tuple[bool, str]:
+    """A judgment counts only if JUDGE_MODEL itself answered, with no fallback."""
+    if not judge_record:
+        return False, "no judge provenance record"
+    effective = judge_record.get("effective_model") or {}
+    if effective.get("status") != "valid":
+        return False, f"effective_model not observed ({effective.get('status') or 'missing'})"
+    if effective.get("value") != ev.JUDGE_MODEL:
+        return False, f"effective_model is {effective.get('value')!r}, not {ev.JUDGE_MODEL!r}"
+    if judge_record.get("fallback_used"):
+        return False, "the gateway used a fallback"
+    return True, ""
+
+
+async def judge_case_current(case: dict, output: dict, recorder, prompt: str) -> ev.JudgeOutcome:
+    """The holistic judge exactly as judge_case() ran it at 709d8aa."""
+    config = judge_config_for(DESIGN_CURRENT)
+    serialized_output = json.dumps(ev._compact_output_for_judge(output), default=str)
+    judge_input = serialized_output[: ev.JUDGE_INPUT_MAX_CHARS]
+    with ev._shape_observer(recorder):
+        async with ev.telemetry_scope(
+            entry_point=ev.ENTRY_POINT_EVALUATION_JUDGE,
+            project_id=f"eval-{case['id']}",
+            run_id=f"eval-{case['id']}",
+            phase="eval_judge",
+            expected_phases=("eval_judge",),
+            **ev._provenance_session_kwargs(recorder),
+        ):
+            resp = await ev.call_llm(
+                "eval_judge",
+                ev.JUDGE_SYSTEM_PROMPT,
+                prompt,
+                config_override=config,
+                project_id=f"eval-{case['id']}",
+            )
+    ev._record_judge_provenance(
+        recorder,
+        judge_config=config,
+        pre_truncation_chars=len(serialized_output),
+        post_truncation_chars=len(judge_input),
+        response=resp,
+    )
+    facts = ev._response_facts(resp)
+    raw = getattr(resp, "text", "") or ""
+    if not resp.ok:
+        return ev.JudgeOutcome(0, f"judge error: {resp.error}", {"status": "provider_error", "raw_response": raw, **facts})
+    try:
+        data = ev.parse_json(raw)
+        if not isinstance(data, dict):
+            raise ValueError("judge response did not contain a JSON object")
+        if "score" not in data:
+            raise ValueError("judge response missing score")
+        score = int(data["score"])
+    except Exception as e:
+        return ev.JudgeOutcome(
+            0, f"judge parse error: {e}", {"status": "parse_error", "raw_response": raw, "error": str(e), **facts}
+        )
+    rationale = data.get("rationale", "")
+    return ev.JudgeOutcome(
+        score,
+        rationale,
+        {
+            "status": "scored",
+            "design": DESIGN_CURRENT,
+            "raw_response": raw,
+            **facts,
+            "judge_overall": score,
+            "critical_failures": data.get("critical_failures", []),
+            "rationale": rationale,
+        },
+    )
+
+
+def outcome_of(verdicts: dict, valid: bool) -> str:
+    if not valid:
+        return OUTCOME_INVALID_MODEL
+    status = verdicts.get("status")
+    if status == "parse_error" and verdicts.get("stop_reason") == "max_tokens":
+        return OUTCOME_CUT_AT_MAX_TOKENS
+    return {
+        "scored": OUTCOME_SCORED,
+        "parse_error": OUTCOME_PARSE_ERROR,
+        "provider_error": OUTCOME_PROVIDER_ERROR,
+        "verification_error": OUTCOME_VERIFICATION_ERROR,
+    }.get(status, str(status))
+
+
+def actual_usd(record: dict) -> Optional[float]:
+    """The cost of one judge call, priced at the model that answered it."""
+    model = str(record.get("model_used") or "")
+    tokens_in, tokens_out = record.get("input_tokens"), record.get("output_tokens")
+    if not isinstance(tokens_in, int) or not isinstance(tokens_out, int):
+        return None
+    for known in PRICING_USD_PER_MTOK:
+        if model == known or model.startswith(known + "-"):
+            return usd(tokens_in, tokens_out, known)
+    return None
+
+
+def compare_deterministic(original: dict, rescored: ev.CaseResult) -> dict:
+    return {
+        name: {"original": original.get(name), "rejudge": getattr(rescored, name)}
+        for name in DETERMINISTIC_FIELDS
+        if original.get(name) != getattr(rescored, name)
+    }
+
+
+async def rejudge_item(item: Item, design: str = DESIGN_A) -> dict:
+    case_id = item.case["id"]
+    result = ev.score_deterministic(item.case, item.output)
+    result.judge_window = ev.build_judge_window(item.output)
+    recorder = make_recorder(case_id)
+    if design == DESIGN_CURRENT:
+        judged = await judge_case_current(item.case, item.output, recorder, item.current_prompt())
+    else:
+        judged = await ev.judge_case(item.case, item.output, recorder)
+    judge_record = getattr(recorder, "judge_record", {}) or {}
+    valid, invalid_reason = check_validity(judge_record)
+    outcome = outcome_of(judged.verdicts, valid)
+    result.judge_verdicts = judged.verdicts
+    result.provenance = {"judge": judge_record}
+    if outcome == OUTCOME_INVALID_MODEL:
+        # Not scored: it would not measure the judge model.
+        result.judge_overall, result.judge_rationale, result.passed = None, "", None
+    else:
+        result.judge_overall, result.judge_rationale = judged.score, judged.rationale
+        result.passed = ev.pass_fail(result)
+    return {
+        "case_id": case_id,
+        "design": design,
+        "outcome": outcome,
+        "invalid_reason": invalid_reason,
+        "original": {
+            "judge_overall": item.original.get("judge_overall"),
+            "judge_rationale": item.original.get("judge_rationale"),
+            "passed": item.original.get("passed"),
+        },
+        "deterministic_differences": compare_deterministic(item.original, result),
+        "usd": actual_usd(judged.verdicts),
+        "rejudge": dataclasses.asdict(result),
+    }
+
+
+def _fmt(value) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        return f"{value:.2f}"
+    return str(value)
+
+
+def table(rows: list[dict]) -> str:
+    head = (
+        "| case | old score | old pass | new overall | Q | C | met/req | unverified | wrong section "
+        "| violations | disagreements | met w/o term | caps | new pass | outcome |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+    )
+    lines = [head]
+    for row in rows:
+        verdicts = row["rejudge"]["judge_verdicts"]
+        counts = verdicts.get("counts") or {}
+        caps = ",".join(c["cap"] for c in verdicts.get("caps_applied") or []) or "-"
+        met = (
+            f"{verdicts.get('requirements_met')}/{verdicts.get('requirements_required')}"
+            if verdicts.get("status") == "scored"
+            else "-"
+        )
+        lines.append(
+            "| " + " | ".join(
+                [
+                    row["case_id"],
+                    _fmt(row["original"]["judge_overall"]),
+                    _fmt(row["original"]["passed"]),
+                    _fmt(row["rejudge"]["judge_overall"]),
+                    _fmt(verdicts.get("Q")),
+                    _fmt(verdicts.get("C")),
+                    met,
+                    _fmt(counts.get("quotes_unverified")),
+                    _fmt(counts.get("wrong_section")),
+                    _fmt(counts.get("violations")),
+                    _fmt(counts.get("disagreements")),
+                    _fmt(counts.get("met_without_term_in_quote")),
+                    caps,
+                    _fmt(row["rejudge"]["passed"]),
+                    row.get("outcome", verdicts.get("status", "")),
+                ]
+            ) + " |"
+        )
+    return "\n".join(lines)
+
+
+def default_out_dir() -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return Path(DEFAULT_OUT_ROOT) / stamp
+
+
+def check_out_dir(out_dir: Path, report_dir: Path) -> None:
+    out, report = out_dir.resolve(), report_dir.resolve()
+    if out == report or report in out.parents:
+        raise RefusedError(f"--out {out_dir} is inside the report directory, which is never written")
+
+
+# ═══════════ CLI ═══════════
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Rejudge saved Gate A outputs (estimate only by default)")
+    parser.add_argument("--report", required=True, help="Report directory with summary.json and cases/*.json")
+    parser.add_argument("--cases", help="Comma-separated case IDs (default: every case with a saved output)")
+    parser.add_argument("--out", help=f"Results directory (default: {DEFAULT_OUT_ROOT}/<UTC time>)")
+    parser.add_argument("--design", choices=DESIGNS, default=DESIGN_A, help="Judge to run (default: a)")
+    parser.add_argument("--spend", action="store_true", help="Call the judge (billable)")
+    parser.add_argument("--max-usd", type=float, help="Required with --spend: refuse if the worst case exceeds it")
+    return parser
+
+
+async def main(argv: Optional[list[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    report_dir = Path(args.report)
+    out_dir = Path(args.out) if args.out else default_out_dir()
+    subset = {part.strip() for part in args.cases.split(",") if part.strip()} if args.cases else None
+    try:
+        check_out_dir(out_dir, report_dir)
+        items, notes = load_items(report_dir, subset)
+    except RefusedError as exc:
+        print(f"REFUSED: {exc}. No provider was called.")
+        return 2
+    if not items:
+        print("REFUSED: no case to rejudge. No provider was called.")
+        return 2
+    estimate = estimate_cost(items, args.design)
+    print_estimate(estimate, report_dir=report_dir, notes=notes)
+
+    if not args.spend:
+        print("\nDry run: no provider was called. Add --spend --max-usd N to run it.")
+        return 0
+    worst = estimate["worst_case"]["usd"]
+    if args.max_usd is None:
+        print("\nREFUSED: --spend requires --max-usd. No provider was called.")
+        return 2
+    if worst is None:
+        print("\nREFUSED: the worst case cannot be priced. No provider was called.")
+        return 2
+    if worst > args.max_usd:
+        print(f"\nREFUSED: worst-case estimate ${worst:.2f} exceeds --max-usd ${args.max_usd:.2f}. No provider was called.")
+        return 2
+    problems = preflight_problems()
+    if problems:
+        for problem in problems:
+            print(f"REFUSED: {problem}. No provider was called.")
+        return 2
+
+    rows = []
+    for item in items:
+        print(f"  [{item.case['id']}] judging...")
+        row = await rejudge_item(item, args.design)
+        rows.append(row)
+        verdicts = row["rejudge"]["judge_verdicts"]
+        if row["outcome"] == OUTCOME_INVALID_MODEL:
+            print(f"     INVALID (not scored): {row['invalid_reason']}")
+        elif row["outcome"] != OUTCOME_SCORED:
+            print(f"     {row['outcome']}: {row['rejudge']['judge_rationale'][:200]}")
+        elif args.design == DESIGN_A:
+            print(f"     {judge_verdicts.format_summary(verdicts)}")
+        else:
+            print(f"     score={verdicts.get('judge_overall')}")
+        if row["deterministic_differences"]:
+            print(f"     WARNING: deterministic checks differ from the original: {row['deterministic_differences']}")
+
+    costs = [row["usd"] for row in rows]
+    summary = {
+        "kind": "rejudge",
+        "design": args.design,
+        "schema_version": judge_verdicts.SCHEMA_VERSION,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "source_report": str(report_dir),
+        "judge_model": ev.JUDGE_MODEL,
+        "judge_max_tokens": judge_config_for(args.design).max_tokens,
+        "formula": judge_verdicts.formula() if args.design == DESIGN_A else None,
+        "outcomes": {name: sum(1 for row in rows if row["outcome"] == name) for name in dict.fromkeys(r["outcome"] for r in rows)},
+        "invalid_case_ids": [row["case_id"] for row in rows if row["outcome"] == OUTCOME_INVALID_MODEL],
+        "estimate": estimate,
+        "notes": notes,
+        "usd_actual": None if any(c is None for c in costs) else round(sum(costs), 4),
+        "usd_unpriced_cases": [row["case_id"] for row in rows if row["usd"] is None],
+        "cases": rows,
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+    (out_dir / "table.md").write_text(table(rows) + "\n", encoding="utf-8")
+    print("\n" + table(rows))
+    spent = summary["usd_actual"]
+    print(f"\nActual cost: {'unknown' if spent is None else f'${spent:.2f}'}")
+    print(f"Written to {out_dir}/summary.json and table.md")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

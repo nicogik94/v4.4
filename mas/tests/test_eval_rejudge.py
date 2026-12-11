@@ -1,0 +1,235 @@
+"""The rejudge mode calls nothing unless told to spend, and never writes into the report.
+
+No provider is called: call_llm is replaced by a fake that fails the test when
+it should not be reached.
+"""
+import asyncio
+import json
+from dataclasses import asdict
+
+import pytest
+
+import evals.run_evals as eval_runner
+import llm_client
+from evals import judge_verdicts as jv
+from evals import rejudge
+from evals.run_evals import _compact_output_for_judge, load_cases, score_deterministic, write_case_output
+from llm_client import LLMResponse
+
+
+def _report(tmp_path, case_ids=("G01", "G12"), *, length_offset=0):
+    """A report as run_evals writes it: summary.json and cases/<id>.json."""
+    report = tmp_path / "report"
+    cases = {c["id"]: c for c in load_cases()}
+    summary_cases = []
+    for case_id in case_ids:
+        case = cases[case_id]
+        output = {
+            "classify": {"domain": case["expected_domain"]},
+            "hypotheses": [{"id": f"H{i + 1}"} for i in range(case["min_hypotheses"])],
+            "strategy": {"executive_strategy": "Run control experiments first."},
+        }
+        write_case_output(report, case_id, output)
+        result = score_deterministic(case, output)
+        result.judge_overall, result.judge_rationale = 91, "holistic"
+        entry = asdict(result)
+        serialized = json.dumps(_compact_output_for_judge(output), default=str)
+        entry["provenance"] = {"judge": {"input_chars_pre_truncation": len(serialized) + length_offset}}
+        summary_cases.append(entry)
+    (report / "summary.json").write_text(json.dumps({"cases": summary_cases}), encoding="utf-8")
+    return report
+
+
+def _no_calls(monkeypatch):
+    async def unexpected(*args, **kwargs):
+        pytest.fail("the rejudge mode called the judge without --spend")
+
+    monkeypatch.setattr(eval_runner, "call_llm", unexpected)
+
+
+def _run(argv):
+    return asyncio.run(rejudge.main(argv))
+
+
+def test_by_default_it_estimates_and_calls_nothing(tmp_path, monkeypatch, capsys):
+    _no_calls(monkeypatch)
+    report = _report(tmp_path)
+    out = tmp_path / "out"
+
+    assert _run(["--report", str(report), "--out", str(out)]) == 0
+
+    printed = capsys.readouterr().out
+    assert "typical:" in printed and "worst case:" in printed
+    assert "Dry run: no provider was called" in printed
+    assert not out.exists()
+
+
+def test_the_worst_case_counts_every_gateway_candidate_at_its_own_max_tokens(tmp_path):
+    items, _ = rejudge.load_items(_report(tmp_path))
+    estimate = rejudge.estimate_cost(items)
+    worst = estimate["worst_case"]
+    models = {row["model"]: row for row in worst["per_model"]}
+
+    sonnet = models["anthropic/claude-sonnet-4-6"]
+    assert sonnet["max_tokens"] == eval_runner.JUDGE_MAX_TOKENS
+    requests = rejudge.GATEWAY_TRIES_PER_CANDIDATE * rejudge.SDK_REQUESTS_PER_TRY[eval_runner.Provider.ANTHROPIC]
+    assert sonnet["calls"] == requests * len(items)
+    assert sonnet["output_tokens"] == eval_runner.JUDGE_MAX_TOKENS * requests * len(items)
+    assert worst["usd"] == round(sum(row["usd"] for row in worst["per_model"]), 4)
+    assert estimate["typical"]["usd"] < worst["usd"]
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        (["--spend"], "--spend requires --max-usd"),
+        (["--spend", "--max-usd", "0.01"], "exceeds --max-usd"),
+    ],
+)
+def test_spending_needs_a_ceiling_above_the_worst_case(tmp_path, monkeypatch, capsys, extra, message):
+    _no_calls(monkeypatch)
+    out = tmp_path / "out"
+
+    assert _run(["--report", str(_report(tmp_path)), "--out", str(out), *extra]) == 2
+
+    assert message in capsys.readouterr().out
+    assert not out.exists()
+
+
+def test_without_an_api_key_it_refuses_to_spend(tmp_path, monkeypatch, capsys):
+    _no_calls(monkeypatch)
+    monkeypatch.setattr(llm_client, "ANTHROPIC_API_KEY", "")
+
+    assert _run(["--report", str(_report(tmp_path)), "--out", str(tmp_path / "out"), "--spend", "--max-usd", "1000"]) == 2
+    assert "ANTHROPIC_API_KEY is not set" in capsys.readouterr().out
+
+
+def test_outputs_that_do_not_rebuild_the_original_judge_input_are_refused(tmp_path, monkeypatch, capsys):
+    _no_calls(monkeypatch)
+
+    assert _run(["--report", str(_report(tmp_path, length_offset=1))]) == 2
+    assert "do not rebuild what the original judge saw" in capsys.readouterr().out
+
+
+def test_it_never_writes_into_the_report(tmp_path, monkeypatch, capsys):
+    _no_calls(monkeypatch)
+    report = _report(tmp_path)
+
+    assert _run(["--report", str(report), "--out", str(report / "rejudge")]) == 2
+    assert "inside the report directory" in capsys.readouterr().out
+
+
+def test_a_paid_run_records_old_and_new_scores_and_identical_deterministic_checks(tmp_path, monkeypatch):
+    monkeypatch.setattr(llm_client, "ANTHROPIC_API_KEY", "test-key")
+    calls = []
+
+    async def fake_call_llm(phase, system, prompt, config_override=None, *, project_id="", before_attempt=None):
+        calls.append(project_id)
+        case_id = project_id.removeprefix("eval-")
+        case = next(c for c in load_cases() if c["id"] == case_id)
+        body = {
+            "requirements": [
+                {"id": r["id"], "verdict": "absent", "quote": ""} for r in jv.build_requirements(case)
+            ],
+            "quality": {d: 3 for d in jv.QUALITY_DIMENSIONS},
+            "critical_failures": [],
+            "rationale": "rejudged",
+        }
+        return LLMResponse(
+            text=json.dumps(body), ok=True, stop_reason="end_turn",
+            model_used="claude-sonnet-4-6", input_tokens=1_000_000, output_tokens=0,
+        )
+
+    monkeypatch.setattr(eval_runner, "call_llm", fake_call_llm)
+    # The fake response carries no provider observation; validity is checked
+    # by its own tests below.
+    monkeypatch.setattr(rejudge, "check_validity", lambda record: (True, ""))
+    report = _report(tmp_path)
+    before = {p.name: p.read_bytes() for p in report.rglob("*") if p.is_file()}
+    out = tmp_path / "out"
+
+    assert _run(["--report", str(report), "--out", str(out), "--spend", "--max-usd", "1000"]) == 0
+
+    assert calls == ["eval-G01", "eval-G12"]
+    assert {p.name: p.read_bytes() for p in report.rglob("*") if p.is_file()} == before
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    rows = {row["case_id"]: row for row in summary["cases"]}
+    assert rows["G01"]["original"]["judge_overall"] == 91
+    assert rows["G01"]["deterministic_differences"] == {}
+    assert rows["G01"]["outcome"] == rejudge.OUTCOME_SCORED
+    g01 = rows["G01"]["rejudge"]["judge_verdicts"]
+    assert g01["status"] == "scored" and g01["C"] == 0.0 and g01["Q"] == 50.0
+    assert rows["G01"]["rejudge"]["judge_overall"] == 20
+    assert rows["G12"]["rejudge"]["judge_verdicts"]["C"] == 1.0
+    assert summary["usd_actual"] == 6.0  # 2 calls x 1M input tokens x $3
+    table = (out / "table.md").read_text(encoding="utf-8")
+    assert "| G01 | 91 |" in table
+
+
+# ─────────────────────────── validity and outcomes ───────────────────────────
+
+
+def _record(value="claude-sonnet-4-6", status="valid", fallback=False):
+    return {"effective_model": {"status": status, "value": value, "detail": ""}, "fallback_used": fallback}
+
+
+@pytest.mark.parametrize(
+    "record, valid",
+    [
+        (_record(), True),
+        (_record(value="claude-haiku-4-5-20251001"), False),
+        (_record(value="claude-sonnet-4-6-20260101"), False),
+        (_record(status="unknown", value=None), False),
+        (_record(fallback=True), False),
+        ({}, False),
+    ],
+)
+def test_only_the_judge_model_itself_without_fallback_is_a_valid_judgment(record, valid):
+    assert rejudge.check_validity(record)[0] is valid
+
+
+def _paid(tmp_path, monkeypatch, *, text, stop_reason="end_turn", validity=(True, ""), design="a"):
+    monkeypatch.setattr(llm_client, "ANTHROPIC_API_KEY", "test-key")
+    captured = []
+
+    async def fake_call_llm(phase, system, prompt, config_override=None, *, project_id="", before_attempt=None):
+        captured.append({"prompt": prompt, "config": config_override, "system": system})
+        return LLMResponse(text=text, ok=True, stop_reason=stop_reason, model_used="claude-sonnet-4-6",
+                           input_tokens=10, output_tokens=10)
+
+    monkeypatch.setattr(eval_runner, "call_llm", fake_call_llm)
+    monkeypatch.setattr(rejudge, "check_validity", lambda record: validity)
+    out = tmp_path / f"out-{design}"
+    argv = ["--report", str(_report(tmp_path, ("G01",))), "--out", str(out), "--design", design,
+            "--spend", "--max-usd", "1000"]
+    assert _run(argv) == 0
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    return summary, summary["cases"][0], captured
+
+
+def test_an_invalid_model_is_recorded_and_not_scored(tmp_path, monkeypatch):
+    summary, row, _ = _paid(tmp_path, monkeypatch, text='{"score": 91}', design="current",
+                            validity=(False, "the gateway used a fallback"))
+    assert row["outcome"] == rejudge.OUTCOME_INVALID_MODEL
+    assert row["rejudge"]["judge_overall"] is None and row["rejudge"]["passed"] is None
+    assert summary["invalid_case_ids"] == ["G01"]
+
+
+def test_a_response_cut_at_max_tokens_is_not_a_low_score(tmp_path, monkeypatch):
+    _, row, _ = _paid(tmp_path, monkeypatch, text='{"requirements": [', stop_reason="max_tokens")
+    assert row["outcome"] == rejudge.OUTCOME_CUT_AT_MAX_TOKENS
+    _, row, _ = _paid(tmp_path, monkeypatch, text="no json here")
+    assert row["outcome"] == rejudge.OUTCOME_PARSE_ERROR
+
+
+def test_the_current_design_replays_the_holistic_judge_as_it_was(tmp_path, monkeypatch):
+    summary, row, captured = _paid(tmp_path, monkeypatch, design="current",
+                                   text='{"score": 88, "rationale": "holistic", "critical_failures": []}')
+    sent = captured[0]
+    assert sent["config"].max_tokens == rejudge.CURRENT_JUDGE_MAX_TOKENS == 1000
+    assert sent["config"].model == eval_runner.JUDGE_MODEL and sent["config"].temperature == 0.0
+    assert sent["system"] == eval_runner.JUDGE_SYSTEM_PROMPT
+    assert "Score the output 0-100 on overall quality." in sent["prompt"]
+    assert row["outcome"] == rejudge.OUTCOME_SCORED
+    assert row["rejudge"]["judge_overall"] == 88
+    assert summary["judge_max_tokens"] == 1000 and summary["formula"] is None
