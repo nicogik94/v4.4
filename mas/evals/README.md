@@ -130,7 +130,9 @@ python -m evals.rejudge --report path/to/report --spend --max-usd 15 # billable
 
 `--rescore DIR [DIR ...]` calls nothing: it scores again, under the current
 rules, the raw responses saved by earlier `--design a` runs, for every case
-whose saved response rules on exactly the requirements now put to the judge,
+whose saved row carries the hash of the prompt it answered (`prompt_sha256`),
+equal to the prompt the current rules build, and whose response rules on
+exactly the requirements now put to the judge,
 and lists the other cases with the cost of judging them again.
 
 `--design a` (default) runs the per-requirement judge; `--design current` replays
@@ -229,16 +231,18 @@ only apart, or only inside longer words ("reversibility" in "irreversibility"),
 is not literal and goes to the judge with a quote. Every other requirement has
 `origin: "judge"`.
 
-The judge is asked for one contiguous passage of at most about 25 words from a
-single text value, without key names. Code then checks every quote
+The judge is asked for one contiguous passage of about 10 to 25 words from a
+single text value, without key names, that shows the requirement applied or
+discussed rather than its name. Code then checks every quote
 (`evals/judge_verdicts.py`) against the text actually sent. A quote counts only
 if, after the harness's text normalization, its whole words lie inside one text
 value of a phase the judge received (`quote_mode: "contiguous"`), or if it
 crosses fields only where a JSON key separates two values, with every piece
-literal in a value and key names copied or left out (`"key_value_boundary"`);
-such a quote counts only if its value pieces hold at least 8 words that are not
-words of the requirement's name (`KEY_VALUE_MIN_VALUE_WORDS`), and
-`quote_rejected` says why one did not.
+literal in a value and key names copied or left out (`"key_value_boundary"`).
+Either way the quote counts only if the part of it found in values holds at
+least 8 words that are not words of the requirement's name
+(`QUOTE_MIN_OWN_WORDS`): a bare name such as "FMEA" or a label such as
+"PREMORTEM, FMEA" is unverified, and `quote_rejected` says why.
 Values with nothing between them (array items) are not joined, and a quote that
 is only nearly verbatim stays unverified.
 For a strategy requirement the quote must be inside `strategy`; the code finds
@@ -259,6 +263,17 @@ The score is provisional; its weights and caps are constants in
   `classify.domain` is not the expected domain and at 40 when a forbidden term
   is recommended.
 
+`critical_failures` are recorded with each case but do not change the score.
+
+The code checks that a quote exists in what the judge received and has enough
+words of its own; it does not check that the quote proves the requirement. In
+one rejudge of Gate A run 48844214053, G03 had Prospect Theory met with the
+quote "framework_source: STEELMAN (strongest version of wedge thesis requires
+expansion proof), FMEA RPN=315, Audit Finding #2": found in the output across a
+key/value boundary, with more than 8 words of its own, and still naming only
+other frameworks. Whether a quote shows the requirement is left to a
+person reading `met_by_judge.md`.
+
 A response that is not valid JSON, misses or repeats a requirement, or has a
 rating outside 1–5 scores 0 with `judge parse error:`, never a partial score.
 `judge_verdicts` in each case of `summary.json` holds the judge's raw response,
@@ -268,11 +283,14 @@ aligning it is pending. Scores from before and after this change are not
 comparable.
 
 **The 65 bar under these rules.** `judge_overall >= 65` and `PASS_THRESHOLD`
-are unchanged. In the rejudge of the outputs of Gate A run 48844214053 with
-the per-requirement judge (2026-12-11), no case that is otherwise valid fell
-below 65: the lowest valid score was 68 (G04), and the only case under 65 was
-G01 at 60, capped by its domain mismatch, which `domain_match` already fails.
-With these rules the 65 bar separates no case today.
+are unchanged. In the rejudge of the outputs of Gate A run 48844214053 with the
+per-requirement judge and the 8-word rule for every quote (2026-12-11), three
+cases fell below 65: G01 at 60, capped by its domain mismatch, which
+`domain_match` already fails; G02 at 52, whose framework quotes were only
+labels ("PREMORTEM scenario #1"); and G08 at 58, whose four quotes joined
+passages from separate fields and were not found. Before the 8-word rule
+covered contiguous quotes, the 65 bar separated no case (lowest valid
+score 68).
 
 ### Aggregate Diagnostics
 
