@@ -272,6 +272,41 @@ def test_aggregate_into_a_shard_dir_keeps_that_shard_outputs(tmp_path):
     assert json.loads(case_output_path(shard, ids[0]).read_text())["classify"]["domain"] == "current"
 
 
+def test_aggregate_reported_into_a_shard_dir_still_collects_the_other_shards(tmp_path, monkeypatch):
+    ids = [case["id"] for case in load_cases()]
+    half = len(ids) // 2
+    shard_a, shard_b = tmp_path / "a", tmp_path / "b"
+    _write_shard(
+        shard_a,
+        [CaseResult(case_id=i) for i in ids[:half]],
+        outputs={i: {"classify": {"domain": f"from-a-{i}"}} for i in ids[:half]},
+    )
+    _write_shard(
+        shard_b,
+        [CaseResult(case_id=i) for i in ids[half:]],
+        outputs={i: {"classify": {"domain": f"from-b-{i}"}} for i in ids[half + 1:]},
+    )
+    # Left in shard a by an earlier run, for a case shard b reports without an output.
+    eval_runner.write_case_output(shard_a, ids[half], {"classify": {"domain": "stale"}})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_evals", "--aggregate", str(shard_a), str(shard_b), "--report", str(shard_a)],
+    )
+
+    try:
+        asyncio.run(eval_runner.main())
+    except SystemExit:
+        pass
+
+    assert json.loads((shard_a / "summary.json").read_text())["total"] == len(ids)
+    for i in ids[:half]:
+        assert json.loads(case_output_path(shard_a, i).read_text())["classify"]["domain"] == f"from-a-{i}"
+    for i in ids[half + 1:]:
+        assert json.loads(case_output_path(shard_a, i).read_text())["classify"]["domain"] == f"from-b-{i}"
+    assert not case_output_path(shard_a, ids[half]).exists()
+
+
 def test_case_output_path_cannot_escape_the_report_dir(tmp_path):
     path = case_output_path(tmp_path, "../../etc/passwd")
 

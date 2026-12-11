@@ -347,15 +347,15 @@ def collect_case_outputs(
     differs from ``expect_gate`` contributes nothing, and the first shard that
     reports a case is the one whose output is kept. A missing output is reported,
     never an aggregation error: it does not change the summary or the exit code.
+
+    Reads each shard's own summary.json, so it must run before the aggregate
+    summary is written: ``out_dir`` may be one of the shard directories. A file
+    already in ``out_dir`` is kept only when it is that shard's own output for a
+    case it reports; any other is removed first, so an earlier run's output
+    cannot stand in for a case whose shard saved none this time.
     """
     expected_gate = release_gates.normalize_gate(expect_gate) if expect_gate is not None else None
-    # An output left in out_dir by an earlier aggregate must not stand in for a
-    # case whose shard saved none this time. Skipped when out_dir is itself one
-    # of the shard directories, where that file is the shard's own output.
-    shard_dirs = {Path(report_dir).resolve() for report_dir in report_dirs}
-    if Path(out_dir).resolve() not in shard_dirs:
-        for case_id in case_ids:
-            discard_case_output(out_dir, case_id)
+    out_resolved = Path(out_dir).resolve()
     wanted = set(case_ids)
     claimed: set[str] = set()
     copied: list[str] = []
@@ -374,6 +374,12 @@ def collect_case_outputs(
                 continue
             claimed.add(case_id)
             source = case_output_path(Path(report_dir), case_id)
+            if Path(report_dir).resolve() == out_resolved:
+                # This shard's own output, already where it belongs.
+                if source.is_file():
+                    copied.append(case_id)
+                continue
+            discard_case_output(out_dir, case_id)
             if not source.is_file():
                 continue
             try:
@@ -383,6 +389,9 @@ def collect_case_outputs(
                 copied.append(case_id)
             except Exception as exc:  # noqa: BLE001 - evidence never breaks a summary
                 print(f"WARNING: could not copy output for {case_id}: {exc}")
+    for case_id in case_ids:
+        if case_id not in claimed:
+            discard_case_output(out_dir, case_id)
     return {
         "copied": [case_id for case_id in case_ids if case_id in copied],
         "missing": [case_id for case_id in case_ids if case_id not in copied],
@@ -1143,14 +1152,16 @@ async def main():
         )
         if args.report:
             out_dir = Path(args.report)
-            write_summary(out_dir, summary)
-            print(f"Report written to {out_dir}/summary.json")
+            # Collected first: it reads the shards' summaries, and out_dir may
+            # be one of the shards, whose summary write_summary replaces.
             collected = collect_case_outputs(
                 args.aggregate,
                 out_dir,
                 case_ids=summary.get("case_ids", []),
                 expect_gate=args.expect_gate,
             )
+            write_summary(out_dir, summary)
+            print(f"Report written to {out_dir}/summary.json")
             print(
                 f"Case outputs collected into {out_dir}/{CASE_OUTPUTS_DIRNAME}/: "
                 f"{len(collected['copied'])}/{len(summary.get('case_ids', []))}"
