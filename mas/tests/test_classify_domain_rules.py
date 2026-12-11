@@ -80,7 +80,7 @@ def test_adaptive_agents_make_a_decision_complex():
 def test_complex_needs_agents_the_brief_shows():
     complex_rule = domain_rules().split("- Complex:")[1].split("- Chaotic:")[0]
 
-    assert "the brief shows these agents" in complex_rule
+    assert "the brief shows these agents, by name or through an action of theirs that is under way" in complex_rule
     assert "Do not supply such agents when none appears in the brief" in complex_rule
     assert "purchase behavior of buyers" in complex_rule
 
