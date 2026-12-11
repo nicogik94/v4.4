@@ -1067,7 +1067,7 @@ Verdicts:
 - strategy_must_not_mention: judge by meaning. "present" only if the "strategy" section recommends, adopts or relies on it. A mention that rejects, negates or warns against it is "absent".
 
 Quotes:
-- For every "present" verdict, "quote" is one contiguous passage copied character for character from a single text value of the output that proves the verdict on its own: a sentence or a clause of at most about 25 words. Do not include JSON key names or text from neighbouring fields. Do not paraphrase, translate, correct, or join separate passages with "...".
+- For every "present" verdict, "quote" is one contiguous passage copied character for character from a single text value of the output that proves the verdict on its own: a sentence or a clause of about 10 to 25 words that shows the requirement applied or discussed, not just its name. A quote with fewer than 8 words besides the requirement's name counts as absent. Do not include JSON key names or text from neighbouring fields. Do not paraphrase, translate, correct, or join separate passages with "...".
 - For a strategy requirement, quote from the "strategy" section.
 - For an "absent" verdict, "quote" is "".
 - Code checks every quote against the output. A quote that is not found there counts as absent.

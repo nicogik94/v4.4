@@ -37,11 +37,14 @@ CASE = {
 
 OUTPUT = {
     "classify": {"domain": "Complicated", "reference_class": "lab method launches"},
-    "hypotheses": [{"id": "H1", "statement": "A pilot program in two labs cuts the risk."}],
-    "gauntlet": [{"fw": "FMEA", "finding": "Septum leakage has the highest RPN=288."}],
-    "audit": {"data_based": False, "notes": "Pre-mortem: the launch failed because nobody ran blanks."},
+    "hypotheses": [{"id": "H1", "statement": "A pilot program in two labs cuts the risk of a failed method launch."}],
+    "gauntlet": [{"fw": "FMEA", "finding": "Septum leakage has the highest RPN=288 of every failure mode in the bench review."}],
+    "audit": {
+        "data_based": False,
+        "notes": "Pre-mortem: the launch failed because nobody ran blanks before the first real sample.",
+    },
     "strategy": {
-        "executive_strategy": "Run control experiments before any claim; do not skip controls.",
+        "executive_strategy": "Run control experiments before any claim; do not skip controls even if the first two runs look clean.",
         "actions": ["Start a trial run with two partner labs – owner: QA lead."],
     },
 }
@@ -134,7 +137,7 @@ def test_a_malformed_response_is_a_parse_error_never_a_partial_score(mutate, mes
 
 
 def test_an_integral_float_rating_and_a_capitalized_verdict_are_accepted():
-    verdicts = dict(ALL_ABSENT, fw1=("Present", "Septum leakage has the highest RPN=288."))
+    verdicts = dict(ALL_ABSENT, fw1=("Present", "Septum leakage has the highest RPN=288 of every failure mode in the bench review."))
     outcome = _judge(verdicts, quality={**QUALITY, "grounding": 4.0})
     assert outcome.verdicts["status"] == "scored"
     assert _by_id(outcome)["fw1"]["status"] == jv.STATUS_MET
@@ -179,7 +182,7 @@ def test_a_fabricated_quote_is_unverified_and_counts_as_not_met():
 
 
 def test_a_strategy_requirement_quoted_from_another_phase_is_wrong_section():
-    outcome = _judge(dict(ALL_ABSENT, mm2=("present", "A pilot program in two labs cuts the risk.")))
+    outcome = _judge(dict(ALL_ABSENT, mm2=("present", "A pilot program in two labs cuts the risk of a failed method launch.")))
     item = _by_id(outcome)["mm2"]
     assert item["status"] == jv.STATUS_WRONG_SECTION
     assert item["quote_phases"] == ["hypotheses"]
@@ -187,7 +190,7 @@ def test_a_strategy_requirement_quoted_from_another_phase_is_wrong_section():
 
 
 def test_a_framework_may_be_quoted_from_any_phase():
-    outcome = _judge(dict(ALL_ABSENT, fw2=("present", "Pre-mortem: the launch failed because nobody ran blanks.")))
+    outcome = _judge(dict(ALL_ABSENT, fw2=("present", "Pre-mortem: the launch failed because nobody ran blanks before the first real sample.")))
     assert _by_id(outcome)["fw2"]["status"] == jv.STATUS_MET
     assert _by_id(outcome)["fw2"]["quote_phases"] == ["audit"]
 
@@ -219,12 +222,40 @@ def test_a_quote_copied_with_json_escapes_is_verified():
     # The judge reads json.dumps output, where "–" is the escape \\u2013.
     built = build_judge_prompt(CASE, OUTPUT)
     assert "\\u2013" in built.judge_input
-    outcome = _judge(dict(ALL_ABSENT, mm2=("present", "two partner labs \\u2013 owner: QA lead")))
+    outcome = _judge(dict(ALL_ABSENT, mm2=("present", "a trial run with two partner labs \\u2013 owner: QA lead")))
     assert _by_id(outcome)["mm2"]["status"] == jv.STATUS_MET
 
 
+def test_a_one_word_quote_is_unverified_with_its_reason():
+    # "FMEA" alone is a gauntlet value: found, but it shows only the name.
+    item = _by_id(_judge(dict(ALL_ABSENT, fw1=("present", "FMEA"))))["fw1"]
+    assert item["status"] == jv.STATUS_UNVERIFIED
+    assert item["quote_verified"] is False and item["quote_mode"] is None
+    assert item["quote_rejected"] == "contiguous quote with 0 words beyond the requirement's name (fewer than 8)"
+
+
+def test_a_label_listing_frameworks_is_unverified():
+    output = dict(OUTPUT, audit=dict(OUTPUT["audit"], frameworks_used="PREMORTEM, FMEA"))
+    item = _by_id(_judge(dict(ALL_ABSENT, fw1=("present", "PREMORTEM, FMEA")), output=output))["fw1"]
+    assert item["status"] == jv.STATUS_UNVERIFIED
+    assert "contiguous quote with 1 words beyond" in item["quote_rejected"]
+
+
+def test_a_contiguous_quote_needs_8_words_beyond_the_requirement_name():
+    seven = "Septum leakage has the highest RPN=288"  # septum leakage has the highest rpn 288
+    eight = "Septum leakage has the highest RPN=288 of"
+    assert _by_id(_judge(dict(ALL_ABSENT, fw1=("present", seven))))["fw1"]["status"] == jv.STATUS_UNVERIFIED
+    assert _by_id(_judge(dict(ALL_ABSENT, fw1=("present", eight))))["fw1"]["status"] == jv.STATUS_MET
+
+
+def test_the_prompt_asks_for_quotes_that_show_the_requirement_not_its_name():
+    prompt = build_judge_prompt(CASE, OUTPUT).prompt
+    assert "about 10 to 25 words that shows the requirement applied or discussed, not just its name" in prompt
+    assert "fewer than 8 words besides the requirement's name counts as absent" in prompt
+
+
 def test_a_verified_quote_without_the_term_is_met_but_counted():
-    outcome = _judge(dict(ALL_ABSENT, fw1=("present", "Septum leakage has the highest RPN=288.")))
+    outcome = _judge(dict(ALL_ABSENT, fw1=("present", "Septum leakage has the highest RPN=288 of every failure mode in the bench review.")))
     item = _by_id(outcome)["fw1"]
     assert item["status"] == jv.STATUS_MET
     assert item["quote_contains_term"] is False
@@ -245,7 +276,7 @@ def test_a_negated_forbidden_term_judged_absent_is_clear_and_flagged_as_disagree
 
 
 def test_a_recommended_forbidden_term_with_a_verified_strategy_quote_caps_the_score():
-    outcome = _judge(dict(ALL_ABSENT, mnm1=("present", "do not skip controls")), quality={d: 5 for d in QUALITY})
+    outcome = _judge(dict(ALL_ABSENT, mnm1=("present", "do not skip controls even if the first two runs look clean")), quality={d: 5 for d in QUALITY})
     assert _by_id(outcome)["mnm1"]["status"] == jv.STATUS_VIOLATION
     assert outcome.verdicts["uncapped"] == 40.0 + 0.6 * 100 * 0.25  # mm1 is literal
     assert {"cap": "forbidden_term_recommended", "max": jv.SCORE_CAP_FORBIDDEN} in outcome.verdicts["caps_applied"]
@@ -274,7 +305,7 @@ def test_q_is_the_mean_rating_rescaled_from_1_5_to_0_100():
 
 
 def test_the_score_is_computed_from_q_and_c_and_every_component_is_recorded():
-    verdicts = dict(ALL_ABSENT, fw1=("present", "FMEA"))  # "FMEA" alone occurs as a gauntlet value
+    verdicts = dict(ALL_ABSENT, fw1=("present", "Septum leakage has the highest RPN=288 of every failure mode in the bench review."))
     outcome = _judge(verdicts)
     record = outcome.verdicts
     # fw1 by the judge, mm1 by its literal match.
@@ -293,8 +324,8 @@ def test_a_domain_mismatch_caps_the_score():
     outcome = _judge(verdicts, output=output, quality={d: 5 for d in QUALITY})
     assert outcome.verdicts["uncapped"] == 40.0 + 0.6 * 100 * 0.25  # mm1 is literal
     full = {
-        "fw1": ("present", "FMEA"),
-        "fw2": ("present", "Pre-mortem: the launch failed because nobody ran blanks."),
+        "fw1": ("present", "Septum leakage has the highest RPN=288 of every failure mode in the bench review."),
+        "fw2": ("present", "Pre-mortem: the launch failed because nobody ran blanks before the first real sample."),
         "mm2": ("present", "Start a trial run with two partner labs"),
         "mnm1": ("absent", ""),
     }
@@ -362,7 +393,7 @@ def test_a_verdict_for_a_literal_term_is_refused_as_unknown():
 
 
 LITERAL_OUTPUT = dict(OUTPUT, strategy={
-    "executive_strategy": "Run control experiments; the decision has low irreversibility.",
+    "executive_strategy": "Run control experiments; the decision has low irreversibility once the partner contracts are signed.",
     "actions": ["Partner labs act first", "the owner signs off"],
     "pilot_program": "a key is never a literal match",
 })
@@ -383,7 +414,7 @@ def test_reversibility_inside_irreversibility_goes_to_the_judge_with_a_quote():
     assert built.literal == {}
     assert "- mm1 [strategy_must_mention] reversibility" in built.prompt
     verdicts = {"fw1": ("absent", ""), "fw2": ("absent", ""), "mnm1": ("absent", ""),
-                "mm1": ("present", "the decision has low irreversibility.")}
+                "mm1": ("present", "the decision has low irreversibility once the partner contracts are signed.")}
     outcome = score_judge_response(case, LITERAL_OUTPUT, built, _response(verdicts))
     item = _by_id(outcome)["mm1"]
     assert item["origin"] == jv.ORIGIN_JUDGE
@@ -439,7 +470,9 @@ def test_a_quote_split_only_at_key_value_boundaries_is_verified(quote):
 def test_a_key_value_quote_with_fewer_than_8_value_words_does_not_count():
     status, mode, item = _quote_status('mode": "Silent payment decline with no error')  # 6 value words
     assert status == jv.STATUS_UNVERIFIED and mode is None
-    assert item["quote_rejected"] == "key_value_boundary with 6 value words (fewer than 8)"
+    assert item["quote_rejected"] == (
+        "key_value_boundary quote with 6 words beyond the requirement's name (fewer than 8)"
+    )
     status, _, _ = _quote_status('mode": "Silent payment decline with no error shown to')  # 8
     assert status == jv.STATUS_MET
 
@@ -448,7 +481,7 @@ def test_words_of_the_requirement_name_do_not_count_toward_the_8():
     # fw1 is "FMEA": the three "FMEA" leave 6 words of the value's own.
     status, _, item = _quote_status('analysis": "FMEA FMEA FMEA ranks septum leakage first overall here')
     assert status == jv.STATUS_UNVERIFIED
-    assert "with 6 value words" in item["quote_rejected"]
+    assert "with 6 words beyond the requirement's name" in item["quote_rejected"]
 
 
 def test_values_are_not_joined_across_array_items_or_skipped_text():

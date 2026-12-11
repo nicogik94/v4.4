@@ -27,7 +27,7 @@ def _report(tmp_path, case_ids=("G01", "G12"), *, length_offset=0):
         output = {
             "classify": {"domain": case["expected_domain"]},
             "hypotheses": [{"id": f"H{i + 1}"} for i in range(case["min_hypotheses"])],
-            "strategy": {"executive_strategy": "Run control experiments first."},
+            "strategy": {"executive_strategy": "Run control experiments first on every septum and syringe before the bench claim."},
         }
         write_case_output(report, case_id, output)
         result = score_deterministic(case, output)
@@ -239,7 +239,7 @@ def test_requirements_met_by_the_judge_are_exported_for_review(tmp_path, monkeyp
     case = next(c for c in load_cases() if c["id"] == "G01")
     built = eval_runner.build_judge_prompt(case, {
         "classify": {"domain": case["expected_domain"]},
-        "strategy": {"executive_strategy": "Run control experiments first."},
+        "strategy": {"executive_strategy": "Run control experiments first on every septum and syringe before the bench claim."},
     })
     fw1 = next(r for r in built.judged if r["id"] == "fw1")
     body = {
@@ -247,7 +247,7 @@ def test_requirements_met_by_the_judge_are_exported_for_review(tmp_path, monkeyp
             {
                 "id": r["id"],
                 "verdict": "present" if r["id"] == "fw1" else "absent",
-                "quote": "Run control experiments first." if r["id"] == "fw1" else "",
+                "quote": "Run control experiments first on every septum and syringe before the bench claim." if r["id"] == "fw1" else "",
             }
             for r in built.judged
         ],
@@ -259,7 +259,7 @@ def test_requirements_met_by_the_judge_are_exported_for_review(tmp_path, monkeyp
     review = (tmp_path / "out-a" / "met_by_judge.md").read_text(encoding="utf-8")
     assert "1 requirements." in review
     assert (
-        f"| G01 | fw1 | framework | {fw1['term']} | contiguous | strategy | no | Run control experiments first. |"
+        f"| G01 | fw1 | framework | {fw1['term']} | contiguous | strategy | no | Run control experiments first on every septum and syringe before the bench claim. |"
         in review
     )
 

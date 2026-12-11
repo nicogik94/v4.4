@@ -51,10 +51,11 @@ ORIGIN_JUDGE = "judge"      # ruled on by the judge, with a quote
 # whole words ("reversibility" does not match "irreversibility").
 LITERAL_EXACT_PHRASE = "exact_phrase"
 
-# A quote verified across a key/value boundary counts only if its value pieces
-# hold at least this many words that are not words of the requirement's name,
-# so a key named after the requirement plus a few words is not evidence.
-KEY_VALUE_MIN_VALUE_WORDS = 8
+# Every quote, contiguous or across a key/value boundary, counts only if the
+# part of it found in values holds at least this many words that are not words
+# of the requirement's name: a bare name, a label such as "PREMORTEM, FMEA" or a
+# key named after the requirement plus a few words is not evidence.
+QUOTE_MIN_OWN_WORDS = 8
 
 # How a verified quote was found.
 QUOTE_MODE_CONTIGUOUS = "contiguous"            # inside one text value
@@ -419,21 +420,20 @@ def verify(
                 }
                 matched = {phase: text for phase, text in matched.items() if text}
                 if matched:
-                    # Only the value pieces count, and only with enough words of
-                    # their own beyond the requirement's name.
-                    name_words = set(normalize(req["term"]).split())
-                    value_text = next(iter(matched.values()))
-                    value_words = sum(1 for word in value_text.split() if word not in name_words)
-                    if value_words >= KEY_VALUE_MIN_VALUE_WORDS:
-                        phases, verified, mode = list(matched), True, QUOTE_MODE_KEY_VALUE
-                        term_text = value_text
-                    else:
-                        phases = list(matched)
-                        rejected = (
-                            f"key_value_boundary with {value_words} value words "
-                            f"(fewer than {KEY_VALUE_MIN_VALUE_WORDS})"
-                        )
+                    # Only the value pieces count as evidence.
+                    phases, verified, mode = list(matched), True, QUOTE_MODE_KEY_VALUE
+                    term_text = next(iter(matched.values()))
                     break
+        if verified:
+            name_words = set(normalize(req["term"]).split())
+            own_words = sum(1 for word in term_text.split() if word not in name_words)
+            if own_words < QUOTE_MIN_OWN_WORDS:
+                verified = False
+                rejected = (
+                    f"{mode} quote with {own_words} words beyond the requirement's name "
+                    f"(fewer than {QUOTE_MIN_OWN_WORDS})"
+                )
+                mode = None
         term_norm = normalize(req["term"])
         scope_text = all_values if req["kind"] == KIND_FRAMEWORK else strategy_text
         literal_in_scope = _contains(scope_text, term_norm)
