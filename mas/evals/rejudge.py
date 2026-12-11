@@ -215,7 +215,7 @@ def input_tokens_estimate(item: Item, design: str = DESIGN_A) -> int:
 def typical_output_tokens(item: Item, design: str = DESIGN_A) -> int:
     if design == DESIGN_CURRENT:
         return CURRENT_TYPICAL_OUTPUT_TOKENS
-    return TYPICAL_OUTPUT_TOKENS_BASE + TYPICAL_OUTPUT_TOKENS_PER_REQUIREMENT * len(item.built.requirements)
+    return TYPICAL_OUTPUT_TOKENS_BASE + TYPICAL_OUTPUT_TOKENS_PER_REQUIREMENT * len(item.built.judged)
 
 
 def _label(config) -> str:

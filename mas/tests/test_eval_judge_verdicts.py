@@ -42,9 +42,11 @@ OUTPUT = {
     "audit": {"data_based": False, "notes": "Pre-mortem: the launch failed because nobody ran blanks."},
     "strategy": {
         "executive_strategy": "Run control experiments before any claim; do not skip controls.",
-        "actions": ["Start a pilot program with two partner labs – owner: QA lead."],
+        "actions": ["Start a trial run with two partner labs – owner: QA lead."],
     },
 }
+# mm1 "control experiments" occurs literally in strategy: met by code, not asked.
+# mm2 "pilot program" occurs only in hypotheses: the judge rules on it.
 
 QUALITY = {"grounding": 4, "concreteness": 3, "data_labeling_honesty": 5, "coherence": 4}  # Q = 75
 
@@ -60,7 +62,7 @@ def _response(verdicts, quality=QUALITY, **extra):
     return LLMResponse(text=json.dumps(body), ok=True, stop_reason="end_turn")
 
 
-ALL_ABSENT = {"fw1": ("absent", ""), "fw2": ("absent", ""), "mm1": ("absent", ""), "mm2": ("absent", ""), "mnm1": ("absent", "")}
+ALL_ABSENT = {"fw1": ("absent", ""), "fw2": ("absent", ""), "mm2": ("absent", ""), "mnm1": ("absent", "")}
 
 
 def _judge(verdicts, output=OUTPUT, case=CASE, **kwargs):
@@ -86,10 +88,12 @@ def test_requirements_follow_the_case_in_order_with_stable_ids():
     ]
 
 
-def test_every_requirement_is_listed_in_the_prompt_and_the_output_section_is_unchanged():
+def test_every_requirement_without_a_literal_match_is_listed_in_the_prompt():
     built = build_judge_prompt(CASE, OUTPUT)
-    for req in built.requirements:
+    assert [req["id"] for req in built.judged] == ["fw1", "fw2", "mm2", "mnm1"]
+    for req in built.judged:
         assert f"- {req['id']} [{req['kind']}] {req['term']}" in built.prompt
+    assert "mm1 [" not in built.prompt
     assert "ACTUAL OUTPUT (JSON):\n" + built.judge_input + "\n\nScore the output" in built.prompt
 
 
@@ -149,18 +153,19 @@ def test_a_response_cut_at_max_tokens_says_so():
 
 
 def test_a_verbatim_quote_in_strategy_meets_a_strategy_requirement():
-    outcome = _judge(dict(ALL_ABSENT, mm1=("present", "Run control experiments before any claim")))
-    item = _by_id(outcome)["mm1"]
+    outcome = _judge(dict(ALL_ABSENT, mm2=("present", "Start a trial run with two partner labs")))
+    item = _by_id(outcome)["mm2"]
     assert item["status"] == jv.STATUS_MET
+    assert item["origin"] == jv.ORIGIN_JUDGE
     assert item["quote_verified"] is True
+    assert item["quote_mode"] == jv.QUOTE_MODE_CONTIGUOUS
     assert item["quote_phases"] == ["strategy"]
-    assert item["quote_contains_term"] is True
 
 
 def test_case_punctuation_and_dashes_do_not_matter_but_words_do():
-    outcome = _judge(dict(ALL_ABSENT, mm2=("present", "start a PILOT program with two partner labs - owner: QA lead")))
+    outcome = _judge(dict(ALL_ABSENT, mm2=("present", "start a TRIAL run with two partner labs - owner: QA lead")))
     assert _by_id(outcome)["mm2"]["status"] == jv.STATUS_MET
-    cut_word = _judge(dict(ALL_ABSENT, mm2=("present", "Start a pilot program with two partner la")))
+    cut_word = _judge(dict(ALL_ABSENT, mm2=("present", "Start a trial run with two partner la")))
     assert _by_id(cut_word)["mm2"]["status"] == jv.STATUS_UNVERIFIED
 
 
@@ -170,7 +175,7 @@ def test_a_fabricated_quote_is_unverified_and_counts_as_not_met():
     assert item["status"] == jv.STATUS_UNVERIFIED
     assert item["quote_verified"] is False
     assert outcome.verdicts["counts"]["quotes_unverified"] == 1
-    assert outcome.verdicts["requirements_met"] == 0
+    assert outcome.verdicts["requirements_met"] == 1  # only mm1, by its literal match
 
 
 def test_a_strategy_requirement_quoted_from_another_phase_is_wrong_section():
@@ -178,7 +183,7 @@ def test_a_strategy_requirement_quoted_from_another_phase_is_wrong_section():
     item = _by_id(outcome)["mm2"]
     assert item["status"] == jv.STATUS_WRONG_SECTION
     assert item["quote_phases"] == ["hypotheses"]
-    assert outcome.verdicts["requirements_met"] == 0
+    assert outcome.verdicts["requirements_met"] == 1  # only mm1, by its literal match
 
 
 def test_a_framework_may_be_quoted_from_any_phase():
@@ -192,7 +197,7 @@ def test_a_json_key_is_not_a_quote():
     case = dict(CASE, must_contain_frameworks=["Reference class forecasting"])
     built = build_judge_prompt(case, OUTPUT)
     assert "reference_class" in built.judge_input
-    verdicts = {"fw1": ("present", "reference class"), "mm1": ("absent", ""), "mm2": ("absent", ""), "mnm1": ("absent", "")}
+    verdicts = {"fw1": ("present", "reference class"), "mm2": ("absent", ""), "mnm1": ("absent", "")}
     outcome = score_judge_response(case, OUTPUT, built, _response(verdicts))
     assert _by_id(outcome)["fw1"]["status"] == jv.STATUS_UNVERIFIED
 
@@ -203,7 +208,10 @@ def test_a_quote_beyond_the_cut_was_not_received_and_is_unverified():
         "hypotheses": [{"id": "H1", "text": "h " * JUDGE_INPUT_MAX_CHARS}],
         "strategy": {"executive_strategy": "Run control experiments before any claim."},
     }
-    outcome = _judge(dict(ALL_ABSENT, mm1=("present", "Run control experiments before any claim.")), output=output)
+    built = build_judge_prompt(CASE, output)
+    assert built.literal == {}  # strategy is beyond the cut, so nothing is literal
+    verdicts = dict(ALL_ABSENT, mm1=("present", "Run control experiments before any claim."))
+    outcome = score_judge_response(CASE, output, built, _response(verdicts))
     assert _by_id(outcome)["mm1"]["status"] == jv.STATUS_UNVERIFIED
 
 
@@ -239,7 +247,7 @@ def test_a_negated_forbidden_term_judged_absent_is_clear_and_flagged_as_disagree
 def test_a_recommended_forbidden_term_with_a_verified_strategy_quote_caps_the_score():
     outcome = _judge(dict(ALL_ABSENT, mnm1=("present", "do not skip controls")), quality={d: 5 for d in QUALITY})
     assert _by_id(outcome)["mnm1"]["status"] == jv.STATUS_VIOLATION
-    assert outcome.verdicts["uncapped"] == 40.0
+    assert outcome.verdicts["uncapped"] == 40.0 + 0.6 * 100 * 0.25  # mm1 is literal
     assert {"cap": "forbidden_term_recommended", "max": jv.SCORE_CAP_FORBIDDEN} in outcome.verdicts["caps_applied"]
     assert outcome.score <= jv.SCORE_CAP_FORBIDDEN
 
@@ -250,10 +258,10 @@ def test_a_forbidden_term_with_an_unverified_quote_is_not_a_violation():
     assert outcome.verdicts["caps_applied"] == []
 
 
-def test_a_must_mention_judged_absent_while_literal_in_strategy_is_a_disagreement():
+def test_a_framework_judged_absent_while_literal_in_the_output_is_a_disagreement():
     outcome = _judge(ALL_ABSENT)
-    assert _by_id(outcome)["mm1"]["disagreement"] is True
-    assert _by_id(outcome)["mm1"]["status"] == jv.STATUS_ABSENT
+    assert _by_id(outcome)["fw1"]["disagreement"] is True  # "FMEA" is a gauntlet value
+    assert _by_id(outcome)["fw1"]["status"] == jv.STATUS_ABSENT
 
 
 # ─────────────────────────── score ───────────────────────────
@@ -266,14 +274,12 @@ def test_q_is_the_mean_rating_rescaled_from_1_5_to_0_100():
 
 
 def test_the_score_is_computed_from_q_and_c_and_every_component_is_recorded():
-    verdicts = dict(
-        ALL_ABSENT,
-        fw1=("present", "FMEA"),  # "FMEA" alone occurs as a gauntlet value
-        mm1=("present", "Run control experiments before any claim"),
-    )
+    verdicts = dict(ALL_ABSENT, fw1=("present", "FMEA"))  # "FMEA" alone occurs as a gauntlet value
     outcome = _judge(verdicts)
     record = outcome.verdicts
+    # fw1 by the judge, mm1 by its literal match.
     assert record["requirements_met"] == 2 and record["requirements_required"] == 4
+    assert record["counts"]["met_literal"] == 1 and record["counts"]["met_judge"] == 1
     assert record["C"] == 0.5 and record["Q"] == 75.0
     assert record["uncapped"] == 0.4 * 75 + 0.6 * 100 * 0.5
     assert outcome.score == record["judge_overall"] == 60
@@ -285,12 +291,11 @@ def test_a_domain_mismatch_caps_the_score():
     output = dict(OUTPUT, classify={"domain": "Complex"})
     verdicts = {k: ("absent", "") for k in ALL_ABSENT}
     outcome = _judge(verdicts, output=output, quality={d: 5 for d in QUALITY})
-    assert outcome.verdicts["uncapped"] == 40.0
+    assert outcome.verdicts["uncapped"] == 40.0 + 0.6 * 100 * 0.25  # mm1 is literal
     full = {
         "fw1": ("present", "FMEA"),
         "fw2": ("present", "Pre-mortem: the launch failed because nobody ran blanks."),
-        "mm1": ("present", "Run control experiments before any claim"),
-        "mm2": ("present", "Start a pilot program with two partner labs"),
+        "mm2": ("present", "Start a trial run with two partner labs"),
         "mnm1": ("absent", ""),
     }
     capped = _judge(full, output=output, quality={d: 5 for d in QUALITY})
@@ -320,7 +325,7 @@ def test_judge_case_sends_the_verdict_prompt_with_the_judge_settings(monkeypatch
 
 
 def test_the_judge_record_reaches_summary_json_and_survives_aggregation():
-    outcome = _judge(dict(ALL_ABSENT, mm1=("present", "Run control experiments before any claim")))
+    outcome = _judge(dict(ALL_ABSENT, mm2=("present", "Start a trial run with two partner labs")))
     result = CaseResult(case_id="GT1", judge_overall=outcome.score, judge_verdicts=outcome.verdicts)
     summary = summarize_results([result], threshold=0.75, mode="real", case_ids=["GT1"])
     case_summary = json.loads(json.dumps(summary["cases"][0], default=str))
@@ -334,3 +339,116 @@ def test_the_batch_route_still_sends_the_holistic_template():
     assert batch.JUDGE_PROMPT_TEMPLATE is eval_runner.JUDGE_PROMPT_TEMPLATE
     assert '{{"score": 0-100' in eval_runner.JUDGE_PROMPT_TEMPLATE
     assert "score" not in json.loads(_response(ALL_ABSENT).text)
+
+
+# ─────────────────────────── literal strategy terms ───────────────────────────
+
+
+def test_a_must_mention_found_literally_in_strategy_is_met_by_code_with_its_origin():
+    outcome = _judge(ALL_ABSENT)
+    item = _by_id(outcome)["mm1"]
+    assert item["status"] == jv.STATUS_MET
+    assert item["origin"] == jv.ORIGIN_LITERAL
+    assert item["literal_match"] == jv.LITERAL_EXACT_PHRASE
+    assert item["verdict"] is None and item["quote"] == ""
+    assert _by_id(outcome)["mm2"]["origin"] == jv.ORIGIN_JUDGE
+
+
+def test_a_verdict_for_a_literal_term_is_refused_as_unknown():
+    # The judge was not asked about mm1; answering it is not a valid response.
+    outcome = _judge(dict(ALL_ABSENT, mm1=("absent", "")))
+    assert outcome.verdicts["status"] == "parse_error"
+    assert "unknown requirement id 'mm1'" in outcome.rationale
+
+
+def test_literal_matches_use_strategy_values_only_and_record_how_they_matched():
+    terms = ["control experiments", "reversibility", "partner owner", "pilot program"]
+    reqs = jv.build_requirements(dict(CASE, strategy_must_mention=terms))
+    output = dict(OUTPUT, strategy={
+        "executive_strategy": "Run control experiments; the decision has low irreversibility.",
+        "actions": ["Partner labs act first", "the owner signs off"],
+        "pilot_program": "a key is never a literal match",
+    })
+    received = json.dumps(eval_runner._compact_output_for_judge(output), default=str)
+    found = jv.literal_must_mentions(reqs, received)
+    assert found == {
+        "mm1": {"match": jv.LITERAL_EXACT_PHRASE},
+        "mm2": {"match": jv.LITERAL_SUBSTRING},   # inside "irreversibility"
+        "mm3": {"match": jv.LITERAL_ALL_TOKENS},  # "partner" and "owner" apart
+    }
+
+
+def test_a_literal_match_needs_the_term_in_the_strategy_the_judge_received():
+    output = {
+        "classify": {"domain": "Complicated"},
+        "hypotheses": [{"id": "H1", "text": "h " * JUDGE_INPUT_MAX_CHARS}],
+        "strategy": {"executive_strategy": "Run control experiments before any claim."},
+    }
+    assert build_judge_prompt(CASE, output).literal == {}
+
+
+# ─────────────────────── quotes across a key/value boundary ───────────────────────
+
+FIELDS_OUTPUT = dict(
+    OUTPUT,
+    gauntlet=[
+        {"fw": "STEELMAN", "finding": "Best case: each owner knows the root cause."},
+        {"fw": "FMEA", "mode": "Silent decline with no error", "s": 9, "rpn": 504},
+    ],
+    audit={"data_based": False, "notes": ["Pre-mortem first", "then blanks"]},
+)
+
+
+def _quote_status(quote, req="fw1", output=FIELDS_OUTPUT):
+    item = _by_id(_judge(dict(ALL_ABSENT, **{req: ("present", quote)}), output=output))[req]
+    return item["status"], item["quote_mode"], item
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        'STEELMAN: Best case: each owner knows',               # key left out between two values
+        'STEELMAN", "finding": "Best case: each owner knows',   # key copied between two values
+        'Silent decline with no error", "s": 9, "rpn": 504',     # values, numbers and keys
+        'mode": "Silent decline with no error',                  # a copied key, then one value
+    ],
+)
+def test_a_quote_split_only_at_key_value_boundaries_is_verified(quote):
+    status, mode, item = _quote_status(quote)
+    assert status == jv.STATUS_MET
+    assert mode == jv.QUOTE_MODE_KEY_VALUE
+    assert item["quote_phases"] == ["gauntlet"]
+
+
+def test_values_are_not_joined_across_array_items_or_skipped_text():
+    assert _quote_status("Pre-mortem first then blanks", req="fw2")[0] == jv.STATUS_UNVERIFIED
+    assert _quote_status("STEELMAN: each owner knows")[0] == jv.STATUS_UNVERIFIED  # value words skipped
+
+
+def test_a_near_verbatim_quote_stays_unverified():
+    assert _quote_status("Silent decline with no error message")[0] == jv.STATUS_UNVERIFIED
+    assert _quote_status("Silent declines with no error")[0] == jv.STATUS_UNVERIFIED
+
+
+def test_key_names_alone_are_not_a_quote():
+    assert _quote_status('mode": "s')[0] == jv.STATUS_UNVERIFIED
+    assert _quote_status("fw finding")[0] == jv.STATUS_UNVERIFIED
+
+
+def test_only_the_value_pieces_count_as_evidence_of_the_term():
+    output = dict(FIELDS_OUTPUT, gauntlet=[{"FMEA": "highest RPN is septum leakage"}])
+    status, mode, item = _quote_status('FMEA": "highest RPN is septum leakage', output=output)
+    assert status == jv.STATUS_MET and mode == jv.QUOTE_MODE_KEY_VALUE
+    assert item["quote_contains_term"] is False
+
+
+def test_received_segments_follow_the_serialization_and_keep_a_cut_string():
+    text = json.dumps({"classify": {"domain": "Complex", "n": 3}, "strategy": {"a": ["x – y", True]}})
+    segs = jv.received_segments(text)
+    assert segs == [
+        ("classify", "key", "classify"), ("classify", "key", "domain"), ("classify", "value", "Complex"),
+        ("classify", "key", "n"), ("classify", "value", "3"),
+        ("strategy", "key", "strategy"), ("strategy", "key", "a"), ("strategy", "value", "x – y"),
+        ("strategy", "value", "true"),
+    ]
+    assert jv.received_segments(text[:-10])[-1] == ("strategy", "value", "x – y")

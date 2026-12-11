@@ -55,7 +55,8 @@ JUDGE_MODEL = "claude-sonnet-4-6"
 JUDGE_SYSTEM_PROMPT = "You are a harsh but fair evaluator. Return only JSON."
 # Output cap for one judge call. The judge returns a verdict and a quote per
 # requirement (at most 10 in the golden cases) plus four ratings: about 900
-# tokens at 30 words a quote. It was 1000 when the judge returned one score and
+# tokens at 25-30 words a quote; the longest response in the rejudge of Gate A
+# run 48844214053 used 621. It was 1000 when the judge returned one score and
 # two or three sentences; a response cut at the cap is a parse error, never a
 # partial score.
 JUDGE_MAX_TOKENS = 2000
@@ -1058,13 +1059,15 @@ PART 1 - REQUIREMENTS
 Rule on each requirement below exactly once, by its id:
 {requirements}
 
+(Strategy terms that appear literally in the "strategy" section are checked by code and are not listed.)
+
 Verdicts:
 - framework: "present" if the output applies the framework or method, or explicitly uses it to reach a result. A bare name in a list, with nothing done with it, is "absent".
 - strategy_must_mention: "present" only if the "strategy" section itself addresses the concept. A concept that appears only in another section (classify, hypotheses, gauntlet, audit) is "absent".
 - strategy_must_not_mention: judge by meaning. "present" only if the "strategy" section recommends, adopts or relies on it. A mention that rejects, negates or warns against it is "absent".
 
 Quotes:
-- For every "present" verdict, "quote" is one passage copied character for character from a text value of the output (never a JSON key) that proves the verdict on its own: a sentence or a clause, at most 30 words. Do not paraphrase, translate, correct, or join separate passages with "...".
+- For every "present" verdict, "quote" is one contiguous passage copied character for character from a single text value of the output that proves the verdict on its own: a sentence or a clause of at most about 25 words. Do not include JSON key names or text from neighbouring fields. Do not paraphrase, translate, correct, or join separate passages with "...".
 - For a strategy requirement, quote from the "strategy" section.
 - For an "absent" verdict, "quote" is "".
 - Code checks every quote against the output. A quote that is not found there counts as absent.
@@ -1095,7 +1098,9 @@ class JudgePrompt:
     prompt: str
     serialized_output: str  # the whole compact view, serialized
     judge_input: str        # the part of it the judge receives
-    requirements: list
+    requirements: list      # every requirement of the case
+    judged: list            # those the judge rules on
+    literal: dict           # strategy_must_mention met by a literal match, by id
 
 
 def build_judge_prompt(case: dict, output: dict) -> JudgePrompt:
@@ -1103,6 +1108,8 @@ def build_judge_prompt(case: dict, output: dict) -> JudgePrompt:
     serialized_output = json.dumps(_compact_output_for_judge(output), default=str)
     judge_input = serialized_output[:JUDGE_INPUT_MAX_CHARS]
     requirements = judge_verdicts.build_requirements(case)
+    literal = judge_verdicts.literal_must_mentions(requirements, judge_input)
+    judged = [req for req in requirements if req["id"] not in literal]
     prompt = JUDGE_VERDICTS_PROMPT_TEMPLATE.format(
         brief=case["brief"],
         expected_domain=case["expected_domain"],
@@ -1110,9 +1117,9 @@ def build_judge_prompt(case: dict, output: dict) -> JudgePrompt:
         max_h=case["max_hypotheses"],
         data_based=case.get("data_based_expected", False),
         output=judge_input,
-        requirements=judge_verdicts.format_requirements(requirements),
+        requirements=judge_verdicts.format_requirements(judged),
     )
-    return JudgePrompt(prompt, serialized_output, judge_input, requirements)
+    return JudgePrompt(prompt, serialized_output, judge_input, requirements, judged, literal)
 
 
 def judge_config() -> ModelConfig:
@@ -1160,7 +1167,7 @@ def score_judge_response(case: dict, output: dict, built: JudgePrompt, resp) -> 
         data = parse_json(raw)
         if not isinstance(data, dict):
             raise ValueError("judge response did not contain a JSON object")
-        normalized, errors = judge_verdicts.validate_response(data, built.requirements)
+        normalized, errors = judge_verdicts.validate_response(data, built.judged)
         if errors:
             if facts["stop_reason"] == "max_tokens":
                 errors.insert(0, f"response cut at max_tokens ({JUDGE_MAX_TOKENS})")
@@ -1178,6 +1185,7 @@ def score_judge_response(case: dict, output: dict, built: JudgePrompt, resp) -> 
             _compact_output_for_judge(output),
             built.judge_input,
             _visible_phases(output),
+            literal=built.literal,
         )
         scored = judge_verdicts.score(
             results, normalized["quality"], domain_match=_domain_matches(case, output)
