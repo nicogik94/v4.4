@@ -149,7 +149,7 @@ gateway candidate, gateway retry and SDK retry, each at that model's
 the original score, the new judge record and the recomputed deterministic
 checks (with any difference from the original), `table.md`, and, for
 `--design a`, `met_by_judge.md`: every requirement met on the judge's word
-rather than by a literal match, with its quote, for review.
+rather than by a literal match, with its passages, for review.
 
 ### Classify holdout cases (`classify_holdout_cases.jsonl`)
 
@@ -217,8 +217,8 @@ its own judge input and is not affected by this bound.
 **How the judge scores (`judge_verdicts.v1`).** The judge gives no overall score.
 For every requirement of the case (each `must_contain_frameworks` entry, each
 `strategy_must_mention` and each `strategy_must_not_mention` term, with ids
-`fw1`, `mm1`, `mnm1`...) it returns `present` or `absent` and, for `present`, a
-verbatim quote from the output. It also rates four dimensions from 1 to 5 on
+`fw1`, `mm1`, `mnm1`...) it returns `present` or `absent` and, for `present`, 1 to 3
+verbatim passages from the output. It also rates four dimensions from 1 to 5 on
 described levels: grounding, concreteness, data-labeling honesty and coherence.
 Forbidden terms are judged by meaning: `present` only if the strategy recommends
 or relies on the term, not when it mentions it to reject it. The domain and the
@@ -228,31 +228,32 @@ A `strategy_must_mention` term whose exact normalized phrase occurs, as whole
 words, in the text values of the strategy the judge received is met by code,
 with `origin: "literal"`, and is not put to the judge. A term whose words occur
 only apart, or only inside longer words ("reversibility" in "irreversibility"),
-is not literal and goes to the judge with a quote. Every other requirement has
+is not literal and goes to the judge, which must quote it. Every other requirement has
 `origin: "judge"`.
 
-The judge is asked for one contiguous passage of about 10 to 25 words from a
-single text value, without key names, that shows the requirement applied or
-discussed rather than its name. Code then checks every quote
-(`evals/judge_verdicts.py`) against the text actually sent. A quote counts only
-if, after the harness's text normalization, its whole words lie inside one text
-value of a phase the judge received (`quote_mode: "contiguous"`), or if it
-crosses fields only where a JSON key separates two values, with every piece
-literal in a value and key names copied or left out (`"key_value_boundary"`).
-Either way the quote counts only if the part of it found in values holds at
-least 8 words that are not words of the requirement's name
-(`QUOTE_MIN_OWN_WORDS`): a bare name such as "FMEA" or a label such as
-"PREMORTEM, FMEA" is unverified, and `quote_rejected` says why.
-Values with nothing between them (array items) are not joined, and a quote that
-is only nearly verbatim stays unverified.
-For a strategy requirement the quote must be inside `strategy`; the code finds
-the phase, it does not take the judge's word for it. Each requirement ends as
-`met`, `absent`, `unverified` (quote not found), `wrong_section` (found outside
-strategy), `violation` (forbidden term recommended, verified in strategy) or
-`clear`. `disagreement` marks an `absent` verdict for a term that occurs
-literally where the rubric looks (in strategy; anywhere for a framework); the
-verdict stands. `quote_contains_term` is false when a verified quote does not
-contain the term itself (a judgment of meaning the code cannot check).
+For a "present" verdict the judge gives `quotes`: 1 to 3 passages, about 10 to
+25 words in all, that show the requirement applied or discussed rather than its
+name, each copied from inside a single text value and listed separately (never
+joined with "—" or "...", never paraphrased). Code then checks every passage
+(`evals/judge_verdicts.py`) against the text actually sent. A passage is
+verified only if, after the harness's text normalization, its whole words lie
+inside one text value of a phase the judge received: a passage that crosses a
+JSON key, joins array items or is only nearly verbatim is not found. The
+requirement is met only if every passage is verified, every passage of a
+strategy requirement lies inside `strategy`, and the passages together
+(duplicates counted once) hold at least 8 words that are not words of the
+requirement's name (`QUOTE_MIN_OWN_WORDS`, recorded as `quote_own_words`): a
+bare name such as "FMEA" or a label such as "PREMORTEM, FMEA" is not enough.
+Each passage is recorded with whether it was found, in which phases and why
+not; `quote_rejected` gives the reason for the requirement. The code finds the
+phase; it does not take the judge's word for it. Each requirement ends as
+`met`, `absent`, `unverified` (a passage not found, or too few words),
+`wrong_section` (a passage found outside strategy), `violation` (forbidden term
+recommended, verified in strategy) or `clear`. `disagreement` marks an `absent`
+verdict for a term that occurs literally where the rubric looks (in strategy;
+anywhere for a framework); the verdict stands. `quote_contains_term` is false
+when no passage contains the term itself (a judgment of meaning the code cannot
+check).
 
 The score is provisional; its weights and caps are constants in
 `evals/judge_verdicts.py`, recorded with every case under `formula`:
@@ -265,13 +266,13 @@ The score is provisional; its weights and caps are constants in
 
 `critical_failures` are recorded with each case but do not change the score.
 
-The code checks that a quote exists in what the judge received and has enough
-words of its own; it does not check that the quote proves the requirement. In
+The code checks that the passages exist in what the judge received and have
+enough words of their own; it does not check that the quote proves the requirement. In
 one rejudge of Gate A run 48844214053, G03 had Prospect Theory met with the
 quote "framework_source: STEELMAN (strongest version of wedge thesis requires
 expansion proof), FMEA RPN=315, Audit Finding #2": found in the output across a
-key/value boundary, with more than 8 words of its own, and still naming only
-other frameworks. Whether a quote shows the requirement is left to a
+key/value boundary (which no longer verifies), with more than 8 words of its
+own, and still naming only other frameworks. Whether a quote shows the requirement is left to a
 person reading `met_by_judge.md`.
 
 A response that is not valid JSON, misses or repeats a requirement, or has a
