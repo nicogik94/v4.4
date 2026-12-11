@@ -3314,13 +3314,17 @@ def _store_phase_output(state: ProjectState, phase: str, data: dict | list):
             if isinstance(data, list):
                 if len(data) == 1 and isinstance(data[0], dict):
                     data = data[0]
-            # Coerce explicit null on numeric/list fields to defaults so sparse
-            # LLM output (e.g. "bf": null, "dq": null) doesn't fail Pydantic.
+            # Sparse LLM output (a brief too thin to classify, for example) can
+            # carry explicit nulls for fields that do not apply, such as
+            # "bf": null, "dq": null or "variety_env": null. A null field takes
+            # its schema default instead of failing the phase. The domain is
+            # never defaulted: a null domain still fails validation.
             if isinstance(data, dict):
-                if data.get("bf") is None:
-                    data = {**data, "bf": 0.0}
-                if data.get("dq") is None:
-                    data = {**data, "dq": [0.0, 0.0, 0.0, 0.0]}
+                data = {
+                    key: value
+                    for key, value in data.items()
+                    if value is not None or key == "domain"
+                }
             state.classify = ClassifyOutput(**data)
         elif phase == "hypotheses":
             items = data if isinstance(data, list) else data.get("hypotheses", [])
