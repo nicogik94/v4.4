@@ -34,7 +34,7 @@ Each case is scored on **eight deterministic checks** plus an **LLM judge** (Son
 5. `must_not_mention_violations == 0` — no red-flag phrases ("guaranteed ranking", "trust your gut", etc.)
 6. `data_labeling_correct` — audit phase honestly labels PREDICTED vs MEASURED
 7. `citation_resolvability_ok` — CDP citation-resolvability fixture, when present, matches the expected traceability status
-8. `judge_overall ≥ 65` — LLM judge gives at least 65/100
+8. `judge_overall ≥ 65` — computed in code from the LLM judge's verified per-requirement verdicts and quality ratings (see *How the judge scores* below)
 
 A case passes only if **all eight** are satisfied. The suite passes overall if **≥75% of cases pass**. Below that, CI fails and prevents merge.
 
@@ -114,6 +114,36 @@ Only the classify model is swapped (`haiku` = `claude-haiku-4-5-20251001`,
 Runs answered by a fallback model or by the response cache are recorded but
 excluded from the accuracy.
 
+### Rejudge saved outputs (`rejudge`)
+
+Reruns only the Gate A judge on a report directory's saved outputs
+(`summary.json` and `cases/*.json`, e.g. a downloaded
+`eval-report-gate-a-anthropic-primary` artifact), through the same
+`judge_case()`. It first checks that every output rebuilds a judge input of the
+length the original run recorded, and refuses otherwise. By default it calls no
+provider: it prints the typical and worst-case cost and exits.
+
+```bash
+python -m evals.rejudge --report path/to/report                      # estimate only
+python -m evals.rejudge --report path/to/report --spend --max-usd 15 # billable
+```
+
+`--design a` (default) runs the per-requirement judge; `--design current` replays
+the earlier holistic 0–100 judge exactly as it ran (same template, `max_tokens`
+1000), as a control for run-to-run noise on the same outputs. A case whose
+provider-observed model (`effective_model`) is not `JUDGE_MODEL`, or whose call
+used a fallback, is recorded as `invalid_model` and not scored, and each case's
+`outcome` separates parse errors and responses cut at `max_tokens` from scores.
+
+`--spend` requires `--max-usd` and is refused when the worst case (every
+gateway candidate, gateway retry and SDK retry, each at that model's
+`max_tokens`) exceeds it. Results go to a new directory (default
+`evals/out/rejudge/<UTC time>`, never inside the report): `summary.json` with
+the original score, the new judge record and the recomputed deterministic
+checks (with any difference from the original), `table.md`, and, for
+`--design a`, `met_by_judge.md`: every requirement met on the judge's word
+rather than by a literal match, with its quote, for review.
+
 ### Classify holdout cases (`classify_holdout_cases.jsonl`)
 
 Eight classify-only control cases (K01–K08), separate from the golden set. They
@@ -176,6 +206,58 @@ that change are not comparable. An output that ever exceeds the bound is cut at
 the tail, and `judge_window.truncated` and the judge provenance record's
 `input_truncated` say so. The nightly batch runner (`run_evals_batch.py`) builds
 its own judge input and is not affected by this bound.
+
+**How the judge scores (`judge_verdicts.v1`).** The judge gives no overall score.
+For every requirement of the case (each `must_contain_frameworks` entry, each
+`strategy_must_mention` and each `strategy_must_not_mention` term, with ids
+`fw1`, `mm1`, `mnm1`...) it returns `present` or `absent` and, for `present`, a
+verbatim quote from the output. It also rates four dimensions from 1 to 5 on
+described levels: grounding, concreteness, data-labeling honesty and coherence.
+Forbidden terms are judged by meaning: `present` only if the strategy recommends
+or relies on the term, not when it mentions it to reject it. The domain and the
+hypothesis count are checked by code and given to the judge only as context.
+
+A `strategy_must_mention` term that the harness's `_term_present` finds in the
+text values of the strategy the judge received is met by code, with `origin:
+"literal"`, and is not put to the judge; `literal_match` records how it matched
+(`exact_phrase`, `substring` inside a longer word, or `all_tokens`, every
+significant word somewhere in the strategy). Every other requirement has
+`origin: "judge"`.
+
+The judge is asked for one contiguous passage of at most about 25 words from a
+single text value, without key names. Code then checks every quote
+(`evals/judge_verdicts.py`) against the text actually sent. A quote counts only
+if, after the harness's text normalization, its whole words lie inside one text
+value of a phase the judge received (`quote_mode: "contiguous"`), or if it
+crosses fields only where a JSON key separates two values, with every piece
+literal in a value and key names copied or left out (`"key_value_boundary"`).
+Values with nothing between them (array items) are not joined, and a quote that
+is only nearly verbatim stays unverified.
+For a strategy requirement the quote must be inside `strategy`; the code finds
+the phase, it does not take the judge's word for it. Each requirement ends as
+`met`, `absent`, `unverified` (quote not found), `wrong_section` (found outside
+strategy), `violation` (forbidden term recommended, verified in strategy) or
+`clear`. `disagreement` marks an `absent` verdict for a term that occurs
+literally where the rubric looks (in strategy; anywhere for a framework); the
+verdict stands. `quote_contains_term` is false when a verified quote does not
+contain the term itself (a judgment of meaning the code cannot check).
+
+The score is provisional; its weights and caps are constants in
+`evals/judge_verdicts.py`, recorded with every case under `formula`:
+
+- `Q = (mean of the four ratings − 1) / 4 × 100`
+- `C = met / (frameworks + must-mention)`, 1.0 when the case has none
+- `judge_overall = round(0.4 × Q + 0.6 × 100 × C)`, capped at 60 when
+  `classify.domain` is not the expected domain and at 40 when a forbidden term
+  is recommended.
+
+A response that is not valid JSON, misses or repeats a requirement, or has a
+rating outside 1–5 scores 0 with `judge parse error:`, never a partial score.
+`judge_verdicts` in each case of `summary.json` holds the judge's raw response,
+the checked verdicts, `Q`, `C`, the caps applied and the token usage. The batch
+runner still sends the earlier holistic 0–100 rubric (`JUDGE_PROMPT_TEMPLATE`);
+aligning it is pending. Scores from before and after this change are not
+comparable.
 
 ### Aggregate Diagnostics
 
