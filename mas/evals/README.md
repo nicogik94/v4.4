@@ -34,7 +34,7 @@ Each case is scored on **eight deterministic checks** plus an **LLM judge** (Son
 5. `must_not_mention_violations == 0` — no red-flag phrases ("guaranteed ranking", "trust your gut", etc.)
 6. `data_labeling_correct` — audit phase honestly labels PREDICTED vs MEASURED
 7. `citation_resolvability_ok` — CDP citation-resolvability fixture, when present, matches the expected traceability status
-8. `judge_overall ≥ 65` — computed in code from the LLM judge's verified per-requirement verdicts and quality ratings (see *How the judge scores* below)
+8. `judge_overall ≥ 65` — LLM judge gives at least 65/100
 
 A case passes only if **all eight** are satisfied. The suite passes overall if **≥75% of cases pass**. Below that, CI fails and prevents merge.
 
@@ -114,42 +114,101 @@ Only the classify model is swapped (`haiku` = `claude-haiku-4-5-20251001`,
 Runs answered by a fallback model or by the response cache are recorded but
 excluded from the accuracy.
 
-### Rejudge saved outputs (`rejudge`)
+### Rejudge saved outputs offline (`rejudge`): analysis, not part of Gate A
 
-Reruns only the Gate A judge on a report directory's saved outputs
+`evals/rejudge.py` reruns only a judge on a report directory's saved outputs
 (`summary.json` and `cases/*.json`, e.g. a downloaded
-`eval-report-gate-a-anthropic-primary` artifact), through the same
-`judge_case()`. It first checks that every output rebuilds a judge input of the
-length the original run recorded, and refuses otherwise. By default it calls no
-provider: it prints the typical and worst-case cost and exits.
+`eval-report-gate-a-anthropic-primary` artifact). It is an analysis tool for
+studying a different judge; Gate A does not use it, and `run_evals.py` keeps its
+holistic 0–100 judge, prompt, `max_tokens` 1000 and `summary.json` unchanged.
+No phase of the workflow runs, so the deterministic checks are those of the
+original run; they are recomputed and any difference is reported. Before
+anything else it checks that every output rebuilds a judge input of the length
+the original run recorded, and refuses otherwise.
 
 ```bash
 python -m evals.rejudge --report path/to/report                      # estimate only
+python -m evals.rejudge --report path/to/report --design current     # estimate only
 python -m evals.rejudge --report path/to/report --spend --max-usd 15 # billable
+python -m evals.rejudge --report path/to/report \
+    --rescore evals/out/rejudge/RUN1                                 # offline, free
 ```
 
-`--rescore DIR [DIR ...]` calls nothing: it scores again, under the current
-rules, the raw responses saved by earlier `--design a` runs, for every case
-whose saved row carries the hash of the prompt it answered (`prompt_sha256`),
-equal to the prompt the current rules build, and whose response rules on
-exactly the requirements now put to the judge,
-and lists the other cases with the cost of judging them again.
-
-`--design a` (default) runs the per-requirement judge; `--design current` replays
-the earlier holistic 0–100 judge exactly as it ran (same template, `max_tokens`
-1000), as a control for run-to-run noise on the same outputs. A case whose
-provider-observed model (`effective_model`) is not `JUDGE_MODEL`, or whose call
-used a fallback, is recorded as `invalid_model` and not scored, and each case's
-`outcome` separates parse errors and responses cut at `max_tokens` from scores.
-
-`--spend` requires `--max-usd` and is refused when the worst case (every
+By default it calls no provider: it prints the typical and worst-case cost and
+exits. `--spend` requires `--max-usd` and is refused when the worst case (every
 gateway candidate, gateway retry and SDK retry, each at that model's
-`max_tokens`) exceeds it. Results go to a new directory (default
-`evals/out/rejudge/<UTC time>`, never inside the report): `summary.json` with
-the original score, the new judge record and the recomputed deterministic
-checks (with any difference from the original), `table.md`, and, for
-`--design a`, `met_by_judge.md`: every requirement met on the judge's word
-rather than by a literal match, with its passages, for review.
+`max_tokens`) exceeds it. A case whose provider-observed model
+(`effective_model`) is not `JUDGE_MODEL`, or whose call used a fallback, is
+recorded as `invalid_model` and not scored; each case's `outcome` separates
+provider errors, parse errors and responses cut at `max_tokens` from scores.
+Results go to a new directory (default `evals/out/rejudge/<UTC time>`, never
+inside the report): `summary.json` (per case: the original score, the new judge
+record with its raw response, the recomputed deterministic checks and
+`prompt_sha256`, the hash of the prompt sent), `table.md` and, for `--design a`,
+`met_by_judge.md`, every requirement met on the judge's word, with its passages,
+for a person to review. `--rescore DIR [DIR ...]` scores the raw responses saved
+by earlier `--design a` runs again under the current rules, calling nothing,
+only for cases whose saved `prompt_sha256` equals the prompt the current rules
+build; the others are listed with the cost of judging them again.
+
+**`--design current`** sends exactly what `run_evals.judge_case()` sends (a test
+compares the two calls): a control for run-to-run noise on the same outputs.
+
+**`--design a`** (default) is the per-requirement judge of
+`evals/judge_verdicts.py`, with its own prompt, `max_tokens` (2000) and score:
+
+- For every requirement of the case (each `must_contain_frameworks` entry, each
+  `strategy_must_mention` and each `strategy_must_not_mention` term, ids `fw1`,
+  `mm1`, `mnm1`...) the judge returns `present` or `absent` and, for `present`,
+  `quotes`: 1 to 3 passages, each copied from inside a single text value. It
+  rates grounding, concreteness, data-labeling honesty and coherence from 1 to
+  5 on described levels. Forbidden terms are judged by meaning.
+- A `strategy_must_mention` term whose exact normalized phrase occurs as whole
+  words in the strategy's text values is met by code (`origin: "literal"`) and
+  not asked.
+- Code checks every passage against the text the judge received. A requirement
+  is met only if every passage lies inside one text value, every passage of a
+  strategy requirement lies inside `strategy`, and the passages together hold
+  at least 8 words beyond the requirement's name (`QUOTE_MIN_OWN_WORDS`).
+  Otherwise it is `unverified` or `wrong_section`, with the passage and the
+  reason recorded.
+- `Q = (mean of the four ratings − 1) / 4 × 100`; `C = met / (frameworks +
+  must-mention)`, 1.0 when the case has none; `judge_overall = round(0.4 × Q +
+  0.6 × 100 × C)`, capped at 60 when the domain does not match and at 40 when a
+  forbidden term is recommended. The weights and caps are provisional.
+  `critical_failures` are recorded but do not change the score. "Passed"
+  applies Gate A's `pass_fail` to this score, as a counterfactual.
+- The code checks that a passage exists in what the judge received, not that it
+  proves the requirement. In one rejudge, G03 had Prospect Theory met with the
+  quote "framework_source: STEELMAN (strongest version of wedge thesis requires
+  expansion proof), FMEA RPN=315, Audit Finding #2": present in the output, and
+  naming only other frameworks.
+
+**Known form failures** seen when rejudging the outputs of Gate A run
+48844214053 (artifact 16556928100), where the score reflected how the judge
+quoted rather than the output:
+
+- *Key names copied into quotes.* Asked for one quote, the judge often copied
+  JSON keys with the values around them (G08: `Silent payment decline with no
+  user-facing error message", "s": 9, "o": 7, "d": 8, "rpn": `) or, asked for
+  10–25 words, joined passages from separate fields with "—"; such a quote is
+  not found inside any single value.
+- *Broken JSON from quotes with quotes in them.* Asked for a list of passages,
+  in G04 and G08 the judge copied serialized JSON into the list
+  (`"Silent payment decline with no user-facing error message", "s": 9, "o": 7,
+  "d": 8, "rpn": 504"`), leaving its own response invalid JSON: a parse error,
+  scored 0. G08 also gave four passages where three are allowed. Both runs with
+  the same prompt reproduced this byte for byte.
+- *Nearly verbatim passages.* A few words dropped or changed (G02: "Prospect
+  Theory (#15), FMEA ..." for "Prospect Theory (#15: avoid compounding losses),
+  FMEA ...") leave the passage unverified.
+
+**Criterion for promoting it to a gate**, to be decided by the owner on new
+outputs (a new Gate A run, not the outputs it was tuned on): two runs with the
+identical prompt agree on pass/fail in every case, and no failing case fails
+only because of how the judge quoted (a parse error from its own JSON, or a
+passage that exists in the output literally or with minimal changes). Until
+then its weights, caps and the 65 bar are not set for it.
 
 ### Classify holdout cases (`classify_holdout_cases.jsonl`)
 
@@ -213,85 +272,6 @@ that change are not comparable. An output that ever exceeds the bound is cut at
 the tail, and `judge_window.truncated` and the judge provenance record's
 `input_truncated` say so. The nightly batch runner (`run_evals_batch.py`) builds
 its own judge input and is not affected by this bound.
-
-**How the judge scores (`judge_verdicts.v1`).** The judge gives no overall score.
-For every requirement of the case (each `must_contain_frameworks` entry, each
-`strategy_must_mention` and each `strategy_must_not_mention` term, with ids
-`fw1`, `mm1`, `mnm1`...) it returns `present` or `absent` and, for `present`, 1 to 3
-verbatim passages from the output. It also rates four dimensions from 1 to 5 on
-described levels: grounding, concreteness, data-labeling honesty and coherence.
-Forbidden terms are judged by meaning: `present` only if the strategy recommends
-or relies on the term, not when it mentions it to reject it. The domain and the
-hypothesis count are checked by code and given to the judge only as context.
-
-A `strategy_must_mention` term whose exact normalized phrase occurs, as whole
-words, in the text values of the strategy the judge received is met by code,
-with `origin: "literal"`, and is not put to the judge. A term whose words occur
-only apart, or only inside longer words ("reversibility" in "irreversibility"),
-is not literal and goes to the judge, which must quote it. Every other requirement has
-`origin: "judge"`.
-
-For a "present" verdict the judge gives `quotes`: 1 to 3 passages, about 10 to
-25 words in all, that show the requirement applied or discussed rather than its
-name, each copied from inside a single text value and listed separately (never
-joined with "—" or "...", never paraphrased). Code then checks every passage
-(`evals/judge_verdicts.py`) against the text actually sent. A passage is
-verified only if, after the harness's text normalization, its whole words lie
-inside one text value of a phase the judge received: a passage that crosses a
-JSON key, joins array items or is only nearly verbatim is not found. The
-requirement is met only if every passage is verified, every passage of a
-strategy requirement lies inside `strategy`, and the passages together
-(duplicates counted once) hold at least 8 words that are not words of the
-requirement's name (`QUOTE_MIN_OWN_WORDS`, recorded as `quote_own_words`): a
-bare name such as "FMEA" or a label such as "PREMORTEM, FMEA" is not enough.
-Each passage is recorded with whether it was found, in which phases and why
-not; `quote_rejected` gives the reason for the requirement. The code finds the
-phase; it does not take the judge's word for it. Each requirement ends as
-`met`, `absent`, `unverified` (a passage not found, or too few words),
-`wrong_section` (a passage found outside strategy), `violation` (forbidden term
-recommended, verified in strategy) or `clear`. `disagreement` marks an `absent`
-verdict for a term that occurs literally where the rubric looks (in strategy;
-anywhere for a framework); the verdict stands. `quote_contains_term` is false
-when no passage contains the term itself (a judgment of meaning the code cannot
-check).
-
-The score is provisional; its weights and caps are constants in
-`evals/judge_verdicts.py`, recorded with every case under `formula`:
-
-- `Q = (mean of the four ratings − 1) / 4 × 100`
-- `C = met / (frameworks + must-mention)`, 1.0 when the case has none
-- `judge_overall = round(0.4 × Q + 0.6 × 100 × C)`, capped at 60 when
-  `classify.domain` is not the expected domain and at 40 when a forbidden term
-  is recommended.
-
-`critical_failures` are recorded with each case but do not change the score.
-
-The code checks that the passages exist in what the judge received and have
-enough words of their own; it does not check that the quote proves the requirement. In
-one rejudge of Gate A run 48844214053, G03 had Prospect Theory met with the
-quote "framework_source: STEELMAN (strongest version of wedge thesis requires
-expansion proof), FMEA RPN=315, Audit Finding #2": found in the output across a
-key/value boundary (which no longer verifies), with more than 8 words of its
-own, and still naming only other frameworks. Whether a quote shows the requirement is left to a
-person reading `met_by_judge.md`.
-
-A response that is not valid JSON, misses or repeats a requirement, or has a
-rating outside 1–5 scores 0 with `judge parse error:`, never a partial score.
-`judge_verdicts` in each case of `summary.json` holds the judge's raw response,
-the checked verdicts, `Q`, `C`, the caps applied and the token usage. The batch
-runner still sends the earlier holistic 0–100 rubric (`JUDGE_PROMPT_TEMPLATE`);
-aligning it is pending. Scores from before and after this change are not
-comparable.
-
-**The 65 bar under these rules.** `judge_overall >= 65` and `PASS_THRESHOLD`
-are unchanged. In the rejudge of the outputs of Gate A run 48844214053 with the
-per-requirement judge and the 8-word rule for every quote (2026-12-11), three
-cases fell below 65: G01 at 60, capped by its domain mismatch, which
-`domain_match` already fails; G02 at 52, whose framework quotes were only
-labels ("PREMORTEM scenario #1"); and G08 at 58, whose four quotes joined
-passages from separate fields and were not found. Before the 8-word rule
-covered contiguous quotes, the 65 bar separated no case (lowest valid
-score 68).
 
 ### Aggregate Diagnostics
 
