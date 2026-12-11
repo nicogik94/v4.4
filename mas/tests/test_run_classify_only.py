@@ -277,6 +277,28 @@ def test_approved_holdout_labels_are_unchanged():
     assert {case["label_status"] for case in holdout} == {"approved"}
 
 
+HOLDOUT_2_PATH = classify_only.EVAL_CASES_PATH.parent / "classify_holdout_2_cases.jsonl"
+
+
+def test_second_holdout_is_well_formed_and_separate_from_every_other_case():
+    second = classify_only.load_case_file(HOLDOUT_2_PATH)
+    earlier_ids = {
+        case["id"]
+        for path in (classify_only.EVAL_CASES_PATH, HOLDOUT_PATH)
+        for case in classify_only.load_case_file(path)
+    }
+
+    assert len(second) == 8
+    assert len({case["id"] for case in second}) == 8
+    assert not earlier_ids & {case["id"] for case in second}
+    for case in second:
+        assert case["expected_domain"] in CYNEFIN_DOMAINS
+        assert case["label_status"] in {"proposed", "approved"}
+        assert case["label_rationale"]
+        if case["label_status"] == "approved":
+            assert case["approved_on"]
+
+
 def test_holdout_estimate_needs_no_provider(no_provider, capsys):
     code = asyncio.run(
         classify_only.main(

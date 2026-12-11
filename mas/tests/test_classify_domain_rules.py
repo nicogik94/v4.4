@@ -16,7 +16,7 @@ from pathlib import Path
 from orchestrator import ProjectState, build_classify_prompt
 
 EVALS_DIR = Path(__file__).resolve().parents[1] / "evals"
-CASE_FILES = ("golden_cases.jsonl", "classify_holdout_cases.jsonl")
+CASE_FILES = ("golden_cases.jsonl", "classify_holdout_cases.jsonl", "classify_holdout_2_cases.jsonl")
 
 # Words the rules may share with a brief: function words and the one noun the
 # rules cannot avoid. Anything else shared with a brief is a sign that a rule was

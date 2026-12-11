@@ -124,6 +124,20 @@ exist to detect overfitting of the classify prompt to the golden cases, so:
   with any golden or holdout brief; reword the rule rather than widen the
   allowed list.
 
+### Second classify holdout (`classify_holdout_2_cases.jsonl`)
+
+K01–K08 were measured after each of several rule revisions in December 2026,
+so they no longer show overfitting reliably. H01–H08 replace them as the
+control for the rules that came out of that work:
+
+- Same label protocol: `proposed` until the owner approves each label, then
+  `approved` with `approved_on`; a label is never changed to agree with a prompt.
+- They are measured **once**, after the rules are final, and their result is
+  reported as it comes out. A miss is not answered with a rule change checked
+  against these same cases: if the rules change again, a new holdout is needed.
+- They cover Simple and Confused as well as the Complex, Complicated and Chaotic
+  boundaries.
+
 ### Saved case outputs and judge window (observational)
 
 With `--report`, the directory receives `summary.json` and, under `cases/`, the
