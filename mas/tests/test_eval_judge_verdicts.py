@@ -1,27 +1,26 @@
-"""The per-requirement judge: validation, quote verification and the computed score.
+"""The offline per-requirement judge: validation, passage verification and the computed score.
 
-No provider is called: judge responses are fixed strings.
+No provider is called: judge responses are fixed strings. Gate A's judge
+(run_evals.judge_case) is not involved.
 """
 import asyncio
 import json
-from dataclasses import asdict
+from pathlib import Path
 
 import pytest
 
 import evals.run_evals as eval_runner
-import evals.run_evals_batch as batch
 from evals import judge_verdicts as jv
-from evals.run_evals import (
-    JUDGE_INPUT_MAX_CHARS,
-    JUDGE_MAX_TOKENS,
-    CaseResult,
-    _case_result_from_dict,
-    build_judge_prompt,
-    load_cases,
-    score_judge_response,
-    summarize_results,
-)
+from evals import rejudge
+from evals.judge_verdicts import build_judge_prompt
+from evals.rejudge import JUDGE_MAX_TOKENS
+from evals.run_evals import JUDGE_INPUT_MAX_CHARS, load_cases
 from llm_client import LLMResponse
+
+
+def score_judge_response(case, output, built, resp):
+    return jv.score_judge_response(case, output, built, resp, max_tokens=JUDGE_MAX_TOKENS)
+
 
 CASE = {
     "id": "GT1",
@@ -353,7 +352,7 @@ def test_a_domain_mismatch_caps_the_score():
 # ─────────────────────────── wiring ───────────────────────────
 
 
-def test_judge_case_sends_the_verdict_prompt_with_the_judge_settings(monkeypatch):
+def test_rejudge_sends_the_verdict_prompt_with_its_own_settings(monkeypatch):
     captured = {}
 
     async def fake_call_llm(phase, system, prompt, config_override=None, *, project_id="", before_attempt=None):
@@ -361,31 +360,24 @@ def test_judge_case_sends_the_verdict_prompt_with_the_judge_settings(monkeypatch
         return _response(ALL_ABSENT)
 
     monkeypatch.setattr(eval_runner, "call_llm", fake_call_llm)
-    outcome = asyncio.run(eval_runner.judge_case(CASE, OUTPUT))
+    built = build_judge_prompt(CASE, OUTPUT)
+    outcome = asyncio.run(rejudge.judge_case_a(CASE, OUTPUT, None, built))
 
-    assert captured["prompt"] == build_judge_prompt(CASE, OUTPUT).prompt
+    assert captured["prompt"] == built.prompt
     assert captured["system"] == eval_runner.JUDGE_SYSTEM_PROMPT
     assert captured["config"].model == eval_runner.JUDGE_MODEL == "claude-sonnet-4-6"
     assert captured["config"].temperature == 0.0
-    assert captured["config"].max_tokens == JUDGE_MAX_TOKENS
+    assert captured["config"].max_tokens == JUDGE_MAX_TOKENS == 2000
     assert outcome.verdicts["raw_response"] == _response(ALL_ABSENT).text
 
 
-def test_the_judge_record_reaches_summary_json_and_survives_aggregation():
-    outcome = _judge(dict(ALL_ABSENT, mm2=("present", "Start a trial run with two partner labs")))
-    result = CaseResult(case_id="GT1", judge_overall=outcome.score, judge_verdicts=outcome.verdicts)
-    summary = summarize_results([result], threshold=0.75, mode="real", case_ids=["GT1"])
-    case_summary = json.loads(json.dumps(summary["cases"][0], default=str))
-    assert case_summary["judge_verdicts"]["requirements"][2]["status"] == jv.STATUS_MET
-    assert case_summary["judge_verdicts"]["raw_response"]
-    assert asdict(_case_result_from_dict(case_summary))["judge_verdicts"] == case_summary["judge_verdicts"]
-
-
-def test_the_batch_route_still_sends_the_holistic_template():
-    # Aligning the batch route is a separate change: it keeps the 0-100 rubric.
-    assert batch.JUDGE_PROMPT_TEMPLATE is eval_runner.JUDGE_PROMPT_TEMPLATE
+def test_gate_a_does_not_use_the_offline_judge():
+    # run_evals keeps its holistic judge: no reference to this module, and the
+    # judge's rubric still asks for a 0-100 score.
+    assert "judge_verdicts" not in Path(eval_runner.__file__).read_text(encoding="utf-8")
+    assert not hasattr(eval_runner, "JUDGE_VERDICTS_PROMPT_TEMPLATE")
     assert '{{"score": 0-100' in eval_runner.JUDGE_PROMPT_TEMPLATE
-    assert "score" not in json.loads(_response(ALL_ABSENT).text)
+    assert jv.JUDGE_VERDICTS_PROMPT_TEMPLATE != eval_runner.JUDGE_PROMPT_TEMPLATE
 
 
 # ─────────────────────────── literal strategy terms ───────────────────────────

@@ -71,10 +71,10 @@ def test_the_worst_case_counts_every_gateway_candidate_at_its_own_max_tokens(tmp
     models = {row["model"]: row for row in worst["per_model"]}
 
     sonnet = models["anthropic/claude-sonnet-4-6"]
-    assert sonnet["max_tokens"] == eval_runner.JUDGE_MAX_TOKENS
+    assert sonnet["max_tokens"] == rejudge.JUDGE_MAX_TOKENS
     requests = rejudge.GATEWAY_TRIES_PER_CANDIDATE * rejudge.SDK_REQUESTS_PER_TRY[eval_runner.Provider.ANTHROPIC]
     assert sonnet["calls"] == requests * len(items)
-    assert sonnet["output_tokens"] == eval_runner.JUDGE_MAX_TOKENS * requests * len(items)
+    assert sonnet["output_tokens"] == rejudge.JUDGE_MAX_TOKENS * requests * len(items)
     assert worst["usd"] == round(sum(row["usd"] for row in worst["per_model"]), 4)
     assert estimate["typical"]["usd"] < worst["usd"]
 
@@ -237,7 +237,7 @@ def test_the_current_design_replays_the_holistic_judge_as_it_was(tmp_path, monke
 
 def test_requirements_met_by_the_judge_are_exported_for_review(tmp_path, monkeypatch):
     case = next(c for c in load_cases() if c["id"] == "G01")
-    built = eval_runner.build_judge_prompt(case, {
+    built = jv.build_judge_prompt(case, {
         "classify": {"domain": case["expected_domain"]},
         "strategy": {"executive_strategy": "Run control experiments first on every septum and syringe before the bench claim."},
     })
@@ -292,7 +292,7 @@ def _prior_run(tmp_path, monkeypatch, verdict_ids=None):
     report = _report(tmp_path, ("G01",))
     case = next(c for c in load_cases() if c["id"] == "G01")
     output = json.loads(eval_runner.case_output_path(report, "G01").read_text(encoding="utf-8"))
-    asked = [r["id"] for r in eval_runner.build_judge_prompt(case, output).judged]
+    asked = [r["id"] for r in jv.build_judge_prompt(case, output).judged]
     ids = asked if verdict_ids is None else verdict_ids
     body = {
         "requirements": [{"id": i, "verdict": "absent", "quotes": []} for i in ids],
@@ -362,7 +362,7 @@ def test_each_paid_row_saves_the_hash_of_the_prompt_sent(tmp_path, monkeypatch):
     row = json.loads((prior / "summary.json").read_text(encoding="utf-8"))["cases"][0]
     case = next(c for c in load_cases() if c["id"] == "G01")
     output = json.loads(eval_runner.case_output_path(report, "G01").read_text(encoding="utf-8"))
-    sent = eval_runner.build_judge_prompt(case, output).prompt
+    sent = jv.build_judge_prompt(case, output).prompt
     assert row["prompt_sha256"] == rejudge.prompt_sha256(sent)
 
 
@@ -389,3 +389,23 @@ def test_rescore_refuses_a_response_to_another_prompt(tmp_path, monkeypatch, sav
     rescored = json.loads((out / "summary.json").read_text(encoding="utf-8"))
     assert rescored["cases"] == []
     assert rescored["needs_call"] == [{"case_id": "G01", "reason": reason}]
+
+
+def test_design_current_sends_exactly_what_gate_a_judge_case_sends(tmp_path, monkeypatch):
+    report = _report(tmp_path, ("G01",))
+    items, _ = rejudge.load_items(report)
+    item = items[0]
+    calls = []
+
+    async def fake_call_llm(phase, system, prompt, config_override=None, *, project_id="", before_attempt=None):
+        calls.append((phase, system, prompt, config_override, project_id))
+        return LLMResponse(text='{"score": 80, "rationale": "r"}', ok=True, stop_reason="end_turn",
+                           model_used="claude-sonnet-4-6", input_tokens=10, output_tokens=10)
+
+    monkeypatch.setattr(eval_runner, "call_llm", fake_call_llm)
+    gate_a = asyncio.run(eval_runner.judge_case(item.case, item.output))
+    replay = asyncio.run(rejudge.judge_case_current(item.case, item.output, None, item.current_prompt()))
+
+    assert calls[0] == calls[1]
+    assert calls[0][3].max_tokens == 1000
+    assert (replay.score, replay.rationale) == gate_a == (80, "r")

@@ -23,11 +23,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import evals.run_evals as eval_runner  # noqa: E402
-from evals import judge_verdicts  # noqa: E402
 from evals import provenance  # noqa: E402
 from evals.run_evals import (  # noqa: E402
     JUDGE_INPUT_MAX_CHARS,
-    JUDGE_MAX_TOKENS,
     JUDGE_MODEL,
     JUDGE_SYSTEM_PROMPT,
     PASS_THRESHOLD,
@@ -773,17 +771,7 @@ class JudgeProvenanceTests(unittest.TestCase):
             captured["system"] = system
             captured["prompt"] = prompt
             return response or eval_runner.LLMResponse(
-                text=json.dumps(
-                    {
-                        "requirements": [
-                            {"id": req["id"], "verdict": "absent", "quotes": []}
-                            for req in judge_verdicts.build_requirements(case)
-                        ],
-                        "quality": {dim: 4 for dim in judge_verdicts.QUALITY_DIMENSIONS},
-                        "critical_failures": [],
-                        "rationale": "ok",
-                    }
-                ),
+                text='{"score": 82, "rationale": "ok", "critical_failures": []}',
                 ok=True,
                 model_used="claude-sonnet-4-6-20260101",
                 provider_used="anthropic",
@@ -805,12 +793,10 @@ class JudgeProvenanceTests(unittest.TestCase):
         oversized = {
             "classify": {"domain": "Complicated", "padding": "x" * (JUDGE_INPUT_MAX_CHARS + 24_000)}
         }
-        outcome, _ = self._judge_with_output(oversized, recorder=recorder)
+        (score, _), _ = self._judge_with_output(oversized, recorder=recorder)
         record = recorder.judge_record
 
-        # The judge still answered and was scored on what it received.
-        self.assertEqual(outcome.verdicts["status"], "scored")
-        self.assertEqual(outcome.score, outcome.verdicts["judge_overall"])
+        self.assertEqual(score, 82)
         self.assertGreater(record["input_chars_pre_truncation"], JUDGE_INPUT_MAX_CHARS)
         self.assertEqual(record["input_chars_post_truncation"], JUDGE_INPUT_MAX_CHARS)
         self.assertTrue(record["input_truncated"])
@@ -895,11 +881,11 @@ class JudgeProvenanceTests(unittest.TestCase):
 
         self.assertEqual(config.model, JUDGE_MODEL)
         self.assertEqual(config.provider.value, "anthropic")
-        self.assertEqual(config.max_tokens, JUDGE_MAX_TOKENS)
+        self.assertEqual(config.max_tokens, 1000)
         self.assertEqual(config.temperature, 0.0)
         self.assertEqual(captured["system"], JUDGE_SYSTEM_PROMPT)
         self.assertEqual(record["requested_model"], JUDGE_MODEL)
-        self.assertEqual(record["requested_max_tokens"], JUDGE_MAX_TOKENS)
+        self.assertEqual(record["requested_max_tokens"], 1000)
         self.assertEqual(record["requested_temperature"], 0.0)
         # `used_provider` is the gateway's routing record, which is a real fact
         # and is reported as one. What it is NOT is provider evidence, so it no
@@ -935,7 +921,7 @@ class JudgeProvenanceTests(unittest.TestCase):
 
     def test_a_judge_provider_failure_is_recorded_without_the_error_text(self):
         recorder = _recorder()
-        outcome, _ = self._judge_with_output(
+        (score, rationale), _ = self._judge_with_output(
             {"classify": {"domain": "Complicated"}},
             recorder=recorder,
             response=eval_runner.LLMResponse(
@@ -948,17 +934,15 @@ class JudgeProvenanceTests(unittest.TestCase):
 
         # The rationale the harness already retained is unchanged; the ledger
         # keeps only the category, and does not duplicate the message.
-        self.assertEqual(outcome.score, 0)
-        self.assertTrue(outcome.rationale.startswith("judge error:"))
+        self.assertEqual(score, 0)
+        self.assertTrue(rationale.startswith("judge error:"))
         self.assertFalse(recorder.judge_record["response_ok"])
         self.assertEqual(recorder.judge_record["error_type"], "quota_exceeded")
         self.assertNotIn("Provider call failed", json.dumps(recorder.judge_record))
 
     def test_judge_provenance_is_absent_rather_than_invented_without_a_recorder(self):
-        outcome, _ = self._judge_with_output({"classify": {"domain": "Complicated"}})
-        # Every requirement absent (C = 0), every rating 4 (Q = 75): 0.4 * 75.
-        self.assertEqual(outcome.verdicts["status"], "scored")
-        self.assertEqual(outcome.score, 30)
+        (score, _), _ = self._judge_with_output({"classify": {"domain": "Complicated"}})
+        self.assertEqual(score, 82)
 
 
 # ─────────────────────── harness wiring and defaults ───────────────────────

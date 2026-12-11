@@ -1,11 +1,11 @@
-"""Rejudge saved case outputs with the current Gate A judge. Observational: not a release gate.
+"""Rejudge saved Gate A outputs offline. An analysis tool: not part of Gate A, not a gate.
 
 Takes a report directory written by run_evals (its summary.json and the full
-output of each case in cases/<id>.json, as Gate A uploads them) and runs only
-the judge again, through the same judge_case() Gate A uses: same prompt, model,
-max_tokens, temperature and system prompt. No phase of the workflow runs, so the
-outputs, and therefore the deterministic checks, are exactly those of the
-original run; the script recomputes them and reports any difference.
+output of each case in cases/<id>.json, as Gate A uploads them) and runs only a
+judge again. No phase of the workflow runs, so the outputs, and therefore the
+deterministic checks, are exactly those of the original run; the script
+recomputes them and reports any difference. Gate A itself is unchanged:
+run_evals.py keeps its holistic judge.
 
 Before anything else it checks that the saved outputs are what the original
 judge saw: the serialized compact view of every case must have the length the
@@ -18,11 +18,13 @@ and is refused when the worst case exceeds --max-usd.
 
 Two judges can be run on the same outputs (--design):
 
-* ``a`` (default): the current Gate A judge, judge_case(): per-requirement
-  verdicts with verified quotes; judge_overall computed in code.
-* ``current``: the holistic 0-100 judge Gate A ran before it, reproduced
-  exactly as judge_case() was at 709d8aa (JUDGE_PROMPT_TEMPLATE, max_tokens
-  1000), as a control for run-to-run noise.
+* ``a`` (default): the per-requirement judge of evals/judge_verdicts.py, with
+  its own prompt, max_tokens (JUDGE_MAX_TOKENS below) and score: verdicts with
+  verified passages; judge_overall computed in code. "passed" applies Gate A's
+  pass_fail to that score, as a counterfactual.
+* ``current``: Gate A's own holistic 0-100 judge, sending exactly what
+  run_evals.judge_case() sends (JUDGE_PROMPT_TEMPLATE, max_tokens 1000), as a
+  control for run-to-run noise.
 
 A judgment counts only if the judge model itself answered: a case whose
 provider-observed model (provenance effective_model) is not JUDGE_MODEL, or
@@ -87,6 +89,11 @@ from runtime.provider_gateway import select_model_candidates  # noqa: E402
 PHASE = "eval_judge"
 DEFAULT_OUT_ROOT = "evals/out/rejudge"
 
+# Output cap for one --design a call. Its response holds a verdict and up to
+# three passages per requirement plus four ratings and a rationale; the longest
+# seen in the rejudges of Gate A run 48844214053 was 834 tokens.
+JUDGE_MAX_TOKENS = 2000
+
 # Measured 3.40-3.86 characters per input token on the judge prompts of Gate A
 # run 48844214053 (artifact 16556928100). 3.0 overestimates on purpose.
 CHARS_PER_TOKEN_ESTIMATE = 3.0
@@ -140,10 +147,10 @@ class Item:
     case: dict
     output: dict
     original: dict  # the case's entry in the report's summary.json
-    built: ev.JudgePrompt
+    built: judge_verdicts.JudgePrompt
 
     def current_prompt(self) -> str:
-        """The prompt judge_case() sent at 709d8aa (the holistic judge)."""
+        """The prompt run_evals.judge_case() sends (Gate A's holistic judge)."""
         case = self.case
         return ev.JUDGE_PROMPT_TEMPLATE.format(
             brief=case["brief"],
@@ -180,7 +187,7 @@ def load_items(report_dir: Path, subset: Optional[set[str]] = None) -> tuple[lis
             notes.append(f"{case_id}: no saved output ({path.name}); skipped")
             continue
         output = json.loads(path.read_text(encoding="utf-8"))
-        built = ev.build_judge_prompt(golden[case_id], output)
+        built = judge_verdicts.build_judge_prompt(golden[case_id], output)
         recorded = ((original.get("provenance") or {}).get("judge") or {}).get(
             "input_chars_pre_truncation"
         )
@@ -210,7 +217,12 @@ def judge_config_for(design: str) -> ModelConfig:
             max_tokens=CURRENT_JUDGE_MAX_TOKENS,
             temperature=0.0,
         )
-    return ev.judge_config()
+    return ModelConfig(
+        provider=Provider.ANTHROPIC,
+        model=ev.JUDGE_MODEL,
+        max_tokens=JUDGE_MAX_TOKENS,
+        temperature=0.0,
+    )
 
 
 def prompt_for(item: Item, design: str) -> str:
@@ -377,9 +389,8 @@ def check_validity(judge_record: dict) -> tuple[bool, str]:
     return True, ""
 
 
-async def judge_case_current(case: dict, output: dict, recorder, prompt: str) -> ev.JudgeOutcome:
-    """The holistic judge exactly as judge_case() ran it at 709d8aa."""
-    config = judge_config_for(DESIGN_CURRENT)
+async def _call_judge(case: dict, output: dict, recorder, prompt: str, config: ModelConfig):
+    """One judge call, made and recorded the way run_evals.judge_case() makes it."""
     serialized_output = json.dumps(ev._compact_output_for_judge(output), default=str)
     judge_input = serialized_output[: ev.JUDGE_INPUT_MAX_CHARS]
     with ev._shape_observer(recorder):
@@ -405,10 +416,24 @@ async def judge_case_current(case: dict, output: dict, recorder, prompt: str) ->
         post_truncation_chars=len(judge_input),
         response=resp,
     )
-    facts = ev._response_facts(resp)
+    return resp
+
+
+async def judge_case_a(case: dict, output: dict, recorder, built: judge_verdicts.JudgePrompt) -> judge_verdicts.JudgeOutcome:
+    """The per-requirement judge: its own prompt, cap and score."""
+    resp = await _call_judge(case, output, recorder, built.prompt, judge_config_for(DESIGN_A))
+    return judge_verdicts.score_judge_response(case, output, built, resp, max_tokens=JUDGE_MAX_TOKENS)
+
+
+async def judge_case_current(case: dict, output: dict, recorder, prompt: str) -> judge_verdicts.JudgeOutcome:
+    """Gate A's holistic judge, sending what run_evals.judge_case() sends, with the raw response kept."""
+    resp = await _call_judge(case, output, recorder, prompt, judge_config_for(DESIGN_CURRENT))
+    facts = judge_verdicts.response_facts(resp)
     raw = getattr(resp, "text", "") or ""
     if not resp.ok:
-        return ev.JudgeOutcome(0, f"judge error: {resp.error}", {"status": "provider_error", "raw_response": raw, **facts})
+        return judge_verdicts.JudgeOutcome(
+            0, f"judge error: {resp.error}", {"status": "provider_error", "raw_response": raw, **facts}
+        )
     try:
         data = ev.parse_json(raw)
         if not isinstance(data, dict):
@@ -417,11 +442,11 @@ async def judge_case_current(case: dict, output: dict, recorder, prompt: str) ->
             raise ValueError("judge response missing score")
         score = int(data["score"])
     except Exception as e:
-        return ev.JudgeOutcome(
+        return judge_verdicts.JudgeOutcome(
             0, f"judge parse error: {e}", {"status": "parse_error", "raw_response": raw, "error": str(e), **facts}
         )
     rationale = data.get("rationale", "")
-    return ev.JudgeOutcome(
+    return judge_verdicts.JudgeOutcome(
         score,
         rationale,
         {
@@ -481,11 +506,10 @@ async def rejudge_item(item: Item, design: str = DESIGN_A) -> dict:
     if design == DESIGN_CURRENT:
         judged = await judge_case_current(item.case, item.output, recorder, item.current_prompt())
     else:
-        judged = await ev.judge_case(item.case, item.output, recorder)
+        judged = await judge_case_a(item.case, item.output, recorder, item.built)
     judge_record = getattr(recorder, "judge_record", {}) or {}
     valid, invalid_reason = check_validity(judge_record)
     outcome = outcome_of(judged.verdicts, valid)
-    result.judge_verdicts = judged.verdicts
     result.provenance = {"judge": judge_record}
     if outcome in (OUTCOME_INVALID_MODEL, OUTCOME_PROVIDER_ERROR):
         # Not scored: no judgment by the judge model to measure.
@@ -507,7 +531,8 @@ async def rejudge_item(item: Item, design: str = DESIGN_A) -> dict:
         "prompt_sha256": prompt_sha256(prompt_for(item, design)),
         "deterministic_differences": compare_deterministic(item.original, result),
         "usd": actual_usd(judged.verdicts),
-        "rejudge": dataclasses.asdict(result),
+        # Gate A's CaseResult has no judge_verdicts field: the record is kept beside it.
+        "rejudge": {**dataclasses.asdict(result), "judge_verdicts": judged.verdicts},
     }
 
 
@@ -655,11 +680,12 @@ def rescore_item(item: Item, source: str, prior: dict) -> tuple[Optional[dict], 
         input_tokens=saved.get("input_tokens"),
         output_tokens=saved.get("output_tokens"),
     )
-    judged = ev.score_judge_response(item.case, item.output, item.built, response)
+    judged = judge_verdicts.score_judge_response(
+        item.case, item.output, item.built, response, max_tokens=JUDGE_MAX_TOKENS
+    )
     result = ev.score_deterministic(item.case, item.output)
     result.judge_window = ev.build_judge_window(item.output)
     result.judge_overall, result.judge_rationale = judged.score, judged.rationale
-    result.judge_verdicts = judged.verdicts
     result.provenance = prior["rejudge"].get("provenance") or {}
     result.passed = ev.pass_fail(result)
     outcome = outcome_of(judged.verdicts, True)
@@ -673,7 +699,7 @@ def rescore_item(item: Item, source: str, prior: dict) -> tuple[Optional[dict], 
         "original": prior["original"],
         "deterministic_differences": compare_deterministic(item.original, result),
         "usd": 0.0,
-        "rejudge": dataclasses.asdict(result),
+        "rejudge": {**dataclasses.asdict(result), "judge_verdicts": judged.verdicts},
     }, ""
 
 
