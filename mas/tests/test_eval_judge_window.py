@@ -50,6 +50,11 @@ def _judge_slice(output: dict) -> str:
     return json.dumps(_compact_output_for_judge(output), default=str)[:JUDGE_INPUT_MAX_CHARS]
 
 
+# A phase that alone overflows the judge's bound, whatever the bound is set to.
+# Sized from the bound so the tests below keep exercising a real cut if it moves.
+OVERFLOWING_PHASE_CHARS = JUDGE_INPUT_MAX_CHARS + 4_000
+
+
 def test_offsets_match_the_real_serialization():
     compact = {
         "classify": {"domain": "Complex", "note": "ñandú – “quoted”"},
@@ -68,7 +73,15 @@ def test_offsets_match_the_real_serialization():
 
 
 def test_cut_inside_hypotheses_excludes_everything_after_it():
-    output = _output({"classify": 1_000, "hypotheses": 20_000, "gauntlet": 5_000, "audit": 5_000, "strategy": 5_000})
+    output = _output(
+        {
+            "classify": 1_000,
+            "hypotheses": OVERFLOWING_PHASE_CHARS,
+            "gauntlet": 5_000,
+            "audit": 5_000,
+            "strategy": 5_000,
+        }
+    )
 
     window = build_judge_window(output)
 
@@ -113,7 +126,7 @@ def test_extra_judge_view_keys_are_reported_in_serialized_order():
 
 
 def test_format_names_every_phase_status():
-    output = _output({"classify": 1_000, "hypotheses": 20_000, "strategy": 5_000})
+    output = _output({"classify": 1_000, "hypotheses": OVERFLOWING_PHASE_CHARS, "strategy": 5_000})
     line = format_judge_window(build_judge_window(output))
 
     assert "classify=full" in line
@@ -144,7 +157,9 @@ def test_judge_window_does_not_change_pass_fail_or_summary():
         data_labeling_correct=True,
         judge_overall=80,
     )
-    with_window = CaseResult(**{**asdict(base), "judge_window": build_judge_window(_output({"classify": 30_000}))})
+    truncated_window = build_judge_window(_output({"classify": JUDGE_INPUT_MAX_CHARS + 14_000}))
+    assert truncated_window["truncated"] is True
+    with_window = CaseResult(**{**asdict(base), "judge_window": truncated_window})
 
     assert pass_fail(base) == pass_fail(with_window) is True
     plain = summarize_results([base], threshold=0.75, mode="real", case_ids=["G01"])

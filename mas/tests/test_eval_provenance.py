@@ -789,7 +789,10 @@ class JudgeProvenanceTests(unittest.TestCase):
 
     def test_pre_and_post_truncation_lengths_and_the_flag_are_recorded(self):
         recorder = _recorder()
-        oversized = {"classify": {"domain": "Complicated", "padding": "x" * 40000}}
+        # Sized from the bound so this keeps exercising a real cut if it moves.
+        oversized = {
+            "classify": {"domain": "Complicated", "padding": "x" * (JUDGE_INPUT_MAX_CHARS + 24_000)}
+        }
         (score, _), _ = self._judge_with_output(oversized, recorder=recorder)
         record = recorder.judge_record
 
