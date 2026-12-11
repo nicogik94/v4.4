@@ -13,13 +13,21 @@ Usage (from mas/):
     python -m evals.run_classify_only --cases-file evals/golden_cases.jsonl \
         --cases-file evals/classify_holdout_cases.jsonl        # several case files
     python -m evals.run_classify_only --repeats 5 --spend      # billable
-    python -m evals.run_classify_only --spend --max-usd 3      # refuse if the worst case exceeds $3
+    python -m evals.run_classify_only --cases G01 --repeats 1 \
+        --spend --max-usd 3                                    # refuse if the worst case exceeds $3
 
 Only the model is swapped (for the duration of the run, in MODEL_ROUTING
 ["classify"]); max_tokens and temperature stay as configured for production. A
 run whose call was answered by another model (a fallback) or by the response
 cache is recorded but excluded from the accuracy, since it would not measure the
 requested model.
+
+The worst case is a ceiling on what the code can bill, not a forecast: every
+request the production path may send for a run (both run_phase_node attempts,
+every model the gateway may fall back to, every gateway retry and every retry
+the provider SDK makes on its own), each answered at max_tokens and priced at
+the model that answered it. If a model the gateway may call has no recorded
+price, the ceiling is unknown and --spend refuses.
 """
 from __future__ import annotations
 
@@ -37,9 +45,10 @@ from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import anthropic  # noqa: E402
 import llm_client  # noqa: E402
 import orchestrator  # noqa: E402
-from config import MODEL_ROUTING, Provider, RUNTIME_LAYER  # noqa: E402
+from config import MAX_RETRIES, MODEL_ROUTING, Provider, RUNTIME_LAYER  # noqa: E402
 # The telemetry binding is taken from the eval harness, the same one Gate A runs
 # its phases under, rather than imported from the telemetry package directly.
 from evals.run_evals import (  # noqa: E402
@@ -48,7 +57,7 @@ from evals.run_evals import (  # noqa: E402
     _case_data_payload,
     telemetry_scope,
 )
-from runtime.provider_gateway import select_model_config  # noqa: E402
+from runtime.provider_gateway import select_model_candidates, select_model_config  # noqa: E402
 from state import PhaseStatus, ProjectState  # noqa: E402
 
 PHASE = "classify"
@@ -76,6 +85,17 @@ CHARS_PER_TOKEN_ESTIMATE = 3.0
 TYPICAL_OUTPUT_TOKENS = 1_600
 # run_phase_node retries a classify response that does not parse once.
 MAX_ATTEMPTS_PER_RUN = 2
+# Each of those attempts goes through the provider gateway, which tries every
+# fallback candidate in turn and each one up to this many times (the gateway that
+# llm_client builds keeps the default MAX_RETRIES).
+GATEWAY_TRIES_PER_CANDIDATE = max(1, int(MAX_RETRIES or 1))
+# llm_client leaves each SDK's own retry setting at its default (see
+# llm_client._instrument_provider_client), so one gateway try can be several
+# HTTP requests. A retry after a client-side timeout can be billed. Only
+# providers listed here can be priced; a candidate of any other is unpriced.
+SDK_REQUESTS_PER_TRY = {
+    Provider.ANTHROPIC: anthropic.DEFAULT_MAX_RETRIES + 1,
+}
 
 STATUS_OK = "ok"
 STATUS_ERROR = "error"
@@ -157,6 +177,29 @@ def usd(input_tokens: float, output_tokens: float, model: str) -> float:
     return (input_tokens * price_in + output_tokens * price_out) / 1_000_000
 
 
+def model_label(config) -> str:
+    return f"{config.provider.value}/{config.model}"
+
+
+def gateway_candidates(model: str) -> tuple[list, list]:
+    """The models the gateway may call for one classify request, and those it skips.
+
+    Taken from the gateway's own candidate list, with the requested model swapped
+    in, and filtered as the gateway filters it: a candidate whose provider has no
+    API key is skipped. The Anthropic provider is counted even without a key,
+    because --spend refuses to start without one anyway.
+    """
+    available = {
+        Provider.ANTHROPIC: True,
+        Provider.OPENAI: bool(llm_client.OPENAI_API_KEY),
+    }
+    with classify_model(model):
+        candidates = [config for config, _ in select_model_candidates(PHASE)]
+    tried = [config for config in candidates if available.get(config.provider, False)]
+    skipped = [config for config in candidates if not available.get(config.provider, False)]
+    return tried, skipped
+
+
 def estimate_cost(cases: list[dict], model: str, repeats: int) -> dict:
     max_tokens = MODEL_ROUTING[PHASE].max_tokens
     runs = len(cases) * repeats
@@ -168,8 +211,32 @@ def estimate_cost(cases: list[dict], model: str, repeats: int) -> dict:
         input_per_round += tokens
     typical_in = input_per_round * repeats
     typical_out = TYPICAL_OUTPUT_TOKENS * runs
-    worst_in = typical_in * MAX_ATTEMPTS_PER_RUN
-    worst_out = max_tokens * runs * MAX_ATTEMPTS_PER_RUN
+
+    tried, skipped = gateway_candidates(model)
+    unpriced = [
+        model_label(config)
+        for config in tried
+        if config.model not in PRICING_USD_PER_MTOK or config.provider not in SDK_REQUESTS_PER_TRY
+    ]
+    per_model = []
+    for config in tried:
+        if model_label(config) in unpriced:
+            continue
+        requests_per_run = (
+            MAX_ATTEMPTS_PER_RUN * GATEWAY_TRIES_PER_CANDIDATE * SDK_REQUESTS_PER_TRY[config.provider]
+        )
+        calls = runs * requests_per_run
+        input_tokens = typical_in * requests_per_run
+        output_tokens = config.max_tokens * calls
+        per_model.append(
+            {
+                "model": model_label(config),
+                "calls": calls,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "usd": round(usd(input_tokens, output_tokens, config.model), 4),
+            }
+        )
     return {
         "model": model,
         "cases": len(cases),
@@ -185,10 +252,19 @@ def estimate_cost(cases: list[dict], model: str, repeats: int) -> dict:
             "usd": round(usd(typical_in, typical_out, model), 4),
         },
         "worst_case": {
-            "calls": runs * MAX_ATTEMPTS_PER_RUN,
-            "input_tokens": worst_in,
-            "output_tokens": worst_out,
-            "usd": round(usd(worst_in, worst_out, model), 4),
+            "calls": sum(item["calls"] for item in per_model),
+            "input_tokens": sum(item["input_tokens"] for item in per_model),
+            "output_tokens": sum(item["output_tokens"] for item in per_model),
+            "usd": None if unpriced else round(sum(item["usd"] for item in per_model), 4),
+            "phase_attempts_per_run": MAX_ATTEMPTS_PER_RUN,
+            "gateway_tries_per_model": GATEWAY_TRIES_PER_CANDIDATE,
+            "sdk_requests_per_try": {
+                provider.value: count for provider, count in SDK_REQUESTS_PER_TRY.items()
+            },
+            "models": [model_label(config) for config in tried],
+            "per_model": per_model,
+            "unpriced_models": unpriced,
+            "skipped_models": [model_label(config) for config in skipped],
         },
     }
 
@@ -350,10 +426,26 @@ def print_estimate(estimate: dict, *, case_files: list[str]) -> None:
         f"  typical:      {typical['calls']} calls, ~{typical['input_tokens']:,} in + "
         f"~{typical['output_tokens']:,} out tokens = ${typical['usd']:.2f}"
     )
-    print(
-        f"  worst case:   {worst['calls']} calls (every run retried once, every response "
-        f"at max_tokens) = ${worst['usd']:.2f}"
-    )
+    if worst["usd"] is None:
+        print(
+            f"  worst case:   unknown: no price is recorded for {', '.join(worst['unpriced_models'])}, "
+            "which the gateway may call as a fallback"
+        )
+    else:
+        sdk = ", ".join(f"{count} {name}" for name, count in worst["sdk_requests_per_try"].items())
+        print(
+            f"  worst case:   ${worst['usd']:.2f}, the most the code can bill: per run "
+            f"{worst['phase_attempts_per_run']} phase attempts x {len(worst['models'])} models "
+            f"({', '.join(worst['models'])}) x {worst['gateway_tries_per_model']} gateway tries x "
+            f"SDK requests per try ({sdk}), every response at max_tokens"
+        )
+        for item in worst["per_model"]:
+            print(f"                {item['model']}: {item['calls']} calls = ${item['usd']:.2f}")
+    if worst["skipped_models"]:
+        print(
+            f"  not counted:  {', '.join(worst['skipped_models'])} "
+            "(the gateway skips a provider that has no API key)"
+        )
 
 
 def print_results(summary: dict) -> None:
@@ -395,7 +487,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-usd",
         type=float,
-        help="With --spend: refuse to start if the worst-case estimate exceeds this many dollars",
+        help="With --spend: refuse to start if the worst case (the billing ceiling) exceeds this many dollars",
     )
     parser.add_argument("--report", default=DEFAULT_REPORT_DIR, help="Directory for the JSON results")
     return parser
@@ -420,6 +512,14 @@ async def main(argv: Optional[list[str]] = None) -> int:
     if not args.spend:
         print("\nDry run: no provider was called. Add --spend to run it.")
         return 0
+    if estimate["worst_case"]["usd"] is None:
+        print(
+            "\nREFUSED: the worst case cannot be bounded: no price is recorded for "
+            f"{', '.join(estimate['worst_case']['unpriced_models'])}, which the gateway may call "
+            "as a fallback. Unset that provider's API key for this run, or record its price. "
+            "No provider was called."
+        )
+        return 2
     if args.max_usd is not None and estimate["worst_case"]["usd"] > args.max_usd:
         print(
             f"\nREFUSED: worst-case estimate ${estimate['worst_case']['usd']:.2f} exceeds "

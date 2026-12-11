@@ -16,6 +16,12 @@ async def _async_fail(*args, **kwargs):
     pytest.fail("no provider path may be reached here")
 
 
+@pytest.fixture(autouse=True)
+def no_openai_key(monkeypatch):
+    """The estimate depends on which providers have a key; tests fix that here."""
+    monkeypatch.setattr(classify_only.llm_client, "OPENAI_API_KEY", "")
+
+
 @pytest.fixture
 def no_provider(monkeypatch):
     """Any attempt to reach a provider fails the test."""
@@ -66,12 +72,70 @@ def test_estimate_arithmetic(monkeypatch):
         "output_tokens": 6 * classify_only.TYPICAL_OUTPUT_TOKENS,
         "usd": round((6_000 * 1.0 + 6 * classify_only.TYPICAL_OUTPUT_TOKENS * 5.0) / 1e6, 4),
     }
-    assert estimate["worst_case"]["calls"] == 12
-    assert estimate["worst_case"]["output_tokens"] == max_tokens * 12
-    assert estimate["worst_case"]["usd"] == round((12_000 * 1.0 + max_tokens * 12 * 5.0) / 1e6, 4)
+
+    # Per run: 2 phase attempts, each through every gateway candidate, each
+    # candidate tried MAX_RETRIES times, each try up to the SDK's own attempts.
+    worst = estimate["worst_case"]
+    requests_per_run = 2 * classify_only.GATEWAY_TRIES_PER_CANDIDATE * classify_only.SDK_REQUESTS_PER_TRY[
+        classify_only.Provider.ANTHROPIC
+    ]
+    assert worst["models"] == ["anthropic/claude-haiku-4-5-20251001", "anthropic/claude-sonnet-4-6"]
+    assert worst["calls"] == 6 * requests_per_run * 2
+    assert worst["output_tokens"] == max_tokens * 6 * requests_per_run * 2
+    expected = sum(
+        round((6_000 * requests_per_run * price_in + max_tokens * 6 * requests_per_run * price_out) / 1e6, 4)
+        for price_in, price_out in ((1.0, 5.0), (3.0, 15.0))
+    )
+    assert worst["usd"] == pytest.approx(expected)
+    assert worst["skipped_models"] == ["openai/gpt-5-mini", "openai/gpt-5"]
 
     sonnet = classify_only.estimate_cost(CASES, "claude-sonnet-4-6", 3)
     assert sonnet["typical"]["usd"] == pytest.approx(estimate["typical"]["usd"] * 3, rel=1e-3)
+    assert sonnet["worst_case"]["models"] == ["anthropic/claude-sonnet-4-6", "anthropic/claude-haiku-4-5-20251001"]
+
+
+def test_worst_case_counts_the_fallback_billed_at_its_own_price(monkeypatch):
+    """A Haiku run can fall back to Sonnet: the ceiling prices that at Sonnet's rate."""
+    monkeypatch.setattr(classify_only, "classify_prompt_chars", lambda case: 3_000)
+
+    worst = classify_only.estimate_cost(CASES, "claude-haiku-4-5-20251001", 1)["worst_case"]
+
+    by_model = {item["model"]: item for item in worst["per_model"]}
+    haiku = by_model["anthropic/claude-haiku-4-5-20251001"]
+    sonnet = by_model["anthropic/claude-sonnet-4-6"]
+    assert sonnet["calls"] == haiku["calls"]
+    assert sonnet["usd"] == pytest.approx(haiku["usd"] * 3, rel=1e-3)
+    assert worst["usd"] == pytest.approx(haiku["usd"] + sonnet["usd"])
+
+
+def test_worst_case_assumptions_match_the_gateway_llm_client_builds():
+    gateway = classify_only.llm_client._get_provider_gateway()
+
+    assert gateway._max_retries == classify_only.GATEWAY_TRIES_PER_CANDIDATE
+
+
+def test_worst_case_is_unknown_when_a_fallback_has_no_price(monkeypatch):
+    monkeypatch.setattr(classify_only.llm_client, "OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(classify_only, "classify_prompt_chars", lambda case: 3_000)
+
+    worst = classify_only.estimate_cost(CASES, "claude-haiku-4-5-20251001", 1)["worst_case"]
+
+    assert worst["usd"] is None
+    assert worst["unpriced_models"] == ["openai/gpt-5-mini", "openai/gpt-5"]
+    assert worst["skipped_models"] == []
+
+
+def test_spend_refuses_when_the_worst_case_cannot_be_bounded(no_provider, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(classify_only.llm_client, "OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(classify_only, "preflight_problems", _fail)
+    cases = _write_cases(tmp_path / "c.jsonl", CASES)
+
+    code = asyncio.run(classify_only.main(["--cases-file", cases, "--spend", "--report", str(tmp_path)]))
+
+    out = capsys.readouterr().out
+    assert code == 2
+    assert "REFUSED: the worst case cannot be bounded" in out
+    assert "openai/gpt-5-mini" in out
 
 
 def test_model_presets_and_unknown_models():

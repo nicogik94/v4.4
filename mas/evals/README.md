@@ -90,8 +90,19 @@ Runs only the classify phase, through `run_phase_node`, N times per case (5 by
 default), and reports per case how often the Cynefin domain matched. It is a
 measurement, not a gate. **By default it calls no provider**: it builds every
 prompt locally, prints the estimated cost and exits. `--spend` is required to
-call a provider, and `--max-usd` refuses to start when the worst-case estimate
-is higher.
+call a provider, and `--max-usd` refuses to start when the worst case is
+higher.
+
+The estimate prints two figures. *Typical* is one call per run at the requested
+model. *Worst case* is a ceiling on what the code can bill, not a forecast: both
+`run_phase_node` attempts, every model the gateway may fall back to (from its
+own candidate list, skipping providers with no API key, as the gateway does),
+every gateway retry and every retry the provider SDK makes on its own, each
+answered at `max_tokens` and priced at that model's rate. A Haiku run can fall
+back to Sonnet, so the ceiling is far above the typical cost. If a model the
+gateway may call has no recorded price (an OpenAI fallback when
+`OPENAI_API_KEY` is set), the ceiling is unknown and `--spend` refuses; unset
+that key for the run.
 
 ```bash
 python -m evals.run_classify_only                       # estimate only: golden cases, Haiku
