@@ -280,7 +280,7 @@ def _extract_review(state: Any) -> ReviewBlock:
         triggers = _as_list(_get(state, "strategy", "reentry_check"))
     if not triggers:
         triggers = [
-            _first_text(_get(item, "trip"), _get(item, "strategy_ref"))
+            _breaker_trigger(item, state)
             for item in _as_list(_get(state, "monitor", "circuit_breakers"))
             if _first_text(_get(item, "trip"), _get(item, "strategy_ref"))
         ]
@@ -291,6 +291,16 @@ def _extract_review(state: Any) -> ReviewBlock:
         reentry_triggers=triggers,
         notes=_first_text(_get(direct, "notes"), _get(state, "monitor", "commitment_rationale")),
     )
+
+
+def _breaker_trigger(item: Any, state: Any) -> str:
+    """A circuit breaker as a review trigger; an unverified trip is labelled (P0-3)."""
+    from decision_integrity import classify_control_provenance, control_surface_threshold
+
+    trip = _first_text(_get(item, "trip"))
+    if not trip:
+        return _first_text(_get(item, "strategy_ref"))
+    return control_surface_threshold(trip, classify_control_provenance(item, state)[0])
 
 
 def _reentry_trigger_items(value: Any) -> list[Any]:

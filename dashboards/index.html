@@ -7560,6 +7560,11 @@ function renderMarkdownBasic(src) {
     }
     if (inCode) { codeBuf.push(esc); continue; }
 
+    // A line that is only an HTML comment is invisible in rendered Markdown
+    // (the report's generated-section markers are such lines). "<" is written
+    // as \x3C so the script block holds no literal comment opener.
+    if (/^\s*\x3C!--.*--\x3E\s*$/.test(line)) continue;
+
     if (/^\s*$/.test(line)) { flushPara(); flushList(); continue; }
 
     let m;

@@ -314,6 +314,20 @@ def summarize_phase_output(phase: str, state: ProjectState) -> str:
         return f"STRATEGY:{s.executive_strategy[:200]}\n" + \
                "\n".join(f"[{a.priority}]{a.action[:60]}" for a in s.strategies[:5])
 
+    if phase == "sqi" and state.sqi:
+        # P0-1: SQI had no summary branch at all, so a material objection
+        # could not reach the monitor or report prompt even in principle.
+        from decision_integrity import material_sqi_findings
+
+        findings = material_sqi_findings(state)
+        header = f"SQI:overall={state.sqi.sqi_overall:.0f} material_objections={len(findings)}"
+        if not findings:
+            return header
+        return "\n".join(
+            [header, "MATERIAL STRATEGY OBJECTIONS:"]
+            + [f"- [{item.kind}] {item.statement}" for item in findings[:6]]
+        )
+
     if phase == "monitor" and state.monitor:
         m = state.monitor
         return (
