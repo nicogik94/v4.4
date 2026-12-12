@@ -118,6 +118,7 @@ def material_sqi_findings(state: Any) -> tuple[MaterialSQIFinding, ...]:
         return ()
 
     raw: list[tuple[str, str, str]] = []  # (kind, source, statement)
+    language = _report_language(state)
 
     weakest_link = _text(_get(sqi, "weakest_link")).strip()
     if weakest_link:
@@ -144,14 +145,14 @@ def material_sqi_findings(state: Any) -> tuple[MaterialSQIFinding, ...]:
             raw.append((KIND_RUMELT_FAILURE, f"sqi.rumelt_test.{test_name}", f"{test_name}: {note}"))
 
     for index, conflict in enumerate(list(_get(sqi, "conflicts") or [])):
-        statement = _flatten(conflict)
+        statement = _labelled(conflict, (), language)
         if statement:
             raw.append((KIND_CONFLICT, f"sqi.conflicts[{index}]", statement))
 
     for index, entry in enumerate(list(_get(sqi, "opposite_test") or [])):
         if _truthy(_get(entry, "is_stupid")):
             continue
-        statement = _flatten(entry)
+        statement = _labelled(entry, _OPPOSITE_TEST_FIELDS, language)
         if statement:
             raw.append((KIND_OPPOSITE_TEST, f"sqi.opposite_test[{index}]", statement))
 
@@ -159,7 +160,7 @@ def material_sqi_findings(state: Any) -> tuple[MaterialSQIFinding, ...]:
         status = " ".join(_text(_get(entry, "current_status")).strip().casefold().split())
         if status in _SUPPORTED_MUST_BE_TRUE_STATUSES:
             continue
-        statement = _flatten(entry)
+        statement = _labelled(entry, _MUST_BE_TRUE_FIELDS, language)
         if statement:
             raw.append((KIND_MUST_BE_TRUE, f"sqi.wwhtbt[{index}]", statement))
 
@@ -172,6 +173,48 @@ def material_sqi_findings(state: Any) -> tuple[MaterialSQIFinding, ...]:
         )
         for kind, source, statement in raw
     )
+
+
+# Structured SQI entries are written into the client report, so each field is
+# shown under a readable label in the report language, never as a schema key.
+# Known fields come first in this order; any other key follows, humanized.
+_OPPOSITE_TEST_FIELDS = ("strategy", "opposite", "verdict")
+_MUST_BE_TRUE_FIELDS = ("must_be_true", "kill_criterion", "current_status", "strategy")
+_FIELD_LABELS = {
+    "en": {
+        "strategy": "Strategy",
+        "opposite": "Opposite",
+        "verdict": "Verdict",
+        "must_be_true": "Must be true",
+        "kill_criterion": "Kill criterion",
+        "current_status": "Status",
+    },
+    "es-MX": {
+        "strategy": "Estrategia",
+        "opposite": "Opuesto",
+        "verdict": "Veredicto",
+        "must_be_true": "Debe ser cierto",
+        "kill_criterion": "Criterio de abandono",
+        "current_status": "Estado",
+    },
+}
+
+
+def _labelled(entry: Any, order: tuple[str, ...], language: str) -> str:
+    """One structured SQI entry as "Label: value" pairs; plain text unchanged."""
+    if not isinstance(entry, dict):
+        return _flatten(entry)
+    labels = _FIELD_LABELS.get(language, _FIELD_LABELS["en"])
+    keys = [key for key in order if key in entry]
+    keys.extend(sorted(key for key in entry if key not in order))
+    pairs = []
+    for key in keys:
+        value = entry[key]
+        if isinstance(value, bool) or not _text(value):
+            continue
+        label = labels.get(key) or str(key).replace("_", " ").strip().capitalize()
+        pairs.append(f"{label}: {_text(value)}")
+    return _excerpt("; ".join(pairs), 600)
 
 
 def _dimension_is_failing(dimension: Any) -> bool:

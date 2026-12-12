@@ -185,6 +185,61 @@ class TestMaterialSQIFindings(unittest.TestCase):
         self.assertTrue(any("Ops can staff it" in s for s in statements))
         self.assertTrue(any("Churn stays flat" in s for s in statements))
 
+    def test_structured_entries_read_without_schema_keys(self):
+        """Review finding: dict entries were flattened as sorted "key: value"
+        pairs, so the client report printed "current_status: unknown;
+        kill_criterion: ...; must_be_true: ...; strategy: ..."."""
+        state = _state()
+        state.sqi = SQIOutput(
+            wwhtbt=[
+                {
+                    "strategy": "S1",
+                    "must_be_true": "Buyers have budget.",
+                    "kill_criterion": "No budget by week 4.",
+                    "current_status": "unknown",
+                }
+            ],
+            opposite_test=[
+                {"strategy": "Warm contacts", "opposite": "Cold prospects", "is_stupid": False, "verdict": "defensible"}
+            ],
+            conflicts=[{"between": "S1 and S2", "conflict_note": "Both need the same analyst."}],
+        )
+        statements = {f.kind: f.statement for f in di.material_sqi_findings(state)}
+        self.assertEqual(
+            statements[di.KIND_MUST_BE_TRUE],
+            "Must be true: Buyers have budget.; Kill criterion: No budget by week 4.; Status: unknown; Strategy: S1",
+        )
+        self.assertEqual(
+            statements[di.KIND_OPPOSITE_TEST],
+            "Strategy: Warm contacts; Opposite: Cold prospects; Verdict: defensible",
+        )
+        self.assertEqual(
+            statements[di.KIND_CONFLICT], "Between: S1 and S2; Conflict note: Both need the same analyst."
+        )
+        for statement in statements.values():
+            self.assertNotIn("_", statement)
+
+    def test_structured_entries_are_labelled_in_the_report_language(self):
+        state = _state()
+        state.output_language = "es-MX"
+        state.sqi = SQIOutput(
+            wwhtbt=[
+                {
+                    "strategy": "S1",
+                    "must_be_true": "Hay presupuesto.",
+                    "kill_criterion": "Sin presupuesto en la semana 4.",
+                    "current_status": "desconocido",
+                }
+            ],
+        )
+        di.apply_decision_integrity(state)
+        self.assertIn(
+            "Debe ser cierto: Hay presupuesto.; Criterio de abandono: Sin presupuesto en la semana 4.; "
+            "Estado: desconocido; Estrategia: S1",
+            state.report,
+        )
+        self.assertNotIn("kill_criterion", state.report)
+
     def test_no_sqi_output_yields_no_findings(self):
         state = _state()
         state.sqi = None
