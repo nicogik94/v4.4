@@ -1303,3 +1303,60 @@ class TestReportProjectionIsPure(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _dashboard_function(name: str) -> str:
+    """Source of ``function name(...) { ... }`` in the dashboard, by brace matching."""
+    html = (ROOT.parent / "dashboards" / "index.html").read_text(encoding="utf-8")
+    start = html.index(f"function {name}(")
+    depth = 0
+    for index in range(html.index("{", start), len(html)):
+        if html[index] == "{":
+            depth += 1
+        elif html[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return html[start : index + 1]
+    raise AssertionError(f"unbalanced braces in {name}")
+
+
+class TestDashboardHidesSectionMarkers(unittest.TestCase):
+    """Review finding: the dashboard's Final report view HTML-escapes every line
+    before rendering, so the generated section's comment markers appeared as
+    literal "<!-- mas:deterministic-integrity-findings -->" paragraphs."""
+
+    def _render(self, markdown: str) -> str:
+        import json
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed; the structural test below still runs")
+        script = (
+            _dashboard_function("renderMarkdownBasic")
+            + "\nprocess.stdout.write(renderMarkdownBasic(JSON.parse(process.argv[1])));"
+        )
+        result = subprocess.run(
+            [node, "-e", script, json.dumps(markdown)],
+            capture_output=True, text=True, encoding="utf-8", check=True, timeout=30,
+        )
+        return result.stdout
+
+    def test_the_final_report_view_does_not_show_the_markers(self):
+        state = _state()
+        di.apply_decision_integrity(state)
+        self.assertIn(di.SURFACED_SECTION_MARKER, state.report)
+        html = self._render(state.report)
+        self.assertIn("Deterministic integrity findings", html)
+        self.assertNotIn("&lt;!--", html)
+        self.assertNotIn("deterministic-integrity-findings", html)
+
+    def test_a_comment_inside_a_code_block_is_still_shown(self):
+        html = self._render("```\n<!-- literal -->\n```")
+        self.assertIn("&lt;!-- literal --&gt;", html)
+
+    def test_the_renderer_skips_comment_only_lines(self):
+        """Structural, so it holds without a JavaScript runtime."""
+        source = _dashboard_function("renderMarkdownBasic")
+        self.assertIn(r"if (/^\s*\x3C!--.*--\x3E\s*$/.test(line)) continue;", source)
