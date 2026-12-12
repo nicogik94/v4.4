@@ -255,6 +255,50 @@ class TestArchiveReadsOneDecisionObjectProjection(unittest.TestCase):
         self.assertEqual(self.state.hypotheses[0].evidence_ids, [])
 
 
+class TestOperatorDossierReadsOneDecisionObjectProjection(unittest.TestCase):
+    """The operator dossier's sections agree with the workspace summary they sit beside.
+
+    The workspace and overview sections build decision objects on their own
+    private copies. The risk, hypothesis and approval sections must read the
+    same derived objects, not the original state that carries none.
+    """
+
+    def setUp(self):
+        self.state = _state_with_phase_evidence_and_no_decision_objects()
+        self.before = self.state.model_dump(mode="json")
+        self.dossier = exporters.build_operator_dossier_markdown(self.state, include_freshness=False)
+        self.objects = exporters._decision_objects_payload(self.state)
+
+    def _section(self, heading: str) -> str:
+        return self.dossier.split(f"## {heading}", 1)[1].split("\n## ", 1)[0]
+
+    def test_risk_section_lists_the_derived_risks(self):
+        section = self._section("Risks and open questions")
+        for risk in self.objects["risks"]:
+            self.assertIn(risk["risk_id"], section)
+
+    def test_hypotheses_table_shows_the_back_filled_evidence_links(self):
+        section = self._section("Hypotheses table")
+        linked = [
+            evidence["evidence_id"]
+            for evidence in self.objects["evidences"]
+            if "H1" in (evidence.get("linked_hypothesis_ids") or [])
+        ]
+        self.assertTrue(linked)
+        for evidence_id in linked:
+            self.assertIn(evidence_id, section)
+
+    def test_technical_appendix_lists_the_derived_approvals(self):
+        section = self._section("Technical appendix")
+        self.assertTrue(self.objects["approvals"])
+        for approval in self.objects["approvals"]:
+            self.assertIn(approval["reason"], section)
+
+    def test_the_original_state_is_not_mutated(self):
+        self.assertEqual(self.state.model_dump(mode="json"), self.before)
+        self.assertIsNone(self.state.decision_objects)
+
+
 class TestGateAgreesWithTheExportedValue(unittest.TestCase):
     def test_gate_reads_the_same_number(self):
         from config import GATE_CONFIGS

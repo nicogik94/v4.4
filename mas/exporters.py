@@ -651,28 +651,33 @@ def build_operator_dossier_markdown(
             lines.append(warning)
     lines.extend(_evidence_maturity_badge_markdown(state, quality, client=False))
     lines.extend(_quality_warning_blocks(state, quality, client=False))
+    # Every section reads one read-only projection. The workspace and overview
+    # sections refresh decision objects on their own copies; the risk,
+    # hypothesis and approval sections must see the same derived objects, which
+    # the original state does not carry when they were never built.
+    view = _decision_objects_projection(state, refresh=True)
     section_bodies = {
-        "Cover / project metadata": operator_project_metadata(state),
-        "Executive summary": operator_executive_summary(state),
-        "Current recommendation": operator_current_recommendation(state),
-        "Decision snapshot": operator_decision_snapshot(state),
-        "Phase completion status": summarize_phase_outputs(state),
-        "Dashboard overview": operator_dashboard_overview(state),
-        "Original input": operator_original_input(state),
-        "Classification summary": operator_classification_summary(state),
-        "Hypotheses table": operator_hypotheses_table(state),
-        "Gauntlet / stress-test summary": operator_gauntlet_summary(state),
-        "Audit findings": operator_audit_summary(state),
-        "Evidence and source summary": operator_evidence_summary(state),
-        "Strategy plan": operator_strategy_summary(state),
-        "SQI / quality review": operator_sqi_summary(state),
-        "Monitoring plan": operator_monitoring_summary(state),
-        "Workspace summary": operator_workspace_summary(state),
-        "Risks and open questions": operator_risks_and_questions(state),
-        "Decision trace / explainability": operator_trace_summary(state),
-        "Clarifications / assumptions": operator_clarifications_summary(state),
-        "Report appendix": operator_report_appendix(state),
-        "Technical appendix": operator_technical_appendix(state),
+        "Cover / project metadata": operator_project_metadata(view),
+        "Executive summary": operator_executive_summary(view),
+        "Current recommendation": operator_current_recommendation(view),
+        "Decision snapshot": operator_decision_snapshot(view),
+        "Phase completion status": summarize_phase_outputs(view),
+        "Dashboard overview": operator_dashboard_overview(view),
+        "Original input": operator_original_input(view),
+        "Classification summary": operator_classification_summary(view),
+        "Hypotheses table": operator_hypotheses_table(view),
+        "Gauntlet / stress-test summary": operator_gauntlet_summary(view),
+        "Audit findings": operator_audit_summary(view),
+        "Evidence and source summary": operator_evidence_summary(view),
+        "Strategy plan": operator_strategy_summary(view),
+        "SQI / quality review": operator_sqi_summary(view),
+        "Monitoring plan": operator_monitoring_summary(view),
+        "Workspace summary": operator_workspace_summary(view),
+        "Risks and open questions": operator_risks_and_questions(view),
+        "Decision trace / explainability": operator_trace_summary(view),
+        "Clarifications / assumptions": operator_clarifications_summary(view),
+        "Report appendix": operator_report_appendix(view),
+        "Technical appendix": operator_technical_appendix(view),
     }
     for heading in OPERATOR_DOSSIER_HEADINGS:
         lines.extend([
@@ -4116,7 +4121,7 @@ def _phase_outputs_payload(state: ProjectState) -> dict[str, Any]:
     }
 
 
-def _decision_objects_projection(state: ProjectState) -> ProjectState:
+def _decision_objects_projection(state: ProjectState, *, refresh: bool = False) -> ProjectState:
     """The state an export reads decision objects, hypotheses and evidence from. Read-only.
 
     Exporters are observational: rebuilding decision objects assigns
@@ -4127,8 +4132,11 @@ def _decision_objects_projection(state: ProjectState) -> ProjectState:
     original state would miss what the rebuild derived and contradict
     ``decision_objects.json``. When state already carries decision objects it
     is returned as is, so callers must not write to the result.
+
+    ``refresh=True`` also rebuilds a stale snapshot, as the workspace summary
+    does, so a dossier's sections agree with the workspace summary beside them.
     """
-    if state.decision_objects is not None:
+    if state.decision_objects is not None and not refresh:
         return state
     try:
         from decision_objects import ensure_decision_objects
