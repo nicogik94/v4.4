@@ -357,6 +357,51 @@ class TestMeasurableCriteria(unittest.TestCase):
         self.assertFalse(any(c.hard_gate for c in di.assess_measurable_criteria(state)))
 
 
+class TestLegacyRatioIsNotReadFromDates(unittest.TestCase):
+    """Codex P2 on PR #136: "by 12/01/2027" was read as 12 successes from a
+    population of 1, an impossibility that blocked delivery review."""
+
+    def _assess(self, metric: str) -> di.CriterionAssessment:
+        state = _state()
+        state.strategy.measurable_criteria = []
+        state.strategy.success_metrics = [metric]
+        return di.assess_measurable_criteria(state)[0]
+
+    def test_a_slash_date_is_not_a_count_ratio(self):
+        assessed = self._assess("Obtain five paid commitments by 12/01/2027.")
+        self.assertEqual(assessed.status, di.STATUS_NOT_MACHINE_CHECKABLE)
+
+    def test_a_slash_date_does_not_block_delivery_review(self):
+        state = _state()
+        state.strategy.measurable_criteria = []
+        state.strategy.success_metrics = ["Obtain five paid commitments by 12/01/2027."]
+        readiness = build_delivery_review_readiness(state.project_id, state)
+        self.assertNotEqual(readiness.status, "blocked_for_review")
+        self.assertFalse(any("Impossible measurable criterion" in r for r in readiness.blocking_reasons))
+
+    def test_month_and_year_is_not_a_count_ratio(self):
+        self.assertEqual(
+            self._assess("Close five deals by 06/2027.").status, di.STATUS_NOT_MACHINE_CHECKABLE
+        )
+
+    def test_a_day_month_slash_cannot_be_blocking_count_evidence(self):
+        """"25/12" is more likely a date than 25 successes from 12; ambiguous is
+        not machine-checkable, never impossible."""
+        self.assertEqual(
+            self._assess("Five paid commitments by 25/12.").status, di.STATUS_NOT_MACHINE_CHECKABLE
+        )
+
+    def test_an_explicit_ratio_after_a_date_is_still_read(self):
+        assessed = self._assess("By 12/01/2027, at least 9 of 6 pilot accounts renew.")
+        self.assertEqual(assessed.status, di.STATUS_IMPOSSIBLE)
+        self.assertEqual(assessed.code, di.CODE_REQUIRED_EXCEEDS_POPULATION)
+
+    def test_a_slash_ratio_is_still_read(self):
+        self.assertEqual(
+            self._assess("At least 3/5 pilot accounts renew.").status, di.STATUS_FEASIBLE
+        )
+
+
 class TestCriteriaGates(unittest.TestCase):
     def test_impossible_criterion_blocks_delivery_review(self):
         state = _state()

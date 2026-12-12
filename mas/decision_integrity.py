@@ -26,7 +26,8 @@ P0-2 — an impossible measurable criterion must not reach a gate
     reported, never silently dropped, and a criterion marked ``hard_gate`` that
     cannot be checked requires operator review. The one concession to prose is a
     single ratio regex over legacy ``success_metrics`` strings — anything it
-    cannot read is ``not_machine_checkable``, never guessed at.
+    cannot read, including a slash pair that may be a date, is
+    ``not_machine_checkable``, never guessed at.
 
 P0-3 — a hard control threshold must carry verifiable provenance
     ``classify_control_provenance`` reads the control object's own
@@ -197,7 +198,12 @@ IMPOSSIBILITY_CODES = (
 
 # The only prose this module reads: an explicit "N of M" ratio in a legacy
 # free-text success metric. Anything else is not_machine_checkable.
-_RATIO_RX = re.compile(r"\b(\d{1,4})\s*(?:/|of|out\s+of|de)\s*(\d{1,4})\b", re.I)
+_RATIO_RX = re.compile(
+    r"\b(?P<required>\d{1,4})\s*(?:(?P<slash>/)|of|out\s+of|de)\s*(?P<population>\d{1,4})\b", re.I
+)
+# A slash pair that continues a slash-separated chain is part of a date.
+_SLASH_CHAIN_BEFORE_RX = re.compile(r"\d\s*/\s*$")
+_SLASH_CHAIN_AFTER_RX = re.compile(r"\s*/\s*\d")
 
 
 @dataclass(frozen=True)
@@ -334,10 +340,31 @@ def _assess_numbers(
 
 
 def _parse_ratio(statement: str) -> tuple[int | None, int | None]:
-    match = _RATIO_RX.search(statement)
-    if not match:
-        return None, None
-    return int(match.group(1)), int(match.group(2))
+    """The first explicit count ratio in a legacy metric, or nothing.
+
+    A slash also writes dates, so a slash pair is read as a ratio only when it
+    cannot be one: it is not part of a longer slash chain (``12/01/2027``), its
+    second number is not a year (``06/2027``), and its first number does not
+    exceed its second (``25/12`` is a day and month far more often than an
+    impossible count). An ambiguous slash pair is skipped, never used as
+    blocking evidence; worded ratios ("9 of 6") are unambiguous and still read.
+    """
+    for match in _RATIO_RX.finditer(statement):
+        required, population = int(match.group("required")), int(match.group("population"))
+        if match.group("slash") and _slash_pair_is_ambiguous(statement, match, required, population):
+            continue
+        return required, population
+    return None, None
+
+
+def _slash_pair_is_ambiguous(statement: str, match: re.Match[str], required: int, population: int) -> bool:
+    if _SLASH_CHAIN_BEFORE_RX.search(statement[: match.start()]):
+        return True
+    if _SLASH_CHAIN_AFTER_RX.match(statement[match.end():]):
+        return True
+    if len(match.group("population")) == 4 and 1900 <= population <= 2099:
+        return True
+    return required > population
 
 
 def impossible_criteria(state: Any) -> tuple[CriterionAssessment, ...]:
