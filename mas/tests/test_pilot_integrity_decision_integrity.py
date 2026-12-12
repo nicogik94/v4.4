@@ -950,6 +950,39 @@ class TestProvenanceIsBoundToTheControlThreshold(unittest.TestCase):
         )
         self.assertEqual(self._classify(state)[0], di.PROVENANCE_REPRODUCIBLE_DERIVED)
 
+    def test_a_decimal_comma_is_not_split_into_two_numbers(self):
+        """Review finding: "2,5%" was read as the numbers 2 and 5, so a verified
+        5 authorized a trip at 2.5%. A number not written in the en / es-MX
+        format (comma thousands, dot decimals) binds nothing."""
+        for result, inputs in ((5.0, (2.0, 3.0)), (2.0, (1.0, 1.0)), (2.5, (2.0, 0.5))):
+            with self.subTest(result=result):
+                state = _state()
+                state.monitor = _breaker(
+                    "Detener si la merma supera 2,5% del inventario.",
+                    _derived(*inputs, operation="sum", result=result),
+                )
+                self.assertEqual(self._classify(state)[0], di.PROVENANCE_REQUIRES_OPERATOR_REVIEW)
+
+    def test_a_malformed_digit_group_binds_nothing(self):
+        for trip in ("Stop if backlog exceeds 1.200.000 units.", "Stop if backlog exceeds 1,20,000 units."):
+            with self.subTest(trip=trip):
+                state = _state()
+                state.monitor = _breaker(trip, _derived(1.0, 0.2, operation="sum", result=1.2))
+                self.assertEqual(self._classify(state)[0], di.PROVENANCE_REQUIRES_OPERATOR_REVIEW)
+
+    def test_a_dot_decimal_and_a_listed_number_still_bind(self):
+        state = _state()
+        state.monitor = _breaker(
+            "Stop if shrinkage exceeds 2.5% for 3, 4 or more weeks.",
+            _derived(2.0, 0.5, operation="sum", result=2.5),
+        )
+        self.assertEqual(self._classify(state)[0], di.PROVENANCE_REPRODUCIBLE_DERIVED)
+        state.monitor = _breaker(
+            "Stop if shrinkage exceeds 2.5% for 3, 4 or more weeks.",
+            _derived(2.0, 2.0, operation="sum", result=4.0),
+        )
+        self.assertEqual(self._classify(state)[0], di.PROVENANCE_REPRODUCIBLE_DERIVED)
+
     def test_canary_binding_reads_the_canary_threshold_text(self):
         def canary(signal: str) -> MonitorOutput:
             return MonitorOutput(

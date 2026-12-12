@@ -465,9 +465,14 @@ DERIVATION_OPERATIONS = ("sum", "product", "difference", "quotient", "mean")
 _DERIVATION_TOLERANCE = 1e-6
 
 _DIGIT_RX = re.compile(r"\d")
-# A whole number as written: optional comma thousands groups, optional decimals.
-# Matched greedily from its first digit, so "1800" never yields "800".
-_NUMBER_RX = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
+# A number as written: a maximal run of digits joined by "." or ",", taken
+# greedily from its first digit, so "1800" never yields "800" and "2,5" is one
+# token, not 2 and 5.
+_NUMBER_TOKEN_RX = re.compile(r"\d+(?:[.,]\d+)*")
+# The only number format read: the en / es-MX one, comma thousands groups and a
+# dot decimal ("1,200", "2.5", "1,200.50"). Anything else ("2,5", "1.200.000")
+# has more than one reading, so it yields no number and binds nothing.
+_NUMBER_FORMAT_RX = re.compile(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 
 
 @dataclass(frozen=True)
@@ -565,8 +570,17 @@ def _bind_to_control(
 
 
 def _numeric_literals(text: str) -> tuple[float, ...]:
-    """Every whole number written in ``text``; ``1,200`` reads as 1200."""
-    return tuple(float(match.group(0).replace(",", "")) for match in _NUMBER_RX.finditer(text))
+    """Every number written in ``text`` in the en / es-MX format.
+
+    ``1,200`` reads as 1200 and ``2.5`` as 2.5. A token in any other format
+    (a decimal comma, dot thousands groups) is skipped rather than guessed at,
+    so a verified value cannot bind to a piece of it.
+    """
+    return tuple(
+        float(token.replace(",", ""))
+        for token in (match.group(0) for match in _NUMBER_TOKEN_RX.finditer(text))
+        if _NUMBER_FORMAT_RX.fullmatch(token)
+    )
 
 
 def _verify_source_evidence(record: Any, state: Any) -> tuple[str, str]:
