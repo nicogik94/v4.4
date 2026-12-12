@@ -88,6 +88,18 @@ class TestResolution(unittest.TestCase):
                 self.assertEqual(provenance.git_sha_source, version.SOURCE_ENV_OVERRIDE)
                 self.assertTrue(provenance.is_exact)
 
+    def test_an_explicit_override_wins_over_github_sha(self):
+        """V4_GIT_SHA / GIT_SHA are overrides: they win over GITHUB_SHA, as in get_git_sha."""
+        for name in ("V4_GIT_SHA", "GIT_SHA"):
+            environ = {name: EXACT_SHA, "GITHUB_SHA": OTHER_SHA}
+            with self.subTest(env=name):
+                with patch.object(version, "_git_head_sha", return_value=""):
+                    provenance = version.current_build_provenance(environ)
+                self.assertEqual(provenance.git_sha, EXACT_SHA)
+                self.assertEqual(provenance.git_sha_source, version.SOURCE_ENV_OVERRIDE)
+                with patch.dict("os.environ", environ, clear=True):
+                    self.assertEqual(version.get_git_sha(), EXACT_SHA[:12])
+
     def test_an_invalid_env_sha_never_resolves_exact(self):
         """A short SHA, a ref name or garbage must not become an exact build."""
         for name in ("GITHUB_SHA", "V4_GIT_SHA", "GIT_SHA"):

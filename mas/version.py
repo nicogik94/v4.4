@@ -222,13 +222,15 @@ def require_exact_build_provenance(state=None, environ: Mapping[str, str] | None
 
 
 def _resolve_exact_sha(environ: Mapping[str, str]) -> tuple[str, str]:
-    candidate = normalize_exact_sha(environ.get("GITHUB_SHA", ""))
-    if candidate:
-        return candidate, SOURCE_GITHUB_SHA
+    # Same order as get_git_sha: an explicit override (V4_GIT_SHA, GIT_SHA)
+    # wins over GITHUB_SHA, which wins over the checkout.
     for name in _ENV_OVERRIDE_NAMES:
         candidate = normalize_exact_sha(environ.get(name, ""))
         if candidate:
             return candidate, SOURCE_ENV_OVERRIDE
+    candidate = normalize_exact_sha(environ.get("GITHUB_SHA", ""))
+    if candidate:
+        return candidate, SOURCE_GITHUB_SHA
     candidate = normalize_exact_sha(_git_head_sha())
     if candidate:
         return candidate, SOURCE_GIT_REV_PARSE
