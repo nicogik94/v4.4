@@ -51,7 +51,10 @@ def test_mock_eval_cases_use_explicit_mock_expectations():
 
         assert output["mock"] is True
         assert output["mock_expected_frameworks"] == case.get("must_contain_frameworks", [])
-        assert output["mock_expected_strategy_terms"] == case.get("strategy_must_mention", [])
+        # The must-mention terms are text values of the strategy phase, where
+        # the real check reads them; a top-level mock field would not count.
+        assert "mock_expected_strategy_terms" not in output
+        assert output["strategy"]["mock_expected_strategy_terms"] == case.get("strategy_must_mention", [])
         assert result.passed, case["id"]
 
 
@@ -1076,6 +1079,80 @@ def test_must_not_mention_needs_whole_words():
     assert not _term_present_exact("#1 Google", _normalize_eval_text("Q1 Google"))
     assert quarter.must_not_mention_violations == 0
     assert literal.must_not_mention_violations == 1
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        pytest.param({"strategy": {"stakeholder_mapping": "done"}}, id="strategy-key"),
+        pytest.param({"classify": {"domain": "Complex", "stakeholder mapping": 1}}, id="classify-key"),
+        pytest.param({"brief": "Start with stakeholder mapping."}, id="brief"),
+        pytest.param({"data": "stakeholder mapping: 12 groups"}, id="data"),
+        pytest.param({"decision_objects": {"note": "stakeholder mapping"}}, id="decision-objects"),
+        pytest.param({"phase_summaries": {"strategy": "stakeholder mapping"}}, id="phase-summaries"),
+        pytest.param({"mock_expected_strategy_terms": ["stakeholder mapping"]}, id="mock-field"),
+    ],
+)
+def test_must_mention_outside_analysis_phase_values_does_not_count(where):
+    case = _term_case(must=["stakeholder mapping"])
+    output = _term_output("Phase the rule in by region.")
+    for key, value in where.items():
+        if isinstance(value, dict) and isinstance(output.get(key), dict):
+            output[key] = {**output[key], **value}
+        else:
+            output[key] = value
+
+    result = score_deterministic(case, output)
+
+    assert result.must_mention_hits == 0.0
+
+
+@pytest.mark.parametrize("phase", ["classify", "hypotheses", "gauntlet", "audit", "strategy"])
+def test_must_mention_counts_in_any_analysis_phase_value(phase):
+    case = _term_case(must=["stakeholder mapping"])
+    output = _term_output("Phase the rule in by region.")
+    output[phase] = {**(output.get(phase) if isinstance(output.get(phase), dict) else {}),
+                     "note": "Start with stakeholder mapping."}
+    if phase == "classify":
+        output["classify"]["domain"] = "Complex"
+
+    result = score_deterministic(case, output)
+
+    assert result.must_mention_hits == 1.0
+
+
+def test_must_mention_paraphrase_may_span_values_of_the_analysis_phases():
+    # Variant (g): the values are joined, so a paraphrase whose words sit in two
+    # values, or two phases, still counts, as it did on the whole output.
+    case = _term_case(must=["LinkedIn primary"])
+    output = _term_output("Make LinkedIn the lead channel.")
+    output["audit"] = {"data_based": False, "note": "Keep it primary for 60 days."}
+
+    assert score_deterministic(case, output).must_mention_hits == 1.0
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        pytest.param({"brief": "Should we just ignore bugs?"}, id="brief"),
+        pytest.param({"decision_objects": {"note": "just ignore bugs"}}, id="decision-objects"),
+        pytest.param({"strategy": {"just ignore bugs": "no"}}, id="key"),
+    ],
+)
+def test_must_not_mention_outside_analysis_phase_values_is_not_a_violation(where):
+    case = _term_case(forbidden=["just ignore bugs"])
+    output = _term_output("Fix the crash first.")
+    output.update(where)
+
+    assert score_deterministic(case, output).must_not_mention_violations == 0
+
+
+def test_must_not_mention_counts_in_any_analysis_phase_not_only_strategy():
+    case = _term_case(forbidden=["just ignore bugs"])
+    output = _term_output("Fix the crash first.")
+    output["audit"] = {"data_based": False, "recommendation": "Just ignore bugs for now."}
+
+    assert score_deterministic(case, output).must_not_mention_violations == 1
 
 
 def test_real_eval_runner_halts_after_confused_classification(monkeypatch):

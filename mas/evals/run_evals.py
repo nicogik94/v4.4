@@ -184,6 +184,41 @@ def _term_present_exact(term: str, normalized_text: str) -> bool:
     return _contains_whole_words(normalized_text, normalized_term)
 
 
+# The top-level phases whose text the strategy_must_mention and
+# strategy_must_not_mention checks read: the analysis itself. Everything else
+# in a case's output is left out: the brief and data (the user's own words),
+# decision_objects and phase_summaries (copies derived from the phases), run
+# metadata, and every key. The framework check still reads the whole output.
+TERM_CHECK_PHASES = REAL_CASE_PHASES
+
+
+def _phase_text_values(output, phases) -> list[str]:
+    """The normalized string values (never keys) under the given top-level phases.
+
+    One item per value, in phase order then document order. Numbers, booleans
+    and nulls are not text and are skipped, and so are values that normalize to
+    nothing.
+    """
+    values: list[str] = []
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            for child in node.values():
+                walk(child)
+        elif isinstance(node, (list, tuple)):
+            for child in node:
+                walk(child)
+        elif isinstance(node, str):
+            normalized = _normalize_eval_text(node)
+            if normalized:
+                values.append(normalized)
+
+    if isinstance(output, dict):
+        for phase in phases:
+            walk(output.get(phase))
+    return values
+
+
 def _is_confused_classification(state: ProjectState) -> bool:
     classify = getattr(state, "classify", None)
     return _normalize_eval_text(getattr(classify, "domain", "")) == "confused"
@@ -779,8 +814,10 @@ async def run_case_mock(case: dict) -> dict:
 
     Mock mode is a smoke check for imports, case loading, deterministic
     scoring, reporting, and CLI threshold handling. It echoes each case's
-    expected framework and must-mention terms into mock-only fields so the
-    normal pass/fail plumbing can run without weakening real eval standards.
+    expected framework terms into a mock-only field, and its must-mention
+    terms as text values of the strategy phase, where the real check reads
+    them, so the normal pass/fail plumbing can run without weakening real
+    eval standards.
     """
     return {
         "mock": True,
@@ -788,7 +825,9 @@ async def run_case_mock(case: dict) -> dict:
         "classify": {"domain": case["expected_domain"]},
         "hypotheses": [{"id": f"H{i+1}"} for i in range(case.get("min_hypotheses", 0))],
         "mock_expected_frameworks": case.get("must_contain_frameworks", []),
-        "mock_expected_strategy_terms": case.get("strategy_must_mention", []),
+        "strategy": {
+            "mock_expected_strategy_terms": list(case.get("strategy_must_mention", [])),
+        },
     }
 
 
@@ -816,17 +855,22 @@ def score_deterministic(case: dict, output: dict) -> CaseResult:
     else:
         r.frameworks_covered = 1.0
 
-    # Must-mention / must-not-mention
+    # Must-mention / must-not-mention: the text values of the analysis phases
+    # only (TERM_CHECK_PHASES), joined, so a term met only in a key, in the
+    # brief or data, or in a derived copy such as decision_objects, does not
+    # count. The words of a paraphrased term may still come from different
+    # values of those phases.
+    analysis_text = " ".join(_phase_text_values(output, TERM_CHECK_PHASES))
     must = [m.lower() for m in case.get("strategy_must_mention", [])]
     if must:
-        hits = sum(1 for m in must if _term_present(m, normalized_flat, whole_words=True))
+        hits = sum(1 for m in must if _term_present(m, analysis_text, whole_words=True))
         r.must_mention_hits = hits / len(must)
     else:
         r.must_mention_hits = 1.0
 
     forbidden = [m.lower() for m in case.get("strategy_must_not_mention", [])]
     r.must_not_mention_violations = sum(
-        1 for m in forbidden if _term_present_exact(m, normalized_flat)
+        1 for m in forbidden if _term_present_exact(m, analysis_text)
     )
 
     # Data labeling honesty (audit phase should mark findings PREDICTED when no data)
