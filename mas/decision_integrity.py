@@ -634,6 +634,9 @@ def control_surface_threshold(value: Any, provenance_class: str) -> str:
 # ══════════════════════════════════════════════════════════════════════════
 
 SURFACED_SECTION_MARKER = "<!-- mas:deterministic-integrity-findings -->"
+# Closes the generated section. Text after it belongs to the operator and must
+# survive re-finalization (an operator edit of the report re-runs it).
+SURFACED_SECTION_END_MARKER = "<!-- /mas:deterministic-integrity-findings -->"
 
 _HEADINGS = {
     "en": (
@@ -702,14 +705,22 @@ def apply_decision_integrity(state: Any) -> DecisionIntegrityReport:
     finalization, never by an exporter.
     """
     original = _text(getattr(state, "report", ""))
-    stripped = strip_surfaced_section(original)
+    before, after = _split_surfaced_section(original)
+    stripped = before if after is None else _join_report_parts(before, after)
     if stripped != original:
         state.report = stripped
 
     report = build_decision_integrity_report(state)
     body = _render_section(report, _report_language(state))
-    if body and _text(getattr(state, "report", "")).strip():
-        state.report = _text(getattr(state, "report", "")).rstrip() + "\n\n" + body
+    if body and stripped.strip():
+        if after is None:
+            state.report = stripped.rstrip() + "\n\n" + body
+        else:
+            # Replace the generated section where it stood, so operator content
+            # on either side of it is kept exactly as written.
+            head = before.rstrip() + "\n\n" if before.strip() else ""
+            tail = "\n" + after.lstrip("\n") if after.strip() else ""
+            state.report = head + body + tail
         report = DecisionIntegrityReport(
             schema_version=report.schema_version,
             sqi_findings=report.sqi_findings,
@@ -723,12 +734,56 @@ def apply_decision_integrity(state: Any) -> DecisionIntegrityReport:
 
 
 def strip_surfaced_section(report: Any) -> str:
-    text = _text(report)
-    index = text.find(SURFACED_SECTION_MARKER)
-    if index < 0:
-        return text
-    head = text[:index]
-    return head.rstrip() + "\n" if head.strip() else ""
+    """The report without its generated section; operator text is kept."""
+    before, after = _split_surfaced_section(_text(report))
+    return before if after is None else _join_report_parts(before, after)
+
+
+def _split_surfaced_section(text: str) -> tuple[str, str | None]:
+    """Cut every generated section out of ``text``.
+
+    Returns the text before and after the first complete section, or
+    ``(text, None)`` when there is none. Only text between a start marker and
+    its end marker is generated; everything outside is operator-owned. A start
+    marker with no end marker of its own (an operator deleted it, or a later
+    start marker comes first) gives no way to know where the generated text
+    stops, so only the invisible marker is dropped and every visible line is
+    kept: a stale finding shown twice is acceptable, deleted operator text is
+    not.
+    """
+    if SURFACED_SECTION_MARKER not in text and SURFACED_SECTION_END_MARKER not in text:
+        return text, None
+    parts: list[str] = []
+    split_at: int | None = None
+    position = 0
+    while True:
+        start = text.find(SURFACED_SECTION_MARKER, position)
+        if start < 0:
+            parts.append(text[position:])
+            break
+        parts.append(text[position:start])
+        content_start = start + len(SURFACED_SECTION_MARKER)
+        end = text.find(SURFACED_SECTION_END_MARKER, content_start)
+        next_start = text.find(SURFACED_SECTION_MARKER, content_start)
+        if end < 0 or 0 <= next_start < end:
+            position = content_start
+            continue
+        if split_at is None:
+            split_at = len(parts)
+        position = end + len(SURFACED_SECTION_END_MARKER)
+    # An end marker left without its start marker is inert; drop it too.
+    parts = [part.replace(SURFACED_SECTION_END_MARKER, "") for part in parts]
+    if split_at is None:
+        return "".join(parts), None
+    return "".join(parts[:split_at]), "".join(parts[split_at:])
+
+
+def _join_report_parts(before: str, after: str) -> str:
+    if not after.strip():
+        return before.rstrip() + "\n" if before.strip() else ""
+    if not before.strip():
+        return after.lstrip("\n")
+    return before.rstrip() + "\n\n" + after.lstrip("\n")
 
 
 def _render_section(report: DecisionIntegrityReport, language: str) -> str:
@@ -754,7 +809,11 @@ def _render_section(report: DecisionIntegrityReport, language: str) -> str:
         )
     if not blocks:
         return ""
-    return f"{SURFACED_SECTION_MARKER}\n## {title}\n\n" + "\n\n".join(blocks) + "\n"
+    return (
+        f"{SURFACED_SECTION_MARKER}\n## {title}\n\n"
+        + "\n\n".join(blocks)
+        + f"\n{SURFACED_SECTION_END_MARKER}\n"
+    )
 
 
 def delivery_blocking_reasons(state: Any) -> list[str]:

@@ -180,6 +180,83 @@ class TestSQIObjectionsNeverDisappear(unittest.TestCase):
         self.assertIn("Objeciones", state.report)
 
 
+OPERATOR_ADDENDUM = (
+    "## Operator addendum\n"
+    "Board approved the pilot budget on 2026-12-01; legal sign-off is pending.\n"
+)
+
+
+class TestOperatorEditsSurviveRefinalization(unittest.TestCase):
+    """Codex P1 on PR #136: re-finalizing an edited report deleted everything
+    after the generated section, including operator content appended there."""
+
+    def _finalized_with_addendum(self) -> ProjectState:
+        state = _state()
+        di.apply_decision_integrity(state)
+        state.report = state.report.rstrip() + "\n\n" + OPERATOR_ADDENDUM
+        return state
+
+    def test_content_after_the_generated_section_survives(self):
+        state = self._finalized_with_addendum()
+        di.apply_decision_integrity(state)
+        self.assertIn("legal sign-off is pending", state.report)
+        self.assertIn("reciprocity", state.report.lower())
+        self.assertEqual(state.report.count(di.SURFACED_SECTION_MARKER), 1)
+
+    def test_the_section_is_replaced_in_place_and_stays_idempotent(self):
+        state = self._finalized_with_addendum()
+        di.apply_decision_integrity(state)
+        first = state.report
+        self.assertLess(first.index(di.SURFACED_SECTION_MARKER), first.index("Operator addendum"))
+        di.apply_decision_integrity(state)
+        self.assertEqual(state.report, first)
+
+    def test_resolved_findings_remove_only_the_generated_section(self):
+        state = self._finalized_with_addendum()
+        state.sqi = SQIOutput(sqi_overall=88.0)
+        di.apply_decision_integrity(state)
+        self.assertNotIn(di.SURFACED_SECTION_MARKER, state.report)
+        self.assertNotIn("reciprocity", state.report.lower())
+        self.assertIn("legal sign-off is pending", state.report)
+        self.assertIn("# Executive Summary", state.report)
+
+    def test_an_unterminated_section_loses_no_visible_text(self):
+        """With no end marker the section's extent is unknown: surface again
+        rather than guess where it ends and delete operator text."""
+        state = _state()
+        state.report = (
+            SILENT_REPORT.rstrip()
+            + "\n\n"
+            + di.SURFACED_SECTION_MARKER
+            + "\n## Deterministic integrity findings\n\n- stale finding\n\n"
+            + OPERATOR_ADDENDUM
+        )
+        di.apply_decision_integrity(state)
+        self.assertIn("stale finding", state.report)
+        self.assertIn("legal sign-off is pending", state.report)
+        self.assertEqual(state.report.count(di.SURFACED_SECTION_MARKER), 1)
+        once = state.report
+        di.apply_decision_integrity(state)
+        self.assertEqual(state.report, once)
+
+
+class TestReportEditEndpointKeepsOperatorContent(unittest.IsolatedAsyncioTestCase):
+    async def test_patching_a_finalized_report_keeps_the_appended_addendum(self):
+        from unittest.mock import AsyncMock, patch
+
+        import api
+
+        state = _state()
+        di.apply_decision_integrity(state)
+        edited = state.report.rstrip() + "\n\n" + OPERATOR_ADDENDUM
+        with patch("api.store.load", new=AsyncMock(return_value=state)), patch(
+            "api.store.save", new=AsyncMock()
+        ), patch("api._ensure_project_not_running", new=AsyncMock()):
+            await api.patch_phase_output(state.project_id, "report", {"report": edited})
+        self.assertIn("legal sign-off is pending", state.report)
+        self.assertEqual(state.report.count(di.SURFACED_SECTION_MARKER), 1)
+
+
 class TestSQIReachesDownstreamPrompts(unittest.TestCase):
     """The structural root cause: SQI reached no downstream prompt at all."""
 
