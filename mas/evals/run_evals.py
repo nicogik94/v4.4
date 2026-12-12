@@ -199,6 +199,18 @@ def _term_present_exact(term: str, normalized_text: str) -> bool:
 TERM_CHECK_PHASES = REAL_CASE_PHASES
 
 
+# Put between text values when they are joined. Normalized text holds only
+# [a-z0-9] and single spaces, so no term contains it: an exact phrase can
+# never run from the end of one value into the start of the next, while the
+# paraphrase fallback, which looks for each word on its own, still reads
+# across values.
+_VALUE_SEPARATOR = " | "
+
+
+def _join_text_values(values: list[str]) -> str:
+    return _VALUE_SEPARATOR.join(values)
+
+
 def _phase_text_values(output, phases) -> list[str]:
     """The normalized string values (never keys) under the given top-level phases.
 
@@ -252,7 +264,7 @@ def must_mention_scopes(case: dict, output: dict) -> dict:
     terms = [str(term) for term in case.get("strategy_must_mention", [])]
     analysis_values = _phase_text_values(output, TERM_CHECK_PHASES)
     strategy_values = _phase_text_values(output, (STRATEGY_PHASE,))
-    analysis_text = " ".join(analysis_values)
+    analysis_text = _join_text_values(analysis_values)
 
     def in_joined(term: str) -> bool:
         return _term_present(term.lower(), analysis_text, whole_words=True)
@@ -941,7 +953,7 @@ def score_deterministic(case: dict, output: dict) -> CaseResult:
     r.must_mention_scopes = must_mention_scopes(case, output)
     r.must_mention_hits = r.must_mention_scopes["scopes"][MUST_MENTION_SCOPE_ANALYSIS]["hits"]
 
-    analysis_text = " ".join(_phase_text_values(output, TERM_CHECK_PHASES))
+    analysis_text = _join_text_values(_phase_text_values(output, TERM_CHECK_PHASES))
     forbidden = [m.lower() for m in case.get("strategy_must_not_mention", [])]
     r.must_not_mention_violations = sum(
         1 for m in forbidden if _term_present_exact(m, analysis_text)

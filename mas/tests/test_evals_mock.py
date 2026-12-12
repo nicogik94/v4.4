@@ -1166,6 +1166,23 @@ def test_must_not_mention_outside_analysis_phase_values_is_not_a_violation(where
     assert score_deterministic(case, output).must_not_mention_violations == 0
 
 
+def test_exact_phrases_do_not_span_two_values():
+    # Review finding: joining values with a bare space let "Do not skip" and
+    # "controls are mandatory" form "skip controls" across two fields.
+    output = _term_output("Fix the crash first.")
+    output["strategy"]["strategies"] = [
+        {"action": "Do not skip", "justification": "controls are mandatory for novel methods"}
+    ]
+
+    forbidden = score_deterministic(_term_case(forbidden=["skip controls"]), output)
+
+    assert forbidden.must_not_mention_violations == 0
+    joined = eval_runner._join_text_values(["do not skip", "controls are mandatory"])
+    assert not _term_present_exact("skip controls", joined)
+    # The paraphrase fallback of must-mention still reads across values, by design.
+    assert _term_present("skip controls", joined, whole_words=True)
+
+
 def test_must_not_mention_counts_in_any_analysis_phase_not_only_strategy():
     case = _term_case(forbidden=["just ignore bugs"])
     output = _term_output("Fix the crash first.")
