@@ -979,6 +979,89 @@ class TestControlSurfaceAfterRendering(unittest.TestCase):
         self.assertNotIn(di.ADVISORY_THRESHOLD_PREFIX, rows[0].warning_sign)
 
 
+class TestMalformedOptionalFieldsDoNotFailThePhase(unittest.TestCase):
+    """Review finding: the new fields are optional and model-generated, but one
+    malformed value made StrategyOutput/MonitorOutput raise, which costs a
+    repair call or fails the whole phase. A malformed value now reads as
+    absent, which these checks already treat as unverified."""
+
+    def test_a_bare_string_provenance_reads_as_no_provenance(self):
+        monitor = MonitorOutput(
+            circuit_breakers=[{"trip": UNSUPPORTED_TRIP, "threshold_provenance": "operator_stated"}],
+            canaries=[{"signal": "Margin below 12%", "threshold_provenance": ["x"]}],
+        )
+        self.assertIsNone(monitor.circuit_breakers[0].threshold_provenance)
+        self.assertIsNone(monitor.canaries[0].threshold_provenance)
+        state = _state()
+        state.monitor = monitor
+        self.assertEqual(
+            di.classify_control_provenance(monitor.circuit_breakers[0], state)[0],
+            di.PROVENANCE_UNSUPPORTED,
+        )
+
+    def test_a_non_numeric_value_inside_provenance_reads_as_missing(self):
+        monitor = MonitorOutput(
+            circuit_breakers=[
+                {
+                    "trip": UNSUPPORTED_TRIP,
+                    "threshold_provenance": {
+                        "provenance_class": "source_evidence_backed",
+                        "evidence_id": 7,
+                        "threshold_value": "15%",
+                        "evidence_value_key": None,
+                        "derivation": "40 * 20",
+                    },
+                }
+            ]
+        )
+        record = monitor.circuit_breakers[0].threshold_provenance
+        self.assertEqual(record.evidence_id, "7")
+        self.assertIsNone(record.threshold_value)
+        self.assertEqual(record.evidence_value_key, "")
+        self.assertIsNone(record.derivation)
+
+    def test_a_derivation_with_an_unreadable_input_cannot_recompute(self):
+        derivation = ThresholdDerivation(inputs=[40, "twenty"], operation="product", result="800")
+        self.assertEqual(derivation.inputs, [])
+        self.assertEqual(derivation.result, 800.0)
+        state = _monitor_state(ThresholdProvenance(provenance_class="reproducible_derived", derivation=derivation))
+        self.assertEqual(
+            di.classify_control_provenance(state.monitor.circuit_breakers[0], state)[0],
+            di.PROVENANCE_UNSUPPORTED,
+        )
+
+    def test_a_non_finite_number_is_not_a_value(self):
+        derivation = ThresholdDerivation(inputs=[40, 20], operation="product", result="nan")
+        self.assertIsNone(derivation.result)
+        self.assertIsNone(ThresholdProvenance(threshold_value="inf").threshold_value)
+
+    def test_malformed_measurable_criteria_read_as_unstated_counts(self):
+        strategy = StrategyOutput(
+            measurable_criteria=[
+                {"criterion_id": 1, "population": "all accounts", "required_successes": "3", "hard_gate": "yes"},
+                "At least 3 of 5 accounts renew.",
+                42,
+            ]
+        )
+        first, second = strategy.measurable_criteria
+        self.assertEqual(first.criterion_id, "1")
+        self.assertIsNone(first.population)
+        self.assertEqual(first.required_successes, 3)
+        self.assertTrue(first.hard_gate)
+        self.assertEqual(second.statement, "At least 3 of 5 accounts renew.")
+
+    def test_an_unreadable_hard_gate_fails_closed(self):
+        """Unknown gate status is treated as a gate, so it cannot pass unchecked."""
+        criterion = MeasurableCriterion(statement="Retention improves.", hard_gate="maybe")
+        self.assertTrue(criterion.hard_gate)
+
+    def test_a_non_list_measurable_criteria_does_not_fail_the_strategy(self):
+        self.assertEqual(StrategyOutput(measurable_criteria="none").measurable_criteria, [])
+        self.assertEqual(StrategyOutput(measurable_criteria=None).measurable_criteria, [])
+        single = StrategyOutput(measurable_criteria={"statement": "3 of 5", "required_successes": 3, "population": 5})
+        self.assertEqual(len(single.measurable_criteria), 1)
+
+
 class TestReportProjectionIsPure(unittest.TestCase):
     def test_building_the_report_does_not_mutate_state(self):
         state = _monitor_state()

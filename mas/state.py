@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Optional, Any, get_args, get_origin
 from datetime import datetime
 from enum import Enum
+import math
 
 from clarifications import ClarificationAnswer, ClarificationCycle
 from ingestion_contract import DEFAULT_INGESTION_SOURCE, LEGACY_CONTRACT_VERSION
@@ -504,6 +505,41 @@ class StrategyAction(BaseModel):
         return value
 
 
+# Lenient readers for the optional, model-generated decision-integrity fields.
+# One malformed value in an optional field must not fail the whole Strategy or
+# Monitor phase (that costs a repair call or the phase). A value that cannot be
+# read becomes absent, which mas/decision_integrity.py already treats as
+# unverified: an unstated count is not_machine_checkable, missing provenance is
+# unsupported. Nothing is coerced into a value the model did not write.
+_LENIENT_TRUE = frozenset({"true", "yes", "1", "on", "si", "sí"})
+_LENIENT_FALSE = frozenset({"false", "no", "0", "off", ""})
+
+
+def _lenient_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return ""
+
+
+def _lenient_optional_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _lenient_optional_int(value: Any) -> Optional[int]:
+    number = _lenient_optional_float(value)
+    if number is None or not number.is_integer():
+        return None
+    return int(number)
+
+
 class MeasurableCriterion(BaseModel):
     """A success condition expressed in numbers a machine can check.
 
@@ -518,6 +554,35 @@ class MeasurableCriterion(BaseModel):
     eligible_observations: Optional[int] = None
     observations_by_deadline: Optional[int] = None
     hard_gate: bool = False
+
+    @field_validator("criterion_id", "statement", mode="before")
+    @classmethod
+    def _read_text(cls, value: Any) -> str:
+        return _lenient_text(value)
+
+    @field_validator(
+        "required_successes", "population", "eligible_observations", "observations_by_deadline", mode="before"
+    )
+    @classmethod
+    def _read_count(cls, value: Any) -> Optional[int]:
+        return _lenient_optional_int(value)
+
+    @field_validator("hard_gate", mode="before")
+    @classmethod
+    def _read_hard_gate(cls, value: Any) -> bool:
+        # An unreadable gate status fails closed: treated as a gate, an
+        # uncheckable criterion then needs operator review instead of passing.
+        if value is None:
+            return False
+        if isinstance(value, (bool, int, float)):
+            return value != 0
+        if isinstance(value, str):
+            text = value.strip().casefold()
+            if text in _LENIENT_TRUE:
+                return True
+            if text in _LENIENT_FALSE:
+                return False
+        return True
 
 
 class StrategyOutput(BaseModel):
@@ -534,6 +599,24 @@ class StrategyOutput(BaseModel):
     # from STRATEGY_REQUIRED_TOP_LEVEL_KEYS so persisted and legacy Strategy
     # payloads stay valid.
     measurable_criteria: list[MeasurableCriterion] = Field(default_factory=list)
+
+    @field_validator("measurable_criteria", mode="before")
+    @classmethod
+    def _read_measurable_criteria(cls, value: Any) -> list:
+        # Optional and model-generated: an unreadable container or entry is
+        # dropped instead of failing the Strategy phase. A bare string is a
+        # criterion statement with no declared counts.
+        if isinstance(value, (dict, MeasurableCriterion)):
+            value = [value]
+        if not isinstance(value, list):
+            return []
+        entries: list = []
+        for item in value:
+            if isinstance(item, (dict, MeasurableCriterion)):
+                entries.append(item)
+            elif isinstance(item, str) and item.strip():
+                entries.append({"statement": item})
+        return entries
 
 
 STRATEGY_REQUIRED_TOP_LEVEL_KEYS = (
@@ -608,6 +691,26 @@ class ThresholdDerivation(BaseModel):
     operation: str = ""  # sum | product | difference | quotient | mean
     result: Optional[float] = None
 
+    @field_validator("inputs", mode="before")
+    @classmethod
+    def _read_inputs(cls, value: Any) -> list[float]:
+        # Dropping one unreadable input would recompute a different derivation
+        # than the one declared, so any unreadable input voids them all.
+        if not isinstance(value, list):
+            return []
+        numbers = [_lenient_optional_float(item) for item in value]
+        return [] if any(number is None for number in numbers) else numbers
+
+    @field_validator("operation", mode="before")
+    @classmethod
+    def _read_operation(cls, value: Any) -> str:
+        return _lenient_text(value)
+
+    @field_validator("result", mode="before")
+    @classmethod
+    def _read_result(cls, value: Any) -> Optional[float]:
+        return _lenient_optional_float(value)
+
 
 class ThresholdProvenance(BaseModel):
     """Where a hard control threshold came from.
@@ -629,12 +732,39 @@ class ThresholdProvenance(BaseModel):
     evidence_value_key: str = ""
     derivation: Optional[ThresholdDerivation] = None
 
+    @field_validator(
+        "provenance_class", "operator_reference", "evidence_id", "evidence_value_key", mode="before"
+    )
+    @classmethod
+    def _read_text(cls, value: Any) -> str:
+        return _lenient_text(value)
+
+    @field_validator("threshold_value", mode="before")
+    @classmethod
+    def _read_threshold_value(cls, value: Any) -> Optional[float]:
+        return _lenient_optional_float(value)
+
+    @field_validator("derivation", mode="before")
+    @classmethod
+    def _read_derivation(cls, value: Any) -> Any:
+        return value if isinstance(value, (dict, ThresholdDerivation)) else None
+
+
+def _read_threshold_provenance(value: Any) -> Any:
+    """An unreadable provenance record is no record: the control is unsupported."""
+    return value if isinstance(value, (dict, ThresholdProvenance)) else None
+
 
 class MonitorCircuitBreaker(BaseModel):
     strategy_ref: str = ""
     trip: str = ""
     reset: str = ""
     threshold_provenance: Optional[ThresholdProvenance] = None
+
+    @field_validator("threshold_provenance", mode="before")
+    @classmethod
+    def _read_provenance(cls, value: Any) -> Any:
+        return _read_threshold_provenance(value)
 
 
 class MonitorCanary(BaseModel):
@@ -643,6 +773,11 @@ class MonitorCanary(BaseModel):
     window: str = ""
     meaning: str = ""
     threshold_provenance: Optional[ThresholdProvenance] = None
+
+    @field_validator("threshold_provenance", mode="before")
+    @classmethod
+    def _read_provenance(cls, value: Any) -> Any:
+        return _read_threshold_provenance(value)
 
 
 class MonitorChaosDrill(BaseModel):
