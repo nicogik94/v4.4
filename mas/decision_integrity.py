@@ -81,8 +81,17 @@ MATERIAL_DIMENSION_GRADES = frozenset({"d", "e", "f"})
 _RUMELT_TESTS = ("consistency", "consonance", "advantage", "feasibility")
 
 # ``wwhtbt`` entries whose declared status is one of these are not objections.
+# The Spanish entries are the same five statuses as written in es-MX runs
+# (both genders), not a wider notion of support.
 _SUPPORTED_MUST_BE_TRUE_STATUSES = frozenset(
-    {"likely true", "true", "supported", "confirmed", "validated"}
+    {
+        "likely true", "true", "supported", "confirmed", "validated",
+        "probablemente cierto", "probablemente cierta",
+        "probablemente verdadero", "probablemente verdadera",
+        "cierto", "cierta", "verdadero", "verdadera",
+        "respaldado", "respaldada", "sustentado", "sustentada",
+        "confirmado", "confirmada", "validado", "validada",
+    }
 )
 
 

@@ -127,6 +127,24 @@ class TestMaterialSQIFindings(unittest.TestCase):
         ]
         self.assertIn(di.KIND_OPPOSITE_TEST, {f.kind for f in di.material_sqi_findings(state)})
 
+    def test_spanish_supported_statuses_are_not_objections(self):
+        """Review finding: an es-MX run's "probablemente cierto" was an objection,
+        though its English equivalent "likely true" is not."""
+        state = _state()
+        state.sqi = SQIOutput(
+            sqi_overall=80.0,
+            wwhtbt=[
+                {"strategy": "S1", "must_be_true": "Buyers have budget.", "current_status": "Probablemente cierto"},
+                {"strategy": "S1", "must_be_true": "Legal approves.", "current_status": "confirmada"},
+                {"strategy": "S1", "must_be_true": "Ops can staff it.", "current_status": "incierto"},
+                {"strategy": "S1", "must_be_true": "Churn stays flat.", "current_status": "unknown"},
+            ],
+        )
+        statements = [f.statement for f in di.material_sqi_findings(state) if f.kind == di.KIND_MUST_BE_TRUE]
+        self.assertEqual(len(statements), 2)
+        self.assertTrue(any("Ops can staff it" in s for s in statements))
+        self.assertTrue(any("Churn stays flat" in s for s in statements))
+
     def test_no_sqi_output_yields_no_findings(self):
         state = _state()
         state.sqi = None
