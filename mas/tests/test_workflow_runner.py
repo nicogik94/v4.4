@@ -3047,6 +3047,87 @@ class TestPhaseBookkeeping(unittest.IsolatedAsyncioTestCase):
         self.assertIn("list_length=10", detail.message)
         self.assertNotIn("incomplete response evidence", detail.message)
 
+    # Review finding on PR #136: recovery and truncation repair keep only the
+    # required Strategy keys, so measurable_criteria the first response did
+    # complete (an impossible hard gate included) were silently lost.
+    IMPOSSIBLE_GATE = {
+        "criterion_id": "C1",
+        "statement": "9 of 6 pilot accounts renew",
+        "required_successes": 9,
+        "population": 6,
+        "hard_gate": True,
+    }
+
+    def test_truncation_repair_keeps_completed_measurable_criteria(self):
+        payload = make_strategy_payload()
+        payload["measurable_criteria"] = [self.IMPOSSIBLE_GATE]
+        truncated = json.dumps(payload)[:-1] + ',"appendix":"cut'
+
+        repaired = _repair_strategy_payload(truncated)
+
+        self.assertIsNotNone(repaired)
+        self.assertEqual(repaired["measurable_criteria"], [self.IMPOSSIBLE_GATE])
+
+    async def test_schema_recovery_carries_measurable_criteria_from_the_first_response(self):
+        state = make_completed_state("strategy-recovery-keeps-criteria")
+        state.phase_status["strategy"] = PhaseStatus.PENDING
+        state.strategy = None
+        first_payload = make_strategy_payload()
+        first_payload["preliminary_verdicts"] = "not a list"
+        first_payload["measurable_criteria"] = [self.IMPOSSIBLE_GATE]
+        first = make_response(json.dumps(first_payload), stop_reason="end_turn")
+        recovery = make_response(json.dumps(make_strategy_payload()), stop_reason="end_turn")
+
+        with patch("orchestrator.call_llm", new=AsyncMock(side_effect=[first, recovery])) as call_mock:
+            with patch("priors.get_prior_hint", new=AsyncMock(return_value="")):
+                updated = await run_phase_node(state, "strategy")
+
+        self.assertEqual(call_mock.await_count, 2)
+        self.assertEqual(updated.phase_status["strategy"], PhaseStatus.COMPLETED)
+        self.assertEqual(
+            [c.required_successes for c in updated.strategy.measurable_criteria], [9]
+        )
+
+    async def test_truncation_recovery_carries_measurable_criteria_from_the_first_response(self):
+        state = make_completed_state("strategy-truncation-recovery-keeps-criteria")
+        state.phase_status["strategy"] = PhaseStatus.PENDING
+        state.strategy = None
+        truncated = (
+            '{"measurable_criteria":'
+            + json.dumps([self.IMPOSSIBLE_GATE])
+            + ',"executive_strategy":"truncated before required fields'
+        )
+        first = make_response(truncated, output_tokens=8000, stop_reason="max_tokens")
+        recovery = make_response(json.dumps(make_strategy_payload()), stop_reason="end_turn")
+
+        with patch("orchestrator.call_llm", new=AsyncMock(side_effect=[first, recovery])) as call_mock:
+            with patch("priors.get_prior_hint", new=AsyncMock(return_value="")):
+                updated = await run_phase_node(state, "strategy")
+
+        self.assertEqual(call_mock.await_count, 2)
+        self.assertEqual(updated.phase_status["strategy"], PhaseStatus.COMPLETED)
+        self.assertEqual(
+            [c.required_successes for c in updated.strategy.measurable_criteria], [9]
+        )
+
+    async def test_a_recovery_that_states_its_own_criteria_is_not_overridden(self):
+        state = make_completed_state("strategy-recovery-own-criteria")
+        state.phase_status["strategy"] = PhaseStatus.PENDING
+        state.strategy = None
+        first_payload = make_strategy_payload()
+        first_payload["preliminary_verdicts"] = "not a list"
+        first_payload["measurable_criteria"] = [self.IMPOSSIBLE_GATE]
+        recovery_payload = make_strategy_payload()
+        recovery_payload["measurable_criteria"] = [{"criterion_id": "C2", "required_successes": 2, "population": 6}]
+        first = make_response(json.dumps(first_payload), stop_reason="end_turn")
+        recovery = make_response(json.dumps(recovery_payload), stop_reason="end_turn")
+
+        with patch("orchestrator.call_llm", new=AsyncMock(side_effect=[first, recovery])):
+            with patch("priors.get_prior_hint", new=AsyncMock(return_value="")):
+                updated = await run_phase_node(state, "strategy")
+
+        self.assertEqual([c.criterion_id for c in updated.strategy.measurable_criteria], ["C2"])
+
     async def test_strategy_recovery_with_only_executive_strategy_fails_closed(self):
         state = make_completed_state("strategy-only-executive-recovery")
         state.phase_status["strategy"] = PhaseStatus.PENDING

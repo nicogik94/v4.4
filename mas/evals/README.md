@@ -38,6 +38,43 @@ Each case is scored on **eight deterministic checks** plus an **LLM judge** (Son
 
 A case passes only if **all eight** are satisfied. The suite passes overall if **≥75% of cases pass**. Below that, CI fails and prevents merge.
 
+### Where the term checks look
+
+- **Frameworks** (`must_contain_frameworks`) are searched in the whole case
+  output, keys included, as any substring or, for a name of two or more words,
+  every word anywhere. Most frameworks appear in every full output (gauntlet
+  runs them all and the audit runs FMEA, HAZOP, STPA, FTA and Swiss Cheese), so
+  this check rarely fails.
+- **Must-mention** (`strategy_must_mention`) and **must-not-mention**
+  (`strategy_must_not_mention`) are searched only in the *text values* of the
+  five analysis phases — `classify`, `hypotheses`, `gauntlet`, `audit`,
+  `strategy` — joined (`TERM_CHECK_PHASES`). Keys, the brief and data (the
+  user's own words), `decision_objects` and `phase_summaries` (derived copies)
+  and run metadata do not count. Must-not-mention also reads the raw text of
+  an analysis phase that failed to parse or validate (a non-empty
+  `<phase>_raw`, such as `strategy_raw` or `audit_raw`), so a failed phase
+  cannot hide a forbidden recommendation; must-mention never reads raw text.
+- A must-mention term counts if its exact normalized phrase occurs as whole
+  words inside one text value, or, for two or more content words, if every
+  word occurs somewhere in that text, with plural and prefix tolerance: "Make
+  LinkedIn the primary channel" counts as "LinkedIn primary". A forbidden term
+  counts only as the exact phrase in whole words inside one text value. The
+  last word of an exact phrase may take a plural ending ("guaranteed rankings"
+  counts as "guaranteed ranking"); nothing else may be glued to either end
+  ("reversibility" is not in "irreversibility", "#1 Google" is not in
+  "Q1 Google"). The plural ending is only an added "s" or "es": a "y" → "ies"
+  plural is not covered, so "strategy" does not match "strategies" on this
+  path (a term of two or more words may still match through the paraphrase
+  fallback, whose prefix tolerance does cover it).
+- Each case also records `must_mention_scopes`, **informational only** (never
+  read by `pass_fail`): the must-mention score and missing terms in the gated
+  scope (`analysis_phases`), with every word inside one text value of those
+  phases (`analysis_one_value`), and inside one text value of `strategy`
+  (`strategy_one_value`). It is in `summary.json` and on each case's console
+  line.
+- In `--mock`, the must-mention terms are written as text values of `strategy`,
+  where the real check reads them.
+
 ### Citation Resolvability Dimension
 
 The `citation_resolvability` dimension is deterministic and offline. It reuses `cdp.citation_resolvability.build_defense_pass_result` and reports:
@@ -83,6 +120,195 @@ python -m evals.run_evals --mock
 # Write per-case JSON reports
 python -m evals.run_evals --report evals/out/
 ```
+
+### Classify-only stability check (`run_classify_only`)
+
+Runs only the classify phase, through `run_phase_node`, N times per case (5 by
+default), and reports per case how often the Cynefin domain matched. It is a
+measurement, not a gate. **By default it calls no provider**: it builds every
+prompt locally, prints the estimated cost and exits. `--spend` is required to
+call a provider, and `--max-usd` refuses to start when the worst case is
+higher.
+
+The estimate prints two figures. *Typical* is one call per run at the requested
+model. *Worst case* is a ceiling on what the code can bill, not a forecast: both
+`run_phase_node` attempts, every model the gateway may fall back to (from its
+own candidate list, filtered as the gateway filters it: only supported
+providers, today Anthropic alone, and only those with an API key), every
+gateway retry and every retry the provider SDK makes on its own, each answered
+at `max_tokens` and priced at that model's rate. A Haiku run can fall back to
+Sonnet, so the ceiling is far above the typical cost. If a model the gateway
+may call has no recorded price, the ceiling is unknown and `--spend` refuses.
+
+```bash
+python -m evals.run_classify_only                       # estimate only: golden cases, Haiku
+python -m evals.run_classify_only --model sonnet        # estimate only: Sonnet
+python -m evals.run_classify_only --repeats 5 --spend   # billable
+```
+
+Only the classify model is swapped (`haiku` = `claude-haiku-4-5-20251001`,
+`sonnet` = `claude-sonnet-4-6`); temperature and `max_tokens` stay as configured.
+Runs answered by a fallback model or by the response cache are recorded but
+excluded from the accuracy.
+
+### Rejudge saved outputs offline (`rejudge`): analysis, not part of Gate A
+
+`evals/rejudge.py` reruns only a judge on a report directory's saved outputs
+(`summary.json` and `cases/*.json`, e.g. a downloaded
+`eval-report-gate-a-anthropic-primary` artifact). It is an analysis tool for
+studying a different judge; Gate A does not use it, and `run_evals.py` keeps its
+holistic 0–100 judge, prompt, `max_tokens` 1000 and `summary.json` unchanged.
+No phase of the workflow runs, so the deterministic checks are those of the
+original run; they are recomputed and any difference is reported. Before
+anything else it checks that every output rebuilds a judge input of the length
+the original run recorded, and refuses otherwise.
+
+```bash
+python -m evals.rejudge --report path/to/report                      # estimate only
+python -m evals.rejudge --report path/to/report --design current     # estimate only
+python -m evals.rejudge --report path/to/report --spend --max-usd 15 # billable
+python -m evals.rejudge --report path/to/report \
+    --rescore evals/out/rejudge/RUN1                                 # offline, free
+```
+
+By default it calls no provider: it prints the typical and worst-case cost and
+exits. `--spend` requires `--max-usd` and is refused when the worst case (every
+gateway candidate, gateway retry and SDK retry, each at that model's
+`max_tokens`) exceeds it. A case whose provider-observed model
+(`effective_model`) is not `JUDGE_MODEL`, or whose call used a fallback, is
+recorded as `invalid_model` and not scored; each case's `outcome` separates
+provider errors, parse errors and responses cut at `max_tokens` from scores.
+Results go to a new directory (default `evals/out/rejudge/<UTC time>`, never
+inside the report): `summary.json` (per case: the original score, the new judge
+record with its raw response, the recomputed deterministic checks and
+`prompt_sha256`, the hash of the prompt sent), `table.md` and, for `--design a`,
+`met_by_judge.md`, every requirement met on the judge's word, with its passages,
+for a person to review. `--rescore DIR [DIR ...]` scores the raw responses saved
+by earlier `--design a` runs again under the current rules, calling nothing,
+only for cases whose saved `prompt_sha256` equals the prompt the current rules
+build; the others are listed with the cost of judging them again.
+
+**`--design current`** sends exactly what `run_evals.judge_case()` sends (a test
+compares the two calls): a control for run-to-run noise on the same outputs.
+
+**`--design a`** (default) is the per-requirement judge of
+`evals/judge_verdicts.py`, with its own prompt, `max_tokens` (2000) and score:
+
+- For every requirement of the case (each `must_contain_frameworks` entry, each
+  `strategy_must_mention` and each `strategy_must_not_mention` term, ids `fw1`,
+  `mm1`, `mnm1`...) the judge returns `present` or `absent` and, for `present`,
+  `quotes`: 1 to 3 passages, each copied from inside a single text value. It
+  rates grounding, concreteness, data-labeling honesty and coherence from 1 to
+  5 on described levels. Forbidden terms are judged by meaning.
+- A `strategy_must_mention` term whose exact normalized phrase occurs as whole
+  words in the strategy's text values is met by code (`origin: "literal"`) and
+  not asked.
+- Code checks every passage against the text the judge received. A requirement
+  is met only if every passage lies inside one text value, every passage of a
+  strategy requirement lies inside `strategy`, and the passages together hold
+  at least 8 words beyond the requirement's name (`QUOTE_MIN_OWN_WORDS`).
+  Otherwise it is `unverified` or `wrong_section`, with the passage and the
+  reason recorded.
+- `Q = (mean of the four ratings − 1) / 4 × 100`; `C = met / (frameworks +
+  must-mention)`, 1.0 when the case has none; `judge_overall = round(0.4 × Q +
+  0.6 × 100 × C)`, capped at 60 when the domain does not match and at 40 when a
+  forbidden term is recommended. The weights and caps are provisional.
+  `critical_failures` are recorded but do not change the score. "Passed"
+  applies Gate A's `pass_fail` to this score, as a counterfactual.
+- The code checks that a passage exists in what the judge received, not that it
+  proves the requirement. In one rejudge, G03 had Prospect Theory met with the
+  quote "framework_source: STEELMAN (strongest version of wedge thesis requires
+  expansion proof), FMEA RPN=315, Audit Finding #2": present in the output, and
+  naming only other frameworks.
+
+**Known form failures** seen when rejudging the outputs of Gate A run
+48844214053 (artifact 16556928100), where the score reflected how the judge
+quoted rather than the output:
+
+- *Key names copied into quotes.* Asked for one quote, the judge often copied
+  JSON keys with the values around them (G08: `Silent payment decline with no
+  user-facing error message", "s": 9, "o": 7, "d": 8, "rpn": `) or, asked for
+  10–25 words, joined passages from separate fields with "—"; such a quote is
+  not found inside any single value.
+- *Broken JSON from quotes with quotes in them.* Asked for a list of passages,
+  in G04 and G08 the judge copied serialized JSON into the list
+  (`"Silent payment decline with no user-facing error message", "s": 9, "o": 7,
+  "d": 8, "rpn": 504"`), leaving its own response invalid JSON: a parse error,
+  scored 0. G08 also gave four passages where three are allowed. Both runs with
+  the same prompt reproduced this byte for byte.
+- *Nearly verbatim passages.* A few words dropped or changed (G02: "Prospect
+  Theory (#15), FMEA ..." for "Prospect Theory (#15: avoid compounding losses),
+  FMEA ...") leave the passage unverified.
+
+**Criterion for promoting it to a gate**, to be decided by the owner on new
+outputs (a new Gate A run, not the outputs it was tuned on): two runs with the
+identical prompt agree on pass/fail in every case, and no failing case fails
+only because of how the judge quoted (a parse error from its own JSON, or a
+passage that exists in the output literally or with minimal changes). Until
+then its weights, caps and the 65 bar are not set for it.
+
+### Classify holdout cases (`classify_holdout_cases.jsonl`)
+
+Eight classify-only control cases (K01–K08), separate from the golden set. They
+exist to detect overfitting of the classify prompt to the golden cases, so:
+
+- Their labels are fixed by the owner **before** any change to the classify
+  prompt. `label_status` is `proposed` until the owner approves a label, then
+  `approved` with an `approved_on` date. A label is never changed to agree with
+  a prompt. The owner approved all eight labels on 2026-12-10, before the
+  Cynefin domain rules of the classify prompt were rewritten.
+- They are not used to write or tune the classify prompt. They are only measured,
+  before and after a change, with
+  `python -m evals.run_classify_only --cases-file evals/classify_holdout_cases.jsonl`.
+- `label_rationale` states why each label follows from the causal nature of the
+  situation, including the boundary each case is meant to test.
+- The classify domain rules are written in general terms.
+  `tests/test_classify_domain_rules.py` fails if they share a distinctive word
+  with any golden or holdout brief; reword the rule rather than widen the
+  allowed list.
+
+### Second classify holdout (`classify_holdout_2_cases.jsonl`)
+
+K01–K08 were measured after each of several rule revisions in December 2026,
+so they no longer show overfitting reliably. H01–H08 replace them as the
+control for the rules that came out of that work:
+
+- Same label protocol: `proposed` until the owner approves each label, then
+  `approved` with `approved_on`; a label is never changed to agree with a prompt.
+  The owner approved all eight labels on 2026-12-11, before the set was measured.
+- They are measured **once**, after the rules are final, and their result is
+  reported as it comes out. A miss is not answered with a rule change checked
+  against these same cases: if the rules change again, a new holdout is needed.
+- They cover Simple and Confused as well as the Complex, Complicated and Chaotic
+  boundaries.
+
+### Saved case outputs and judge window (observational)
+
+With `--report`, the directory receives `summary.json` and, under `cases/`, the
+full output of every case that produced one (`cases/<case_id>.json`: the same
+object the deterministic checks and the judge were given). Shard artifacts carry
+their own `cases/`; aggregation copies the outputs of the shards it accepts into
+its report directory, so they travel with `eval-report-gate-a-anthropic-primary`.
+A missing output is printed, never an aggregation error.
+
+Each case in `summary.json` also carries `judge_window`: where every phase of the
+judge's view starts and ends inside the serialized judge input, and whether it is
+`full`, `partial` (the `JUDGE_INPUT_MAX_CHARS` cut falls inside it), `excluded`
+(the judge never sees it) or `absent` (not in the judge view). The offsets are
+exact, computed from the same compact view and bound the judge uses; they are
+not an estimate. Neither the saved outputs nor `judge_window` are read by
+`pass_fail()`, `passed`, `pass_rate` or `ok`.
+
+**What the judge sees.** The judge receives the whole compact view (`classify`,
+`hypotheses`, `gauntlet`, `audit`, `strategy` and `ingestion_metadata`),
+serialized and bounded by `JUDGE_INPUT_MAX_CHARS` = 200 000 characters. The
+bound used to be 16 000: in Gate A run 48824788635 the views measured 38 979 to
+59 945 characters, so in 11 of 12 cases the judge saw `classify` and part of
+`hypotheses` and never `audit` or `strategy`. Judge scores from before and after
+that change are not comparable. An output that ever exceeds the bound is cut at
+the tail, and `judge_window.truncated` and the judge provenance record's
+`input_truncated` say so. The nightly batch runner (`run_evals_batch.py`) builds
+its own judge input and is not affected by this bound.
 
 ### Aggregate Diagnostics
 

@@ -54,6 +54,7 @@ from report_quality import (
     threshold_section_classification,
 )
 import report_freshness
+from decision_integrity import classify_control_provenance, control_surface_threshold
 from hypothesis_coverage import assess_hypothesis_variable_coverage
 from monitoring_templates import monitoring_template_xlsx_bytes
 from state import REPORT_MODE_DECISION_MEMO_PILOT_PLAN, ProjectState
@@ -2690,7 +2691,8 @@ def operator_sqi_summary(state: ProjectState) -> str:
         return "This section will populate after the SQI phase runs."
     rows = [["Field", "Value"], ["SQI overall", _fmt_value(state.sqi.sqi_overall)], ["Weakest link", state.sqi.weakest_link]]
     for dimension in state.sqi.dimensions or []:
-        rows.append([f"Dimension: {dimension.name}", f"{_fmt_value(dimension.score)} ({dimension.grade}) - {dimension.finding}"])
+        grade = f" ({dimension.grade})" if dimension.grade else ""
+        rows.append([f"Dimension: {dimension.name}", f"{_fmt_value(dimension.score)}{grade} - {dimension.finding}"])
     if state.sqi.improvement_actions:
         rows.append(["Improvement actions", "; ".join(state.sqi.improvement_actions)])
     strategy_metrics = getattr(getattr(state, "strategy", None), "success_metrics", None) or []
@@ -3019,15 +3021,40 @@ def summarize_monitoring(state: ProjectState) -> str:
         "### Circuit Breakers",
         _markdown_table(
             [["Strategy / control", "Trip condition", "Reset condition", "Operator action"]]
-            + [[item.strategy_ref, item.trip, item.reset, "Pause or change course only after operator review confirms the trip condition."] for item in state.monitor.circuit_breakers]
+            + [
+                [
+                    item.strategy_ref,
+                    _guarded_threshold(item.trip, item, state),
+                    item.reset,
+                    "Pause or change course only after operator review confirms the trip condition.",
+                ]
+                for item in state.monitor.circuit_breakers
+            ]
         ),
         "### Canaries",
         _markdown_table(
             [["Signal", "Expected direction", "Review window", "What it means", "Operator action"]]
-            + [[item.signal, item.direction, item.window, item.meaning, "Investigate the early-warning signal before changing the plan."] for item in state.monitor.canaries]
+            + [
+                [
+                    _guarded_threshold(item.signal, item, state),
+                    item.direction,
+                    item.window,
+                    _guarded_threshold(item.meaning, item, state),
+                    "Investigate the early-warning signal before changing the plan.",
+                ]
+                for item in state.monitor.canaries
+            ]
         ),
     ]
     return "\n\n".join(lines)
+
+
+def _guarded_threshold(value: Any, control: Any, state: ProjectState) -> str:
+    """P0-3: a control's threshold text, labelled when its provenance is unverified.
+
+    The monitoring workbook applies the same rule; the dossier must not show the
+    same figure as an authoritative condition."""
+    return control_surface_threshold(value, classify_control_provenance(control, state)[0])
 
 
 def summarize_policy(state: ProjectState) -> str:
@@ -3280,6 +3307,8 @@ def _append_markdownish_report(blocks: list[dict], report: str) -> None:
         line = raw_line.strip()
         if not line:
             flush_bullets()
+            continue
+        if _is_markdown_comment_line(line):
             continue
         if line.startswith("### "):
             flush_bullets()
@@ -4323,6 +4352,16 @@ def _export_markdown_pdf_bytes(markdown: str, *, title: str, client_visible: boo
     return buf.getvalue()
 
 
+# A line that is only an HTML comment is invisible in rendered Markdown (the
+# report's generated-section markers are such lines), so DOCX and PDF must not
+# print it either.
+_MARKDOWN_COMMENT_LINE_RX = re.compile(r"^<!--.*-->$")
+
+
+def _is_markdown_comment_line(line: str) -> bool:
+    return bool(_MARKDOWN_COMMENT_LINE_RX.match(line))
+
+
 def _markdown_to_blocks(markdown: str) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
     lines = (markdown or "").splitlines()
@@ -4343,6 +4382,9 @@ def _markdown_to_blocks(markdown: str) -> list[dict[str, Any]]:
         line = _normalize_markdown_line(lines[idx]).strip()
         if not line:
             flush_lists()
+            idx += 1
+            continue
+        if _is_markdown_comment_line(line):
             idx += 1
             continue
         table = _consume_table(lines, idx)

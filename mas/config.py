@@ -125,9 +125,11 @@ class OperatorAuthConfig:
 # Cost-optimized model routing per phase
 # Classify = cheap/fast, Strategy = expensive/deep, Report = mid-tier
 MODEL_ROUTING: dict[str, ModelConfig] = {
+    # temperature 0: the Cynefin domain is a classification that the whole
+    # workflow branches on, so it should not vary between runs of the same brief.
     "classify": ModelConfig(
         provider=Provider.ANTHROPIC, model="claude-haiku-4-5-20251001",
-        max_tokens=4000, temperature=0.2
+        max_tokens=4000, temperature=0.0
     ),
     "hypotheses": ModelConfig(
         provider=Provider.ANTHROPIC, model="claude-opus-4-6",

@@ -11,6 +11,12 @@ Usage:
     python -m evals.run_evals --shard-index 0 --shard-count 4
     python -m evals.run_evals --aggregate /tmp/eval-shard-*
     python -m evals.run_evals --report evals/out/  # save per-case JSON
+
+With --report, the directory receives summary.json and, under cases/, the full
+output of every case that produced one (cases/<case_id>.json). Aggregation copies
+the case outputs of the shards it accepts into its own report directory, so they
+travel with the aggregate artifact. Neither the saved outputs nor the per-case
+judge_window entry are read by pass_fail() or by the summary's pass/fail fields.
 """
 import sys
 import json
@@ -38,6 +44,7 @@ from provider_telemetry import (
     response_shape_scope,
     telemetry_scope,
 )
+from evals import judge_window as judge_window_view
 from evals import provenance
 from evals import release_gates
 from config import ModelConfig, Provider
@@ -45,10 +52,19 @@ from config import ModelConfig, Provider
 PASS_THRESHOLD = 0.75  # fail CI if <75% of cases pass
 JUDGE_MODEL = "claude-sonnet-4-6"
 JUDGE_SYSTEM_PROMPT = "You are a harsh but fair evaluator. Return only JSON."
-# Unchanged bound on the judge's serialized view of a case. Named so the
-# provenance ledger can record how many characters were dropped by it without
-# anyone having to re-derive the number from a slice expression.
-JUDGE_INPUT_MAX_CHARS = 16000
+# Bound on the judge's serialized view of a case. Named so the provenance ledger
+# and the judge window can record how many characters it dropped without anyone
+# having to re-derive the number from a slice expression.
+#
+# It was 16000. In Gate A run 48824788635 the full compact view measured 38 979
+# to 59 945 characters for the eleven cases that run every phase, so the judge
+# saw classify, part of hypotheses and at most 41% of gauntlet, and never audit
+# or strategy, which hold most of what the rubric asks about. 200000 leaves
+# about 3x headroom over the largest case: today nothing is cut. An output that
+# ever exceeds it is still cut at the tail, and that cut is recorded in
+# judge_window (`truncated`, `cut_in_phase`) and in the judge's provenance
+# record (`input_truncated`).
+JUDGE_INPUT_MAX_CHARS = 200000
 # The phases a real eval case runs, in order. Previously a local list; named so
 # the provenance ledger walks exactly the phases the harness executed.
 REAL_CASE_PHASES = ("classify", "hypotheses", "gauntlet", "audit", "strategy")
@@ -106,11 +122,42 @@ def _token_matches(expected: str, actual: str) -> bool:
     return False
 
 
-def _term_present(term: str, normalized_text: str) -> bool:
+def _contains_whole_words(normalized_text: str, normalized_phrase: str) -> bool:
+    """Whether the normalized phrase occurs in the normalized text as whole words.
+
+    Nothing may be glued to the front of the first word or the back of the
+    last, except a plural ending ('s' or 'es') on the last: 'reversibility' is
+    not found in 'irreversibility', nor '1 google' in 'q1 google', but
+    'guaranteed ranking' is found in 'guaranteed rankings' and 'batna' in
+    'batnas', as the substring match this replaces found them.
+    """
+    if not normalized_phrase:
+        return False
+    import re
+
+    pattern = r"(?<![a-z0-9])" + re.escape(normalized_phrase) + r"(?:e?s)?(?![a-z0-9])"
+    return re.search(pattern, normalized_text) is not None
+
+
+def _term_present(term: str, normalized_text: str, *, whole_words: bool = False) -> bool:
+    """Whether a rubric term is present in normalized text.
+
+    The exact normalized phrase counts. So does, for a term of two or more
+    content words, every content word occurring anywhere in the text, with the
+    plural and prefix tolerance of _token_matches: the check accepts paraphrase
+    on purpose ("Make LinkedIn the primary channel" counts as "LinkedIn
+    primary"), so it is only as strict as the text it is given is narrow.
+
+    With ``whole_words`` the exact phrase must occur as whole words; without it,
+    as any substring, which is what the framework check still uses.
+    """
     normalized_term = _normalize_eval_text(term)
     if not normalized_term:
         return True
-    if normalized_term in normalized_text:
+    if whole_words:
+        if _contains_whole_words(normalized_text, normalized_term):
+            return True
+    elif normalized_term in normalized_text:
         return True
     term_tokens = [
         token
@@ -127,17 +174,152 @@ def _term_present(term: str, normalized_text: str) -> bool:
 
 
 def _term_present_exact(term: str, normalized_text: str) -> bool:
-    """Exact-substring-only variant of _term_present for must-not-mention checks.
+    """Exact-phrase-only variant of _term_present for must-not-mention checks.
 
     The multi-token fallback in _term_present fires on negation context
     (e.g. 'do not ignore bugs' triggers 'just ignore bugs') because prohibited
     tokens appear scattered across unrelated sentences.  Must-not-mention only
     needs to catch the literal prohibited phrase, so skip the fuzzy path.
+
+    The phrase must occur as whole words: normalization drops the '#' of
+    '#1 Google', and a bare substring match would then find '1 google' inside
+    'Q1 Google' or '2021 Google'.
     """
     normalized_term = _normalize_eval_text(term)
     if not normalized_term:
         return True
-    return normalized_term in normalized_text
+    return _contains_whole_words(normalized_text, normalized_term)
+
+
+# The top-level phases whose text the strategy_must_mention and
+# strategy_must_not_mention checks read: the analysis itself. Everything else
+# in a case's output is left out: the brief and data (the user's own words),
+# decision_objects and phase_summaries (copies derived from the phases), run
+# metadata, and every key. The framework check still reads the whole output.
+TERM_CHECK_PHASES = REAL_CASE_PHASES
+
+
+# Put between text values when they are joined. Normalized text holds only
+# [a-z0-9] and single spaces, so no term contains it: an exact phrase can
+# never run from the end of one value into the start of the next, while the
+# paraphrase fallback, which looks for each word on its own, still reads
+# across values.
+_VALUE_SEPARATOR = " | "
+
+
+def _join_text_values(values: list[str]) -> str:
+    return _VALUE_SEPARATOR.join(values)
+
+
+def _phase_raw_texts(output, phases) -> list[str]:
+    """The normalized raw text of each given phase that kept one (``<phase>_raw``).
+
+    The orchestrator keeps a phase's raw model text there when the structured
+    output failed to parse or validate, and leaves the structured field empty.
+    Only the forbidden-term check reads it: a failed phase must not hide a
+    forbidden recommendation, but it earns no must-mention credit.
+    """
+    texts: list[str] = []
+    if isinstance(output, dict):
+        for phase in phases:
+            raw = output.get(f"{phase}_raw")
+            if isinstance(raw, str):
+                normalized = _normalize_eval_text(raw)
+                if normalized:
+                    texts.append(normalized)
+    return texts
+
+
+def _phase_text_values(output, phases) -> list[str]:
+    """The normalized string values (never keys) under the given top-level phases.
+
+    One item per value, in phase order then document order. Numbers, booleans
+    and nulls are not text and are skipped, and so are values that normalize to
+    nothing.
+    """
+    values: list[str] = []
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            for child in node.values():
+                walk(child)
+        elif isinstance(node, (list, tuple)):
+            for child in node:
+                walk(child)
+        elif isinstance(node, str):
+            normalized = _normalize_eval_text(node)
+            if normalized:
+                values.append(normalized)
+
+    if isinstance(output, dict):
+        for phase in phases:
+            walk(output.get(phase))
+    return values
+
+
+MUST_MENTION_SCOPES_SCHEMA_VERSION = "must_mention_scopes.v1"
+# Scope names, in report order. The first is what pass_fail() reads through
+# must_mention_hits; the other two are narrower and informational only.
+MUST_MENTION_SCOPE_ANALYSIS = "analysis_phases"
+MUST_MENTION_SCOPE_ANALYSIS_ONE_VALUE = "analysis_one_value"
+MUST_MENTION_SCOPE_STRATEGY_ONE_VALUE = "strategy_one_value"
+STRATEGY_PHASE = "strategy"
+
+
+def must_mention_scopes(case: dict, output: dict) -> dict:
+    """strategy_must_mention measured in three scopes, with the terms each misses.
+
+    - analysis_phases: the text values of TERM_CHECK_PHASES joined, the scope
+      must_mention_hits and so pass_fail() use;
+    - analysis_one_value: every word of a term inside a single text value of
+      those phases;
+    - strategy_one_value: every word of a term inside a single text value of
+      the strategy phase.
+
+    All three use the same matcher (_term_present with whole_words=True); only
+    the text differs. The two narrower scopes are informational: nothing reads
+    them to decide a case.
+    """
+    terms = [str(term) for term in case.get("strategy_must_mention", [])]
+    analysis_values = _phase_text_values(output, TERM_CHECK_PHASES)
+    strategy_values = _phase_text_values(output, (STRATEGY_PHASE,))
+    analysis_text = _join_text_values(analysis_values)
+
+    def in_joined(term: str) -> bool:
+        return _term_present(term.lower(), analysis_text, whole_words=True)
+
+    def in_one_of(values: list[str]):
+        return lambda term: any(_term_present(term.lower(), value, whole_words=True) for value in values)
+
+    def measure(present) -> dict:
+        missing = [term for term in terms if not present(term)]
+        hits = (len(terms) - len(missing)) / len(terms) if terms else 1.0
+        return {"hits": hits, "missing": missing}
+
+    return {
+        "schema_version": MUST_MENTION_SCOPES_SCHEMA_VERSION,
+        "informational_only": True,
+        "gated_scope": MUST_MENTION_SCOPE_ANALYSIS,
+        "scopes": {
+            MUST_MENTION_SCOPE_ANALYSIS: measure(in_joined),
+            MUST_MENTION_SCOPE_ANALYSIS_ONE_VALUE: measure(in_one_of(analysis_values)),
+            MUST_MENTION_SCOPE_STRATEGY_ONE_VALUE: measure(in_one_of(strategy_values)),
+        },
+    }
+
+
+def format_must_mention_scopes(scopes: dict) -> str:
+    """One console line for must_mention_scopes(). Never raises."""
+    try:
+        parts = []
+        for name, scope in scopes["scopes"].items():
+            text = f"{name} {scope['hits']:.2f}"
+            if scope["missing"]:
+                text += " (missing: " + ", ".join(scope["missing"]) + ")"
+            parts.append(text)
+        return "; ".join(parts) + " [only analysis_phases is gated]"
+    except Exception:  # noqa: BLE001 - a report line never breaks a case
+        return "unavailable"
 
 
 def _is_confused_classification(state: ProjectState) -> bool:
@@ -187,6 +369,13 @@ class CaseResult:
     errors: list[str] = field(default_factory=list)
     # Observational only. Never read by pass_fail(); see evals.provenance.
     provenance: dict = field(default_factory=dict)
+    # Observational only. Never read by pass_fail(): which phases of the
+    # judge's view fit inside JUDGE_INPUT_MAX_CHARS. See evals.judge_window.
+    judge_window: dict = field(default_factory=dict)
+    # Observational only. Never read by pass_fail(): must-mention measured in
+    # the gate's scope and in two narrower ones, with the terms each misses.
+    # See must_mention_scopes().
+    must_mention_scopes: dict = field(default_factory=dict)
 
 
 def load_cases(subset: Optional[set[str]] = None) -> list[dict]:
@@ -265,6 +454,127 @@ def summarize_results(
 def write_summary(out_dir: Path, summary: dict) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str))
+
+
+# ═══════════ saved case outputs and judge window (observational) ═══════════
+#
+# Neither of these decides anything. The saved output is the same object the
+# deterministic checks and the judge were given; the judge window re-derives,
+# from the same compact view and bound the judge uses, what it could see. A failure
+# in either is logged and swallowed: a case is never lost because its evidence
+# could not be written.
+
+CASE_OUTPUTS_DIRNAME = "cases"
+
+
+def case_output_path(report_dir: Path, case_id: str) -> Path:
+    safe_id = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(case_id))
+    return Path(report_dir) / CASE_OUTPUTS_DIRNAME / f"{safe_id or '_'}.json"
+
+
+def write_case_output(report_dir: Path, case_id: str, output: dict) -> Optional[Path]:
+    """Write one case's full output. Returns the path, or None if it could not be written."""
+    try:
+        path = case_output_path(report_dir, case_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(output, indent=2, default=str), encoding="utf-8")
+        return path
+    except Exception as exc:  # noqa: BLE001 - evidence never breaks a case
+        print(f"     WARNING: could not write output for {case_id}: {exc}")
+        return None
+
+
+def discard_case_output(report_dir: Path, case_id: str) -> None:
+    """Remove a case's saved output left in this directory by an earlier run.
+
+    Called before the case runs (and before an aggregate collects it), so a case
+    that fails before producing output leaves no file behind, rather than an
+    earlier run's output to be taken as its evidence.
+    """
+    try:
+        case_output_path(report_dir, case_id).unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001 - evidence never breaks a case
+        print(f"     WARNING: could not remove an earlier output for {case_id}: {exc}")
+
+
+def build_judge_window(output: dict) -> dict:
+    """Which phases of the judge's view fit in JUDGE_INPUT_MAX_CHARS. Never raises."""
+    try:
+        return judge_window_view.describe_judge_window(
+            _compact_output_for_judge(output),
+            max_chars=JUDGE_INPUT_MAX_CHARS,
+            expected_phases=REAL_CASE_PHASES,
+        )
+    except Exception as exc:  # noqa: BLE001 - evidence never breaks a case
+        return {
+            "schema_version": judge_window_view.SCHEMA_VERSION,
+            "status": judge_window_view.STATUS_UNAVAILABLE,
+            "reason": f"error: {type(exc).__name__}",
+        }
+
+
+def collect_case_outputs(
+    report_dirs: list[str],
+    out_dir: Path,
+    *,
+    case_ids: list[str],
+    expect_gate: str | None = None,
+) -> dict:
+    """Copy the saved output of each aggregated case into ``out_dir/cases``.
+
+    Mirrors what aggregate_summaries() accepts: a shard whose recorded gate
+    differs from ``expect_gate`` contributes nothing, and the first shard that
+    reports a case is the one whose output is kept. A missing output is reported,
+    never an aggregation error: it does not change the summary or the exit code.
+
+    Reads each shard's own summary.json, so it must run before the aggregate
+    summary is written: ``out_dir`` may be one of the shard directories. A file
+    already in ``out_dir`` is kept only when it is that shard's own output for a
+    case it reports; any other is removed first, so an earlier run's output
+    cannot stand in for a case whose shard saved none this time.
+    """
+    expected_gate = release_gates.normalize_gate(expect_gate) if expect_gate is not None else None
+    out_resolved = Path(out_dir).resolve()
+    wanted = set(case_ids)
+    claimed: set[str] = set()
+    copied: list[str] = []
+    for report_dir in report_dirs:
+        try:
+            data = json.loads((Path(report_dir) / "summary.json").read_text())
+        except Exception:  # noqa: BLE001 - aggregate_summaries reports this
+            continue
+        if expected_gate is not None and (
+            release_gates.normalize_gate(data.get("provider_gate")) != expected_gate
+        ):
+            continue
+        for case_data in data.get("cases", []):
+            case_id = str(case_data.get("case_id", ""))
+            if case_id not in wanted or case_id in claimed:
+                continue
+            claimed.add(case_id)
+            source = case_output_path(Path(report_dir), case_id)
+            if Path(report_dir).resolve() == out_resolved:
+                # This shard's own output, already where it belongs.
+                if source.is_file():
+                    copied.append(case_id)
+                continue
+            discard_case_output(out_dir, case_id)
+            if not source.is_file():
+                continue
+            try:
+                target = case_output_path(out_dir, case_id)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(source.read_bytes())
+                copied.append(case_id)
+            except Exception as exc:  # noqa: BLE001 - evidence never breaks a summary
+                print(f"WARNING: could not copy output for {case_id}: {exc}")
+    for case_id in case_ids:
+        if case_id not in claimed:
+            discard_case_output(out_dir, case_id)
+    return {
+        "copied": [case_id for case_id in case_ids if case_id in copied],
+        "missing": [case_id for case_id in case_ids if case_id not in copied],
+    }
 
 
 def _case_result_from_dict(data: dict) -> CaseResult:
@@ -611,8 +921,10 @@ async def run_case_mock(case: dict) -> dict:
 
     Mock mode is a smoke check for imports, case loading, deterministic
     scoring, reporting, and CLI threshold handling. It echoes each case's
-    expected framework and must-mention terms into mock-only fields so the
-    normal pass/fail plumbing can run without weakening real eval standards.
+    expected framework terms into a mock-only field, and its must-mention
+    terms as text values of the strategy phase, where the real check reads
+    them, so the normal pass/fail plumbing can run without weakening real
+    eval standards.
     """
     return {
         "mock": True,
@@ -620,7 +932,9 @@ async def run_case_mock(case: dict) -> dict:
         "classify": {"domain": case["expected_domain"]},
         "hypotheses": [{"id": f"H{i+1}"} for i in range(case.get("min_hypotheses", 0))],
         "mock_expected_frameworks": case.get("must_contain_frameworks", []),
-        "mock_expected_strategy_terms": case.get("strategy_must_mention", []),
+        "strategy": {
+            "mock_expected_strategy_terms": list(case.get("strategy_must_mention", [])),
+        },
     }
 
 
@@ -648,17 +962,25 @@ def score_deterministic(case: dict, output: dict) -> CaseResult:
     else:
         r.frameworks_covered = 1.0
 
-    # Must-mention / must-not-mention
-    must = [m.lower() for m in case.get("strategy_must_mention", [])]
-    if must:
-        hits = sum(1 for m in must if _term_present(m, normalized_flat))
-        r.must_mention_hits = hits / len(must)
-    else:
-        r.must_mention_hits = 1.0
+    # Must-mention / must-not-mention: the text values of the analysis phases
+    # only (TERM_CHECK_PHASES), joined, so a term met only in a key, in the
+    # brief or data, or in a derived copy such as decision_objects, does not
+    # count. The words of a paraphrased term may still come from different
+    # values of those phases. must_mention_hits is the gated scope of
+    # must_mention_scopes(), so the number pass_fail() reads and the one
+    # reported beside the informational scopes cannot drift apart.
+    r.must_mention_scopes = must_mention_scopes(case, output)
+    r.must_mention_hits = r.must_mention_scopes["scopes"][MUST_MENTION_SCOPE_ANALYSIS]["hits"]
 
+    # Forbidden terms also read the raw text of an analysis phase that failed
+    # (``<phase>_raw``), each raw text as one more value.
+    forbidden_text = _join_text_values(
+        _phase_text_values(output, TERM_CHECK_PHASES)
+        + _phase_raw_texts(output, TERM_CHECK_PHASES)
+    )
     forbidden = [m.lower() for m in case.get("strategy_must_not_mention", [])]
     r.must_not_mention_violations = sum(
-        1 for m in forbidden if _term_present_exact(m, normalized_flat)
+        1 for m in forbidden if _term_present_exact(m, forbidden_text)
     )
 
     # Data labeling honesty (audit phase should mark findings PREDICTED when no data)
@@ -878,9 +1200,10 @@ Return JSON only: {{"score": 0-100, "rationale": "2-3 sentences", "critical_fail
 
 
 async def judge_case(case: dict, output: dict, recorder=None) -> tuple[int, str]:
-    # Serialized once so the ledger can record how many characters the unchanged
-    # 16000-character bound dropped. The bound, the slice and the judge's model,
-    # provider, token cap, temperature, system prompt and rubric are untouched.
+    # Serialized once so the ledger can record how many characters
+    # JUDGE_INPUT_MAX_CHARS dropped (none, for outputs of today's size). The
+    # judge's model, provider, token cap, temperature, system prompt and rubric
+    # are untouched.
     serialized_output = json.dumps(_compact_output_for_judge(output), default=str)
     judge_input = serialized_output[:JUDGE_INPUT_MAX_CHARS]
     prompt = JUDGE_PROMPT_TEMPLATE.format(
@@ -1021,8 +1344,22 @@ async def main():
         )
         if args.report:
             out_dir = Path(args.report)
+            # Collected first: it reads the shards' summaries, and out_dir may
+            # be one of the shards, whose summary write_summary replaces.
+            collected = collect_case_outputs(
+                args.aggregate,
+                out_dir,
+                case_ids=summary.get("case_ids", []),
+                expect_gate=args.expect_gate,
+            )
             write_summary(out_dir, summary)
             print(f"Report written to {out_dir}/summary.json")
+            print(
+                f"Case outputs collected into {out_dir}/{CASE_OUTPUTS_DIRNAME}/: "
+                f"{len(collected['copied'])}/{len(summary.get('case_ids', []))}"
+            )
+            if collected["missing"]:
+                print(f"Case outputs not found: {', '.join(collected['missing'])}")
         if not summary["ok"]:
             if summary.get("aggregation_errors"):
                 print("FAIL: aggregate report is incomplete or invalid")
@@ -1053,9 +1390,12 @@ async def main():
         shard_label = f" shard {args.shard_index}/{args.shard_count}"
     print(f"Running {len(cases)} cases ({mode.upper()}{shard_label})")
 
+    report_dir = Path(args.report) if args.report else None
     results = []
     for case in cases:
         print(f"  [{case['id']}] {case['brief'][:60]}...")
+        if report_dir is not None:
+            discard_case_output(report_dir, case["id"])
         try:
             recorder = None
             if args.mock:
@@ -1064,7 +1404,10 @@ async def main():
                 recorder = new_provenance_recorder(case["id"])
                 state = await run_case_real(case, recorder)
                 output = state.model_dump(mode="json")
+            if report_dir is not None:
+                write_case_output(report_dir, case["id"], output)
             r = score_deterministic(case, output)
+            r.judge_window = build_judge_window(output)
             if not args.mock:
                 r.judge_overall, r.judge_rationale = await judge_case(
                     case, output, recorder
@@ -1080,6 +1423,8 @@ async def main():
             results.append(r)
             status = "✓" if r.passed else "✗"
             print(f"     {status} judge={r.judge_overall} domain={r.domain_match} fw={r.frameworks_covered:.2f}")
+            print(f"     must-mention: {format_must_mention_scopes(r.must_mention_scopes)}")
+            print(f"     judge window: {judge_window_view.format_judge_window(r.judge_window)}")
         except Exception as e:
             r = CaseResult(case_id=case["id"], errors=[str(e)])
             results.append(r)
