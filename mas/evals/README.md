@@ -114,6 +114,102 @@ Only the classify model is swapped (`haiku` = `claude-haiku-4-5-20251001`,
 Runs answered by a fallback model or by the response cache are recorded but
 excluded from the accuracy.
 
+### Rejudge saved outputs offline (`rejudge`): analysis, not part of Gate A
+
+`evals/rejudge.py` reruns only a judge on a report directory's saved outputs
+(`summary.json` and `cases/*.json`, e.g. a downloaded
+`eval-report-gate-a-anthropic-primary` artifact). It is an analysis tool for
+studying a different judge; Gate A does not use it, and `run_evals.py` keeps its
+holistic 0–100 judge, prompt, `max_tokens` 1000 and `summary.json` unchanged.
+No phase of the workflow runs, so the deterministic checks are those of the
+original run; they are recomputed and any difference is reported. Before
+anything else it checks that every output rebuilds a judge input of the length
+the original run recorded, and refuses otherwise.
+
+```bash
+python -m evals.rejudge --report path/to/report                      # estimate only
+python -m evals.rejudge --report path/to/report --design current     # estimate only
+python -m evals.rejudge --report path/to/report --spend --max-usd 15 # billable
+python -m evals.rejudge --report path/to/report \
+    --rescore evals/out/rejudge/RUN1                                 # offline, free
+```
+
+By default it calls no provider: it prints the typical and worst-case cost and
+exits. `--spend` requires `--max-usd` and is refused when the worst case (every
+gateway candidate, gateway retry and SDK retry, each at that model's
+`max_tokens`) exceeds it. A case whose provider-observed model
+(`effective_model`) is not `JUDGE_MODEL`, or whose call used a fallback, is
+recorded as `invalid_model` and not scored; each case's `outcome` separates
+provider errors, parse errors and responses cut at `max_tokens` from scores.
+Results go to a new directory (default `evals/out/rejudge/<UTC time>`, never
+inside the report): `summary.json` (per case: the original score, the new judge
+record with its raw response, the recomputed deterministic checks and
+`prompt_sha256`, the hash of the prompt sent), `table.md` and, for `--design a`,
+`met_by_judge.md`, every requirement met on the judge's word, with its passages,
+for a person to review. `--rescore DIR [DIR ...]` scores the raw responses saved
+by earlier `--design a` runs again under the current rules, calling nothing,
+only for cases whose saved `prompt_sha256` equals the prompt the current rules
+build; the others are listed with the cost of judging them again.
+
+**`--design current`** sends exactly what `run_evals.judge_case()` sends (a test
+compares the two calls): a control for run-to-run noise on the same outputs.
+
+**`--design a`** (default) is the per-requirement judge of
+`evals/judge_verdicts.py`, with its own prompt, `max_tokens` (2000) and score:
+
+- For every requirement of the case (each `must_contain_frameworks` entry, each
+  `strategy_must_mention` and each `strategy_must_not_mention` term, ids `fw1`,
+  `mm1`, `mnm1`...) the judge returns `present` or `absent` and, for `present`,
+  `quotes`: 1 to 3 passages, each copied from inside a single text value. It
+  rates grounding, concreteness, data-labeling honesty and coherence from 1 to
+  5 on described levels. Forbidden terms are judged by meaning.
+- A `strategy_must_mention` term whose exact normalized phrase occurs as whole
+  words in the strategy's text values is met by code (`origin: "literal"`) and
+  not asked.
+- Code checks every passage against the text the judge received. A requirement
+  is met only if every passage lies inside one text value, every passage of a
+  strategy requirement lies inside `strategy`, and the passages together hold
+  at least 8 words beyond the requirement's name (`QUOTE_MIN_OWN_WORDS`).
+  Otherwise it is `unverified` or `wrong_section`, with the passage and the
+  reason recorded.
+- `Q = (mean of the four ratings − 1) / 4 × 100`; `C = met / (frameworks +
+  must-mention)`, 1.0 when the case has none; `judge_overall = round(0.4 × Q +
+  0.6 × 100 × C)`, capped at 60 when the domain does not match and at 40 when a
+  forbidden term is recommended. The weights and caps are provisional.
+  `critical_failures` are recorded but do not change the score. "Passed"
+  applies Gate A's `pass_fail` to this score, as a counterfactual.
+- The code checks that a passage exists in what the judge received, not that it
+  proves the requirement. In one rejudge, G03 had Prospect Theory met with the
+  quote "framework_source: STEELMAN (strongest version of wedge thesis requires
+  expansion proof), FMEA RPN=315, Audit Finding #2": present in the output, and
+  naming only other frameworks.
+
+**Known form failures** seen when rejudging the outputs of Gate A run
+48844214053 (artifact 16556928100), where the score reflected how the judge
+quoted rather than the output:
+
+- *Key names copied into quotes.* Asked for one quote, the judge often copied
+  JSON keys with the values around them (G08: `Silent payment decline with no
+  user-facing error message", "s": 9, "o": 7, "d": 8, "rpn": `) or, asked for
+  10–25 words, joined passages from separate fields with "—"; such a quote is
+  not found inside any single value.
+- *Broken JSON from quotes with quotes in them.* Asked for a list of passages,
+  in G04 and G08 the judge copied serialized JSON into the list
+  (`"Silent payment decline with no user-facing error message", "s": 9, "o": 7,
+  "d": 8, "rpn": 504"`), leaving its own response invalid JSON: a parse error,
+  scored 0. G08 also gave four passages where three are allowed. Both runs with
+  the same prompt reproduced this byte for byte.
+- *Nearly verbatim passages.* A few words dropped or changed (G02: "Prospect
+  Theory (#15), FMEA ..." for "Prospect Theory (#15: avoid compounding losses),
+  FMEA ...") leave the passage unverified.
+
+**Criterion for promoting it to a gate**, to be decided by the owner on new
+outputs (a new Gate A run, not the outputs it was tuned on): two runs with the
+identical prompt agree on pass/fail in every case, and no failing case fails
+only because of how the judge quoted (a parse error from its own JSON, or a
+passage that exists in the output literally or with minimal changes). Until
+then its weights, caps and the 65 bar are not set for it.
+
 ### Classify holdout cases (`classify_holdout_cases.jsonl`)
 
 Eight classify-only control cases (K01–K08), separate from the golden set. They
