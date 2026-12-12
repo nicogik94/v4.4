@@ -3261,6 +3261,8 @@ def _append_markdownish_report(blocks: list[dict], report: str) -> None:
         if not line:
             flush_bullets()
             continue
+        if _is_markdown_comment_line(line):
+            continue
         if line.startswith("### "):
             flush_bullets()
             blocks.append({"type": "heading", "text": line[4:].strip(), "level": 3})
@@ -4280,6 +4282,16 @@ def _export_markdown_pdf_bytes(markdown: str, *, title: str, client_visible: boo
     return buf.getvalue()
 
 
+# A line that is only an HTML comment is invisible in rendered Markdown (the
+# report's generated-section markers are such lines), so DOCX and PDF must not
+# print it either.
+_MARKDOWN_COMMENT_LINE_RX = re.compile(r"^<!--.*-->$")
+
+
+def _is_markdown_comment_line(line: str) -> bool:
+    return bool(_MARKDOWN_COMMENT_LINE_RX.match(line))
+
+
 def _markdown_to_blocks(markdown: str) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
     lines = (markdown or "").splitlines()
@@ -4300,6 +4312,9 @@ def _markdown_to_blocks(markdown: str) -> list[dict[str, Any]]:
         line = _normalize_markdown_line(lines[idx]).strip()
         if not line:
             flush_lists()
+            idx += 1
+            continue
+        if _is_markdown_comment_line(line):
             idx += 1
             continue
         table = _consume_table(lines, idx)

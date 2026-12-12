@@ -257,6 +257,40 @@ class TestReportEditEndpointKeepsOperatorContent(unittest.IsolatedAsyncioTestCas
         self.assertEqual(state.report.count(di.SURFACED_SECTION_MARKER), 1)
 
 
+class TestSectionMarkersAreNotPrinted(unittest.TestCase):
+    """Review finding: DOCX and PDF exports printed the HTML comment markers
+    that delimit the generated section as literal paragraphs."""
+
+    def _exports(self) -> dict[str, str]:
+        from io import BytesIO
+
+        from docx import Document
+        from pypdf import PdfReader
+
+        from exporters import export_project_docx_bytes, export_project_profile_bytes
+
+        def docx_text(payload: bytes) -> str:
+            return "\n".join(p.text for p in Document(BytesIO(payload)).paragraphs)
+
+        def pdf_text(payload: bytes) -> str:
+            return "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(payload)).pages)
+
+        state = _state()
+        di.apply_decision_integrity(state)
+        return {
+            "report.docx": docx_text(export_project_profile_bytes(state, "report", "docx")[0]),
+            "report.pdf": pdf_text(export_project_profile_bytes(state, "report", "pdf")[0]),
+            "project.docx": docx_text(export_project_docx_bytes(state)),
+        }
+
+    def test_exports_show_the_findings_but_not_the_markers(self):
+        for name, text in self._exports().items():
+            with self.subTest(export=name):
+                self.assertIn("Deterministic integrity findings", text)
+                self.assertNotIn("<!--", text)
+                self.assertNotIn("deterministic-integrity-findings", text)
+
+
 class TestSQIReachesDownstreamPrompts(unittest.TestCase):
     """The structural root cause: SQI reached no downstream prompt at all."""
 
