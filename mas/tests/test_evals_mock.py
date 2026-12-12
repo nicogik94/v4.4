@@ -1155,6 +1155,108 @@ def test_must_not_mention_counts_in_any_analysis_phase_not_only_strategy():
     assert score_deterministic(case, output).must_not_mention_violations == 1
 
 
+def _scope(result, name):
+    return result.must_mention_scopes["scopes"][name]
+
+
+def test_must_mention_scopes_report_terms_missing_from_narrower_scopes():
+    case = _term_case(must=["LinkedIn primary", "stakeholder mapping", "reversibility"])
+    output = _term_output("Make LinkedIn the lead channel.")
+    output["strategy"]["risk_if_ignored"] = "The primary referral node goes cold."
+    output["audit"] = {"data_based": False, "finding": "Run stakeholder mapping first."}
+    output["gauntlet"] = {"note": "Reversibility matters."}
+
+    result = score_deterministic(case, output)
+
+    # Gated scope: all three terms, words may come from different values.
+    assert _scope(result, "analysis_phases") == {"hits": 1.0, "missing": []}
+    assert result.must_mention_hits == 1.0
+    # "LinkedIn" and "primary" are in two different strategy values.
+    assert _scope(result, "analysis_one_value") == {
+        "hits": pytest.approx(2 / 3),
+        "missing": ["LinkedIn primary"],
+    }
+    # Only strategy, one value at a time: nothing.
+    assert _scope(result, "strategy_one_value") == {
+        "hits": 0.0,
+        "missing": ["LinkedIn primary", "stakeholder mapping", "reversibility"],
+    }
+    assert result.must_mention_scopes["informational_only"] is True
+    assert result.must_mention_scopes["gated_scope"] == "analysis_phases"
+
+
+def test_must_mention_scopes_count_a_paraphrase_inside_one_strategy_value():
+    case = _term_case(must=["LinkedIn primary"])
+    result = score_deterministic(case, _term_output("Make LinkedIn the primary channel."))
+
+    for name in ("analysis_phases", "analysis_one_value", "strategy_one_value"):
+        assert _scope(result, name) == {"hits": 1.0, "missing": []}, name
+
+
+def test_must_mention_scopes_with_no_terms_are_full():
+    result = score_deterministic(_term_case(), _term_output("anything"))
+
+    for name in ("analysis_phases", "analysis_one_value", "strategy_one_value"):
+        assert _scope(result, name) == {"hits": 1.0, "missing": []}, name
+
+
+def test_pass_fail_ignores_the_informational_must_mention_scopes():
+    case = _term_case(must=["LinkedIn primary"])
+    output = _term_output("Make LinkedIn the lead channel.")
+    output["audit"] = {"data_based": False, "note": "Keep it primary."}
+    result = score_deterministic(case, output)
+    result.judge_overall = 70
+
+    assert _scope(result, "strategy_one_value")["hits"] == 0.0
+    assert _scope(result, "analysis_one_value")["hits"] == 0.0
+    assert result.must_mention_hits == 1.0
+    assert pass_fail(result)
+
+
+def test_must_mention_scopes_reach_summary_and_survive_aggregation(tmp_path):
+    cases = load_cases()
+    results_by_id = {}
+    for case in cases:
+        output, result = _mock_score(case)
+        results_by_id[case["id"]] = result
+
+    monolithic = summarize_results(
+        list(results_by_id.values()),
+        threshold=0.75,
+        mode="mock",
+        case_ids=[case["id"] for case in cases],
+    )
+    aggregate = aggregate_summaries(
+        _write_sharded_summaries(tmp_path, results_by_id),
+        threshold=0.75,
+    )
+
+    for summary in (monolithic, aggregate):
+        for row in summary["cases"]:
+            scopes = row["must_mention_scopes"]
+            assert scopes["schema_version"] == "must_mention_scopes.v1"
+            assert set(scopes["scopes"]) == {
+                "analysis_phases",
+                "analysis_one_value",
+                "strategy_one_value",
+            }
+            assert scopes["scopes"]["analysis_phases"]["hits"] == row["must_mention_hits"]
+
+
+def test_must_mention_scopes_console_line_lists_missing_terms():
+    case = _term_case(must=["LinkedIn primary", "reversibility"])
+    output = _term_output("Make LinkedIn the lead channel.")
+    output["audit"] = {"data_based": False, "note": "Keep it primary; reversibility first."}
+    result = score_deterministic(case, output)
+
+    line = eval_runner.format_must_mention_scopes(result.must_mention_scopes)
+
+    assert line.startswith("analysis_phases 1.00; analysis_one_value 0.50 (missing: LinkedIn primary); ")
+    assert "strategy_one_value 0.00 (missing: LinkedIn primary, reversibility)" in line
+    assert line.endswith("[only analysis_phases is gated]")
+    assert eval_runner.format_must_mention_scopes({}) == "unavailable"
+
+
 def test_real_eval_runner_halts_after_confused_classification(monkeypatch):
     calls = []
 

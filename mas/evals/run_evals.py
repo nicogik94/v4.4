@@ -219,6 +219,71 @@ def _phase_text_values(output, phases) -> list[str]:
     return values
 
 
+MUST_MENTION_SCOPES_SCHEMA_VERSION = "must_mention_scopes.v1"
+# Scope names, in report order. The first is what pass_fail() reads through
+# must_mention_hits; the other two are narrower and informational only.
+MUST_MENTION_SCOPE_ANALYSIS = "analysis_phases"
+MUST_MENTION_SCOPE_ANALYSIS_ONE_VALUE = "analysis_one_value"
+MUST_MENTION_SCOPE_STRATEGY_ONE_VALUE = "strategy_one_value"
+STRATEGY_PHASE = "strategy"
+
+
+def must_mention_scopes(case: dict, output: dict) -> dict:
+    """strategy_must_mention measured in three scopes, with the terms each misses.
+
+    - analysis_phases: the text values of TERM_CHECK_PHASES joined, the scope
+      must_mention_hits and so pass_fail() use;
+    - analysis_one_value: every word of a term inside a single text value of
+      those phases;
+    - strategy_one_value: every word of a term inside a single text value of
+      the strategy phase.
+
+    All three use the same matcher (_term_present with whole_words=True); only
+    the text differs. The two narrower scopes are informational: nothing reads
+    them to decide a case.
+    """
+    terms = [str(term) for term in case.get("strategy_must_mention", [])]
+    analysis_values = _phase_text_values(output, TERM_CHECK_PHASES)
+    strategy_values = _phase_text_values(output, (STRATEGY_PHASE,))
+    analysis_text = " ".join(analysis_values)
+
+    def in_joined(term: str) -> bool:
+        return _term_present(term.lower(), analysis_text, whole_words=True)
+
+    def in_one_of(values: list[str]):
+        return lambda term: any(_term_present(term.lower(), value, whole_words=True) for value in values)
+
+    def measure(present) -> dict:
+        missing = [term for term in terms if not present(term)]
+        hits = (len(terms) - len(missing)) / len(terms) if terms else 1.0
+        return {"hits": hits, "missing": missing}
+
+    return {
+        "schema_version": MUST_MENTION_SCOPES_SCHEMA_VERSION,
+        "informational_only": True,
+        "gated_scope": MUST_MENTION_SCOPE_ANALYSIS,
+        "scopes": {
+            MUST_MENTION_SCOPE_ANALYSIS: measure(in_joined),
+            MUST_MENTION_SCOPE_ANALYSIS_ONE_VALUE: measure(in_one_of(analysis_values)),
+            MUST_MENTION_SCOPE_STRATEGY_ONE_VALUE: measure(in_one_of(strategy_values)),
+        },
+    }
+
+
+def format_must_mention_scopes(scopes: dict) -> str:
+    """One console line for must_mention_scopes(). Never raises."""
+    try:
+        parts = []
+        for name, scope in scopes["scopes"].items():
+            text = f"{name} {scope['hits']:.2f}"
+            if scope["missing"]:
+                text += " (missing: " + ", ".join(scope["missing"]) + ")"
+            parts.append(text)
+        return "; ".join(parts) + " [only analysis_phases is gated]"
+    except Exception:  # noqa: BLE001 - a report line never breaks a case
+        return "unavailable"
+
+
 def _is_confused_classification(state: ProjectState) -> bool:
     classify = getattr(state, "classify", None)
     return _normalize_eval_text(getattr(classify, "domain", "")) == "confused"
@@ -269,6 +334,10 @@ class CaseResult:
     # Observational only. Never read by pass_fail(): which phases of the
     # judge's view fit inside JUDGE_INPUT_MAX_CHARS. See evals.judge_window.
     judge_window: dict = field(default_factory=dict)
+    # Observational only. Never read by pass_fail(): must-mention measured in
+    # the gate's scope and in two narrower ones, with the terms each misses.
+    # See must_mention_scopes().
+    must_mention_scopes: dict = field(default_factory=dict)
 
 
 def load_cases(subset: Optional[set[str]] = None) -> list[dict]:
@@ -859,15 +928,13 @@ def score_deterministic(case: dict, output: dict) -> CaseResult:
     # only (TERM_CHECK_PHASES), joined, so a term met only in a key, in the
     # brief or data, or in a derived copy such as decision_objects, does not
     # count. The words of a paraphrased term may still come from different
-    # values of those phases.
-    analysis_text = " ".join(_phase_text_values(output, TERM_CHECK_PHASES))
-    must = [m.lower() for m in case.get("strategy_must_mention", [])]
-    if must:
-        hits = sum(1 for m in must if _term_present(m, analysis_text, whole_words=True))
-        r.must_mention_hits = hits / len(must)
-    else:
-        r.must_mention_hits = 1.0
+    # values of those phases. must_mention_hits is the gated scope of
+    # must_mention_scopes(), so the number pass_fail() reads and the one
+    # reported beside the informational scopes cannot drift apart.
+    r.must_mention_scopes = must_mention_scopes(case, output)
+    r.must_mention_hits = r.must_mention_scopes["scopes"][MUST_MENTION_SCOPE_ANALYSIS]["hits"]
 
+    analysis_text = " ".join(_phase_text_values(output, TERM_CHECK_PHASES))
     forbidden = [m.lower() for m in case.get("strategy_must_not_mention", [])]
     r.must_not_mention_violations = sum(
         1 for m in forbidden if _term_present_exact(m, analysis_text)
@@ -1313,6 +1380,7 @@ async def main():
             results.append(r)
             status = "✓" if r.passed else "✗"
             print(f"     {status} judge={r.judge_overall} domain={r.domain_match} fw={r.frameworks_covered:.2f}")
+            print(f"     must-mention: {format_must_mention_scopes(r.must_mention_scopes)}")
             print(f"     judge window: {judge_window_view.format_judge_window(r.judge_window)}")
         except Exception as e:
             r = CaseResult(case_id=case["id"], errors=[str(e)])
