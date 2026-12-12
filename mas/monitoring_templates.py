@@ -139,7 +139,10 @@ def _guard_threshold_provenance(row: MonitoringTemplateRow) -> MonitoringTemplat
         if row.notes
         else f"Threshold provenance: {provenance_class}."
     )
-    return replace(row, stop_change_threshold=guarded, notes=note.strip())
+    # A circuit breaker's trip is also its warning sign; the same unverified
+    # figure must not read as authoritative one column over.
+    warning_sign = guarded if row.warning_sign == row.stop_change_threshold else row.warning_sign
+    return replace(row, stop_change_threshold=guarded, warning_sign=warning_sign, notes=note.strip())
 
 
 def monitoring_template_xlsx_bytes(state: Any, *, audience: str) -> bytes:
@@ -598,6 +601,12 @@ def _render_row(row: MonitoringTemplateRow, headers: tuple[str, ...], *, audienc
     if audience == "client":
         values = _client_enhance_row_values(values, row)
     values = _monitoring_safe_render_values(values, audience=audience)
+    # P0-3: both steps above may fill an unconfirmed threshold cell with figures
+    # taken from other cells, so the provenance guard runs again on the value
+    # actually written. It is idempotent, so a row already relabelled is unchanged.
+    values["Stop/change-course threshold"] = control_surface_threshold(
+        values.get("Stop/change-course threshold", ""), row.threshold_provenance_class
+    )
     return [_spreadsheet_safe_cell(values.get(header, ""), audience=audience, header=header) for header in headers]
 
 

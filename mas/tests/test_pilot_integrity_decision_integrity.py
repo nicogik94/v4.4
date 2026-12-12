@@ -911,6 +911,74 @@ class TestControlSurface(unittest.TestCase):
             di.require_decision_integrity(_monitor_state())
 
 
+def _rendered_threshold_cells(state: ProjectState, audience: str) -> dict[str, list[str]]:
+    """Stop/change-course cells per metric, as written into the workbook."""
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    from monitoring_templates import monitoring_template_xlsx_bytes
+
+    cells: dict[str, list[str]] = {}
+    workbook = load_workbook(BytesIO(monitoring_template_xlsx_bytes(state, audience=audience)))
+    for sheet in workbook.worksheets:
+        rows = list(sheet.iter_rows(values_only=True))
+        header_index = next(
+            (i for i, row in enumerate(rows) if row and "Stop/change-course threshold" in row), None
+        )
+        if header_index is None:
+            continue
+        header = rows[header_index]
+        metric_at = header.index("Metric / signal")
+        threshold_at = header.index("Stop/change-course threshold")
+        for row in rows[header_index + 1 :]:
+            cells.setdefault(str(row[metric_at]), []).append(str(row[threshold_at] or ""))
+    return cells
+
+
+class TestControlSurfaceAfterRendering(unittest.TestCase):
+    """Review finding: the provenance guard ran on the row, but rendering later
+    filled an unconfirmed threshold cell with bare numbers from other cells."""
+
+    GATES = (
+        "\n\n# Decision Gates\n\n"
+        "| Signal | Owner | Target | Warning | Stop |\n"
+        "|---|---|---|---|---|\n"
+        "| Activation | Growth lead | > 40% | < 30% | |\n"
+    )
+
+    def test_a_threshold_filled_in_at_render_time_is_labelled(self):
+        state = _state(report=SILENT_REPORT + self.GATES)
+        for audience in ("operator", "client"):
+            with self.subTest(audience=audience):
+                cells = _rendered_threshold_cells(state, audience)["Activation"]
+                self.assertTrue(any("40" in cell for cell in cells), cells)
+                for cell in cells:
+                    if "40" in cell:
+                        self.assertIn(di.ADVISORY_THRESHOLD_PREFIX, cell)
+                        self.assertEqual(cell.count(di.ADVISORY_THRESHOLD_PREFIX), 1)
+
+    def test_a_verified_breaker_stays_unlabelled_after_rendering(self):
+        state = _monitor_state(
+            ThresholdProvenance(provenance_class="operator_stated", operator_reference="Operator floor")
+        )
+        for audience in ("operator", "client"):
+            with self.subTest(audience=audience):
+                for cell in _rendered_threshold_cells(state, audience)["Pilot economics"]:
+                    self.assertNotIn(di.ADVISORY_THRESHOLD_PREFIX, cell)
+
+    def test_an_unverified_trip_copied_into_the_warning_sign_is_labelled_there_too(self):
+        """Review finding: a breaker's trip is also its warning sign."""
+        rows = [r for r in build_monitoring_template_rows(_monitor_state()) if r.row_source == "monitor_circuit_breaker"]
+        self.assertEqual(len(rows), 1)
+        self.assertIn(di.ADVISORY_THRESHOLD_PREFIX, rows[0].warning_sign)
+        verified = _monitor_state(
+            ThresholdProvenance(provenance_class="operator_stated", operator_reference="Operator floor")
+        )
+        rows = [r for r in build_monitoring_template_rows(verified) if r.row_source == "monitor_circuit_breaker"]
+        self.assertNotIn(di.ADVISORY_THRESHOLD_PREFIX, rows[0].warning_sign)
+
+
 class TestReportProjectionIsPure(unittest.TestCase):
     def test_building_the_report_does_not_mutate_state(self):
         state = _monitor_state()
