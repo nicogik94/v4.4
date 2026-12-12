@@ -203,15 +203,28 @@ def export_provenance_payload(state, environ: Mapping[str, str] | None = None) -
         "git_sha_source": provenance.git_sha_source,
         "git_sha_origin": provenance.origin,
         "build_recorded_at": provenance.recorded_at,
-        "exact_build_provenance": provenance.is_exact,
+        # Exact only for the run's own recorded build. The ambient fallback shows
+        # the exporting checkout's SHA, which may not be the build that
+        # produced the run, so it is never presented as exact provenance.
+        "exact_build_provenance": provenance.is_exact and provenance.origin == ORIGIN_RECORDED_RUN,
     }
 
 
 def require_exact_build_provenance(state=None, environ: Mapping[str, str] | None = None) -> BuildProvenance:
-    """Fail closed when reproducible build evidence is required but absent."""
-    provenance = (
-        current_build_provenance(environ) if state is None else state_build_provenance(state, environ)
-    )
+    """Fail closed when reproducible build evidence is required but absent.
+
+    With a state, only the build recorded with that run counts: falling back to
+    the current environment would attribute the run to a build that may not
+    have produced it.
+    """
+    if state is None:
+        provenance = current_build_provenance(environ)
+    else:
+        provenance = recorded_build_provenance(state)
+        if provenance is None:
+            raise ExactBuildProvenanceError(
+                "Exact build provenance is required but no build was recorded for this run."
+            )
     if not provenance.is_exact:
         raise ExactBuildProvenanceError(
             "Exact build provenance is required but unavailable "

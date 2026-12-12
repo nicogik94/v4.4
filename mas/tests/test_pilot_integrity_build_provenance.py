@@ -189,6 +189,15 @@ class TestPropagationIntoExportEvidence(unittest.TestCase):
         self.assertEqual(manifest["git_sha_status"], version.GIT_SHA_UNAVAILABLE)
         self.assertFalse(manifest["exact_build_provenance"])
 
+    def test_an_unrecorded_run_is_not_exact_even_from_an_exact_checkout(self):
+        """The exporting checkout's SHA is shown, but it is not the run's build."""
+        state = _state()  # persisted before this fix: nothing recorded
+        with patch.object(version, "_git_head_sha", return_value=EXACT_SHA):
+            manifest = exporters.build_export_manifest(state, "machine_archive", "zip")
+        self.assertEqual(manifest["git_sha"], EXACT_SHA)
+        self.assertEqual(manifest["git_sha_origin"], version.ORIGIN_AMBIENT)
+        self.assertFalse(manifest["exact_build_provenance"])
+
     def test_archive_carries_the_sha_end_to_end(self):
         state = _state()
         with patch.object(version, "_git_head_sha", return_value=EXACT_SHA):
@@ -210,6 +219,12 @@ class TestCertificationPath(unittest.TestCase):
         state = _state()
         with patch.object(version, "_git_head_sha", return_value=""):
             version.record_build_provenance(state, {})
+            with self.assertRaises(version.ExactBuildProvenanceError):
+                version.require_exact_build_provenance(state, {})
+
+    def test_certification_fails_for_an_unrecorded_run_from_an_exact_checkout(self):
+        state = _state()  # nothing recorded: the checkout did not necessarily produce it
+        with patch.object(version, "_git_head_sha", return_value=EXACT_SHA):
             with self.assertRaises(version.ExactBuildProvenanceError):
                 version.require_exact_build_provenance(state, {})
 
