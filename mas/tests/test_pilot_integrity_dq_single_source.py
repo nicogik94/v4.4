@@ -26,7 +26,16 @@ if str(ROOT) not in sys.path:
 import decision_quality  # noqa: E402
 import exporters  # noqa: E402
 from decision_objects import build_decision_objects  # noqa: E402
-from state import ClassifyOutput, OODALoop, PhaseStatus, ProjectState, recorded_dq_total  # noqa: E402
+from state import (  # noqa: E402
+    ClassifyOutput,
+    GauntletOutput,
+    GauntletResult,
+    Hypothesis,
+    OODALoop,
+    PhaseStatus,
+    ProjectState,
+    recorded_dq_total,
+)
 from tools.scoring import check_gate, summarize_phase_output  # noqa: E402
 from workspace import build_workspace_summary  # noqa: E402
 
@@ -164,6 +173,86 @@ class TestExportersDoNotMutateState(unittest.TestCase):
         state = _state()
         exporters.build_machine_archive_payload(state)
         self.assertEqual(state.dq.model_dump(), {"frame": 0.0, "alt": 0.0, "info": 0.0, "val": 0.0, "reas": 0.0, "commit": 0.0})
+
+
+def _state_with_phase_evidence_and_no_decision_objects() -> ProjectState:
+    """A persisted project whose decision objects were never built.
+
+    The gauntlet result yields derived evidence and a risk, and links that
+    evidence back to hypothesis H1; the blocked policy gate yields a derived
+    approval. None of it exists on the state until decision objects are built.
+    """
+    state = _state()
+    state.hypotheses = [Hypothesis(id="H1", text="Pilot demand is real.")]
+    state.gauntlet = GauntletOutput(
+        results=[
+            GauntletResult(
+                id="H1",
+                risk_rank=2,
+                frameworks=[{"fw": "Pre-mortem", "finding": "Demand may be seasonal.", "action": "Test off-season."}],
+                crux="Demand outside the peak season.",
+                top_fmea={"failure": "No off-season demand", "rpn": 120},
+            )
+        ]
+    )
+    state.policy_audit_log = [
+        {
+            "event_type": "policy_gate_blocked",
+            "details": {"category": "approval", "phase": "strategy", "reason": "Operator sign-off required."},
+        }
+    ]
+    state.decision_objects = None
+    return state
+
+
+class TestArchiveReadsOneDecisionObjectProjection(unittest.TestCase):
+    """Every archive file reads decision objects from the projection behind decision_objects.json.
+
+    Exporters build decision objects on a private copy when state carries none.
+    A file computed from the original state instead would miss everything that
+    copy derived, so the archive would contradict its own decision_objects.json.
+    """
+
+    def setUp(self):
+        self.state = _state_with_phase_evidence_and_no_decision_objects()
+        self.before = self.state.model_dump(mode="json")
+        self.archive = exporters.build_machine_archive_payload(self.state)
+        self.objects = self.archive["decision_objects.json"]
+
+    def test_fixture_derives_evidence_risks_and_approvals(self):
+        self.assertTrue(self.objects["evidences"])
+        self.assertTrue(self.objects["risks"])
+        self.assertTrue(self.objects["approvals"])
+
+    def test_locator_registry_covers_the_derived_evidence(self):
+        derived = {evidence["evidence_id"] for evidence in self.objects["evidences"]}
+        registered = {entry["evidence_id"] for entry in self.archive["evidence_locator_register.json"]}
+        self.assertTrue(derived)
+        self.assertLessEqual(derived, registered)
+
+    def test_locator_registry_covers_the_back_filled_hypothesis_links(self):
+        # The rebuild back-fills H1.evidence_ids with the evidence it links to H1.
+        linked = {
+            evidence["evidence_id"]
+            for evidence in self.objects["evidences"]
+            if "H1" in (evidence.get("linked_hypothesis_ids") or [])
+        }
+        registered = {entry["evidence_id"] for entry in self.archive["evidence_locator_register.json"]}
+        self.assertTrue(linked)
+        self.assertLessEqual(linked, registered)
+
+    def test_risk_summary_matches_decision_objects(self):
+        risk_ids = {risk["risk_id"] for risk in self.archive["risk_summary.json"]["risks"]}
+        self.assertEqual(risk_ids, {risk["risk_id"] for risk in self.objects["risks"]})
+
+    def test_approvals_summary_includes_the_derived_approvals(self):
+        summary_ids = {row.get("approval_id") for row in self.archive.get("approvals_summary.json", [])}
+        self.assertLessEqual({approval["approval_id"] for approval in self.objects["approvals"]}, summary_ids)
+
+    def test_the_original_state_is_not_mutated(self):
+        self.assertEqual(self.state.model_dump(mode="json"), self.before)
+        self.assertIsNone(self.state.decision_objects)
+        self.assertEqual(self.state.hypotheses[0].evidence_ids, [])
 
 
 class TestGateAgreesWithTheExportedValue(unittest.TestCase):

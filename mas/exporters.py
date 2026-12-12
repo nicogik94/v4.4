@@ -2797,7 +2797,12 @@ def _project_status_value(state: ProjectState) -> str:
 
 
 def build_machine_archive_payload(state: ProjectState) -> dict[str, Any]:
-    decision_objects = _decision_objects_payload(state)
+    # One read-only projection feeds every file that reads decision objects,
+    # hypothesis evidence links or evidence, so the archive agrees with its own
+    # decision_objects.json. project_state.json and phase_outputs.json stay the
+    # state as persisted.
+    projection = _decision_objects_projection(state)
+    decision_objects = _decision_objects_payload(projection)
     report_markdown = (
         _technology_readiness_report_markdown(state)
         if _is_technology_readiness_state(state)
@@ -2809,7 +2814,7 @@ def build_machine_archive_payload(state: ProjectState) -> dict[str, Any]:
         "phase_outputs.json": sanitize_for_export(_phase_outputs_payload(state), "machine_archive", mode="redact"),
         "decision_objects.json": sanitize_for_export(decision_objects, "machine_archive", mode="redact"),
         "clarifications.json": sanitize_for_export(_clarifications_payload(state), "machine_archive", mode="redact"),
-        "evidence_locator_register.json": sanitize_for_export(_evidence_locator_payload(state), "machine_archive", mode="redact"),
+        "evidence_locator_register.json": sanitize_for_export(_evidence_locator_payload(projection), "machine_archive", mode="redact"),
         "uploaded_file_manifest.json": sanitize_for_export(_uploaded_file_manifest_payload(state), "machine_archive", mode="redact"),
         "policy_summary.json": sanitize_for_export(_policy_summary_payload(state), "machine_archive", mode="redact"),
     }
@@ -2817,10 +2822,10 @@ def build_machine_archive_payload(state: ProjectState) -> dict[str, Any]:
     calibration = _calibration_predictions_payload(state, decision_objects)
     if calibration:
         files["calibration_predictions.json"] = sanitize_for_export(calibration, "machine_archive", mode="redact")
-    approvals = _approvals_payload(state)
+    approvals = _approvals_payload(projection)
     if approvals:
         files["approvals_summary.json"] = sanitize_for_export(approvals, "machine_archive", mode="redact")
-    risks = _risk_summary_payload(state)
+    risks = _risk_summary_payload(projection)
     if risks:
         files["risk_summary.json"] = sanitize_for_export(risks, "machine_archive", mode="redact")
 
@@ -4111,19 +4116,33 @@ def _phase_outputs_payload(state: ProjectState) -> dict[str, Any]:
     }
 
 
-def _decision_objects_payload(state: ProjectState) -> dict[str, Any]:
+def _decision_objects_projection(state: ProjectState) -> ProjectState:
+    """The state an export reads decision objects, hypotheses and evidence from. Read-only.
+
+    Exporters are observational: rebuilding decision objects assigns
+    ``state.decision_objects`` and back-fills ``hypothesis.evidence_ids``, so
+    when state carries none the rebuild runs against a private copy and the
+    caller's state is left exactly as it was found. Every export file that
+    reads those objects must read this same projection; one computed from the
+    original state would miss what the rebuild derived and contradict
+    ``decision_objects.json``. When state already carries decision objects it
+    is returned as is, so callers must not write to the result.
+    """
     if state.decision_objects is not None:
-        return _model_dump(state.decision_objects)
+        return state
     try:
         from decision_objects import ensure_decision_objects
 
-        # Exporters are observational: rebuilding decision objects assigns
-        # ``state.decision_objects`` and back-fills ``hypothesis.evidence_ids``,
-        # so the rebuild runs against a private copy and the caller's state is
-        # left exactly as it was found.
-        return _model_dump(ensure_decision_objects(state.model_copy(deep=True), trigger="export_profile"))
+        projection = state.model_copy(deep=True)
+        ensure_decision_objects(projection, trigger="export_profile")
+        return projection
     except Exception:
-        return {}
+        return state
+
+
+def _decision_objects_payload(state: ProjectState) -> dict[str, Any]:
+    objects = _decision_objects_projection(state).decision_objects
+    return _model_dump(objects) if objects is not None else {}
 
 
 def _clarifications_payload(state: ProjectState) -> dict[str, Any]:
