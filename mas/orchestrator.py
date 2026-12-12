@@ -2362,6 +2362,12 @@ def _completed_first_object_members(text: str) -> dict | None:
         return None
 
 
+# Optional Strategy keys that recovery must not lose. They are kept out of the
+# recovery contract (which asks only for the required keys), so whatever the
+# first response completed for them is carried over by code instead.
+STRATEGY_CARRIED_OPTIONAL_KEYS = ("measurable_criteria",)
+
+
 def _strategy_completed_top_level_values(text: str) -> dict:
     """Extract completed fields only from the actual first object root."""
     members = _completed_first_object_members(text)
@@ -2369,9 +2375,34 @@ def _strategy_completed_top_level_values(text: str) -> dict:
         return {}
     return {
         key: members[key]
-        for key in STRATEGY_REQUIRED_TOP_LEVEL_KEYS
+        for key in (*STRATEGY_REQUIRED_TOP_LEVEL_KEYS, *STRATEGY_CARRIED_OPTIONAL_KEYS)
         if key in members
     }
+
+
+def _carry_strategy_optional_values(parsed, initial_text: str):
+    """Add optional keys the first Strategy response completed to a recovered one.
+
+    The recovery contract asks only for the required keys, so without this the
+    measurable criteria of the first response (an impossible hard gate
+    included) would be silently dropped. A recovered response that states its
+    own value for a key keeps it.
+    """
+    if not isinstance(parsed, dict):
+        return parsed
+    completed = _strategy_completed_top_level_values(initial_text or "")
+    carried = {
+        key: completed[key]
+        for key in STRATEGY_CARRIED_OPTIONAL_KEYS
+        if key in completed and key not in parsed
+    }
+    if not carried:
+        return parsed
+    logger.warning(
+        "Phase strategy: carried %s from the first response into the recovered payload",
+        ", ".join(sorted(carried)),
+    )
+    return {**parsed, **carried}
 
 
 def _strategy_missing_contract_keys(payload) -> list[str]:
@@ -2986,6 +3017,8 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
                         )
                         parsed = repaired
                         shape_ok = True
+                if phase == "strategy" and shape_ok:
+                    parsed = _carry_strategy_optional_values(parsed, response.text)
                 elif phase == "monitor" and not shape_ok:
                     repaired = _repair_monitor_payload(retry_response.text)
                     if repaired is not None:
@@ -3068,6 +3101,7 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
                     except Exception as e:
                         logger.debug(f"retry consumption recording failed ({e})")
 
+                    initial_response_text = response.text
                     response = retry_response
                     if retry_response.ok:
                         parsed = _parse_phase_json(phase, retry_response.text)
@@ -3092,6 +3126,8 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
                                 )
                                 parsed = repaired
                                 shape_ok = True
+                        if phase == "strategy" and shape_ok:
+                            parsed = _carry_strategy_optional_values(parsed, initial_response_text)
                         if parsed is None:
                             logger.error(
                                 f"Phase {phase}: JSON parse failed on schema repair retry. "
