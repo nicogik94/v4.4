@@ -198,8 +198,12 @@ IMPOSSIBILITY_CODES = (
 
 # The only prose this module reads: an explicit "N of M" ratio in a legacy
 # free-text success metric. Anything else is not_machine_checkable.
+# Each count must be a whole number on its own: not the tail of a decimal
+# ("4.8 out of 5") or of a thousands group ("1,200 of 5,000").
 _RATIO_RX = re.compile(
-    r"\b(?P<required>\d{1,4})\s*(?:(?P<slash>/)|of|out\s+of|de)\s*(?P<population>\d{1,4})\b", re.I
+    r"\b(?<![\d.,])(?P<required>\d{1,4})(?![.,]\d)\s*(?:(?P<slash>/)|of|out\s+of|de)\s*"
+    r"(?<![\d.,])(?P<population>\d{1,4})\b(?![.,]\d)",
+    re.I,
 )
 # A slash pair that continues a slash-separated chain is part of a date.
 _SLASH_CHAIN_BEFORE_RX = re.compile(r"\d\s*/\s*$")

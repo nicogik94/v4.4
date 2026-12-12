@@ -396,6 +396,24 @@ class TestLegacyRatioIsNotReadFromDates(unittest.TestCase):
         self.assertEqual(assessed.status, di.STATUS_IMPOSSIBLE)
         self.assertEqual(assessed.code, di.CODE_REQUIRED_EXCEEDS_POPULATION)
 
+    def test_a_decimal_score_is_not_a_count_ratio(self):
+        """Review finding: "4.8 out of 5" was read as 8 successes from 5."""
+        self.assertEqual(
+            self._assess("Average CSAT of at least 4.8 out of 5.").status,
+            di.STATUS_NOT_MACHINE_CHECKABLE,
+        )
+
+    def test_a_thousands_separator_is_not_split_into_a_ratio(self):
+        """Review finding: "1,200 of 5,000" was read as 200 successes from 5."""
+        self.assertEqual(
+            self._assess("Activate 1,200 of 5,000 trial accounts.").status,
+            di.STATUS_NOT_MACHINE_CHECKABLE,
+        )
+
+    def test_a_ratio_at_the_end_of_a_sentence_is_still_read(self):
+        assessed = self._assess("Renewals: at least 9 of 6.")
+        self.assertEqual(assessed.status, di.STATUS_IMPOSSIBLE)
+
     def test_a_slash_ratio_is_still_read(self):
         self.assertEqual(
             self._assess("At least 3/5 pilot accounts renew.").status, di.STATUS_FEASIBLE
