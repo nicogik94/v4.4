@@ -125,11 +125,18 @@ def _token_matches(expected: str, actual: str) -> bool:
 def _contains_whole_words(normalized_text: str, normalized_phrase: str) -> bool:
     """Whether the normalized phrase occurs in the normalized text as whole words.
 
-    Both sides are already normalized, so words are separated by single spaces:
-    'reversibility' is not found in 'irreversibility', nor '1 google' in
-    'q1 google'.
+    Nothing may be glued to the front of the first word or the back of the
+    last, except a plural ending ('s' or 'es') on the last: 'reversibility' is
+    not found in 'irreversibility', nor '1 google' in 'q1 google', but
+    'guaranteed ranking' is found in 'guaranteed rankings' and 'batna' in
+    'batnas', as the substring match this replaces found them.
     """
-    return bool(normalized_phrase) and f" {normalized_phrase} " in f" {normalized_text} "
+    if not normalized_phrase:
+        return False
+    import re
+
+    pattern = r"(?<![a-z0-9])" + re.escape(normalized_phrase) + r"(?:e?s)?(?![a-z0-9])"
+    return re.search(pattern, normalized_text) is not None
 
 
 def _term_present(term: str, normalized_text: str, *, whole_words: bool = False) -> bool:

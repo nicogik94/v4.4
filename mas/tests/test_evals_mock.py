@@ -1081,6 +1081,25 @@ def test_must_not_mention_needs_whole_words():
     assert literal.must_not_mention_violations == 1
 
 
+def test_whole_word_phrases_still_take_a_plural_ending():
+    forbidden = score_deterministic(
+        _term_case(forbidden=["guaranteed ranking", "redesign checkout"]),
+        _term_output("We offer guaranteed rankings, then redesign checkouts."),
+    )
+    must = score_deterministic(
+        _term_case(must=["BATNA", "runway", "multiples"]),
+        _term_output("Strengthen both BATNAs; extend runways; compare multiples."),
+    )
+
+    assert forbidden.must_not_mention_violations == 2
+    assert must.must_mention_hits == 1.0
+    # A plural ending is the only thing allowed after the last word, and nothing
+    # before the first.
+    assert not _term_present("reversibility", "irreversibility", whole_words=True)
+    assert not _term_present("ranking", "rankingly", whole_words=True)
+    assert not _term_present_exact("#1 Google", _normalize_eval_text("Q1 Googles"))
+
+
 @pytest.mark.parametrize(
     "where",
     [
