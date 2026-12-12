@@ -1595,8 +1595,11 @@ def _git(*args: str) -> str:
     return result.stdout
 
 
-def _changed_since_harness_baseline() -> list[str]:
-    return [p for p in _git("diff", "--name-only", HARNESS_BASELINE, "--").split("\n") if p]
+def _changed_since_harness_baseline(*, exclude_deleted: bool = False) -> list[str]:
+    args = ["diff", "--name-only"]
+    if exclude_deleted:
+        args.append("--diff-filter=d")
+    return [p for p in _git(*args, HARNESS_BASELINE, "--").split("\n") if p]
 
 
 def test_option_2_changes_only_the_runtime_boundary_inside_the_product_manifest():
@@ -1613,22 +1616,35 @@ def test_option_2_changes_only_the_runtime_boundary_inside_the_product_manifest(
 
 
 def test_no_generated_runtime_data_rides_along_in_the_harness_diff():
-    """`mas/scenario_shadow.sqlite3` is a tracked fixture that a local mock eval
-    rewrites in place. It reached #118's inventory as residue, not as a change."""
+    """`mas/scenario_shadow.sqlite3` used to be tracked, and a local mock eval
+    rewrote it in place: it reached #118's inventory as residue, not as a change.
+    It is no longer tracked, and removing it from the index is a reviewed
+    change, so deletions are not residue; added or modified runtime data is."""
 
     residue = [
         path
-        for path in _changed_since_harness_baseline()
+        for path in _changed_since_harness_baseline(exclude_deleted=True)
         if path.endswith(GENERATED_RESIDUE_SUFFIXES)
     ]
     assert residue == [], f"generated runtime data in the harness diff: {residue}"
 
 
-def test_the_scenario_shadow_fixture_is_unchanged():
-    changed = _git(
-        "diff", "--name-only", HARNESS_BASELINE, "--", "mas/scenario_shadow.sqlite3"
-    ).strip()
-    assert changed == "", "scenario_shadow.sqlite3 differs from the harness baseline"
+def test_the_scenario_shadow_database_is_untracked_and_ignored():
+    """Every local phase run writes `mas/scenario_shadow.sqlite3`, and the store
+    creates its schema on first use, so the file is local runtime state: it
+    must stay out of the index and be covered by `.gitignore`, or each run
+    shows up as a modified tracked file."""
+
+    path = "mas/scenario_shadow.sqlite3"
+    assert _git("ls-files", "--", path).strip() == "", f"{path} is tracked"
+
+    ignored = subprocess.run(
+        ["git", "check-ignore", "--quiet", "--no-index", path],
+        cwd=REPO_ROOT, capture_output=True, text=True, timeout=120,
+    )
+    if ignored.returncode not in (0, 1):
+        pytest.skip(f"git check-ignore unavailable: {ignored.stderr.strip()[:200]}")
+    assert ignored.returncode == 0, f"{path} is not matched by .gitignore"
 
 
 def test_the_option_2_closure_diff_touches_only_declared_paths():

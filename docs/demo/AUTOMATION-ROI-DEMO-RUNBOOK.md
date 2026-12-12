@@ -144,8 +144,9 @@ template remain internal."
   timestamp suffix and rerun from classify.
 - Failed classify due to reused old project: do not rerun the stale row; create
   a fresh project with the canonical brief and uploads.
-- Generated dirt cleanup: before commit, run
-  `git restore scenario_shadow.sqlite3 scenarios/__pycache__/__init__.cpython-312.pyc tools/__pycache__/scoring.cpython-312.pyc`.
+- Generated dirt cleanup: `scenario_shadow.sqlite3` and `__pycache__/` are
+  untracked and git-ignored, so runs leave nothing to restore; before commit,
+  check `git status --short` shows only intended changes.
 
 ## Git Hygiene
 
