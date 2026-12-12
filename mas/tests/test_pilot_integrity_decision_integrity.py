@@ -650,6 +650,111 @@ class TestSourceEvidenceLinkage(unittest.TestCase):
         di.require_decision_integrity(state)  # must not raise
 
 
+MISMATCHED_TRIP = "Stop when margin falls below $900 per project."
+
+
+def _breaker(trip: str, provenance: ThresholdProvenance | None) -> MonitorOutput:
+    return MonitorOutput(
+        circuit_breakers=[
+            MonitorCircuitBreaker(
+                strategy_ref="Pilot economics",
+                trip=trip,
+                reset="Two profitable projects.",
+                threshold_provenance=provenance,
+            )
+        ]
+    )
+
+
+def _derived(*inputs: float, operation: str, result: float) -> ThresholdProvenance:
+    return ThresholdProvenance(
+        provenance_class="reproducible_derived",
+        derivation=ThresholdDerivation(inputs=list(inputs), operation=operation, result=result),
+    )
+
+
+class TestProvenanceIsBoundToTheControlThreshold(unittest.TestCase):
+    """Codex P2 on PR #136: provenance that verifies one number authorized a
+    control that trips on another, because verification never saw the control."""
+
+    def _classify(self, state: ProjectState) -> tuple[str, str]:
+        monitor = state.monitor
+        control = (monitor.circuit_breakers or monitor.canaries)[0]
+        return di.classify_control_provenance(control, state)
+
+    def test_a_derivation_of_another_number_does_not_authorize_the_trip(self):
+        state = _state()
+        state.monitor = _breaker(MISMATCHED_TRIP, _derived(40.0, 20.0, operation="product", result=800.0))
+        provenance_class, reason = self._classify(state)
+        self.assertEqual(provenance_class, di.PROVENANCE_REQUIRES_OPERATOR_REVIEW)
+        self.assertIn("800", reason)
+        self.assertTrue(any("not authoritative" in w for w in di.delivery_review_warnings(state)))
+        with self.assertRaises(di.DecisionIntegrityError):
+            di.require_decision_integrity(state)
+        cells = [row.stop_change_threshold for row in build_monitoring_template_rows(state)]
+        carrying = [cell for cell in cells if "900" in cell]
+        self.assertTrue(carrying)
+        for cell in carrying:
+            self.assertIn(di.ADVISORY_THRESHOLD_PREFIX, cell)
+
+    def test_a_source_claim_of_another_number_does_not_authorize_the_trip(self):
+        state = _knowledge_state(
+            ThresholdProvenance(
+                provenance_class="source_evidence_backed",
+                evidence_id="ev-1",
+                threshold_value=800.0,
+                evidence_value_key="contribution_per_project_usd",
+            ),
+            payload={"contribution_per_project_usd": 800.0},
+        )
+        state.monitor.circuit_breakers[0].trip = MISMATCHED_TRIP
+        provenance_class, _ = self._classify(state)
+        self.assertEqual(provenance_class, di.PROVENANCE_REQUIRES_OPERATOR_REVIEW)
+
+    def test_a_number_that_merely_contains_the_value_does_not_bind(self):
+        state = _state()
+        state.monitor = _breaker(
+            "Stop when margin falls below $1800 per project.",
+            _derived(40.0, 20.0, operation="product", result=800.0),
+        )
+        self.assertEqual(self._classify(state)[0], di.PROVENANCE_REQUIRES_OPERATOR_REVIEW)
+
+    def test_a_value_written_with_a_thousands_separator_binds(self):
+        state = _state()
+        state.monitor = _breaker(
+            "Stop if monthly contribution falls below $1,200.",
+            _derived(700.0, 500.0, operation="sum", result=1200.0),
+        )
+        self.assertEqual(self._classify(state)[0], di.PROVENANCE_REPRODUCIBLE_DERIVED)
+
+    def test_canary_binding_reads_the_canary_threshold_text(self):
+        def canary(signal: str) -> MonitorOutput:
+            return MonitorOutput(
+                canaries=[
+                    MonitorCanary(
+                        signal=signal,
+                        direction="down",
+                        window="14d",
+                        meaning="Margin is eroding.",
+                        threshold_provenance=_derived(10.0, 14.0, operation="mean", result=12.0),
+                    )
+                ]
+            )
+
+        bound = _state()
+        bound.monitor = canary("Margin below 12%")
+        self.assertEqual(self._classify(bound)[0], di.PROVENANCE_REPRODUCIBLE_DERIVED)
+        unbound = _state()
+        unbound.monitor = canary("Margin below 15%")
+        self.assertEqual(self._classify(unbound)[0], di.PROVENANCE_REQUIRES_OPERATOR_REVIEW)
+
+    def test_a_derivation_that_does_not_recompute_is_still_unsupported(self):
+        """Binding is checked after recomputation, so a wrong sum stays unsupported."""
+        state = _state()
+        state.monitor = _breaker(MISMATCHED_TRIP, _derived(40.0, 20.0, operation="product", result=900.0))
+        self.assertEqual(self._classify(state)[0], di.PROVENANCE_UNSUPPORTED)
+
+
 class TestControlSurface(unittest.TestCase):
     """An unsupported threshold must never read as authoritative."""
 

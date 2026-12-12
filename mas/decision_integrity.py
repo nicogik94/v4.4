@@ -32,8 +32,11 @@ P0-3 — a hard control threshold must carry verifiable provenance
     ``classify_control_provenance`` reads the control object's own
     ``threshold_provenance`` record: an operator reference, an evidence
     identifier that must *resolve* against state, or declared inputs plus an
-    operation that must *recompute* to the declared result. Numeric coincidence
-    with some other text proves nothing and is not consulted. Anything else is
+    operation that must *recompute* to the declared result. A verified evidence
+    value or derivation result must also equal a number written in the
+    control's own threshold text, or it proves some other figure and needs
+    operator review. Numeric coincidence with some other text proves nothing and
+    is not consulted. Anything else is
     ``unsupported_model_generated`` and is demoted to an explicit unverified
     proposal wherever the control surface is rendered.
 
@@ -383,6 +386,9 @@ DERIVATION_OPERATIONS = ("sum", "product", "difference", "quotient", "mean")
 _DERIVATION_TOLERANCE = 1e-6
 
 _DIGIT_RX = re.compile(r"\d")
+# A whole number as written: optional comma thousands groups, optional decimals.
+# Matched greedily from its first digit, so "1800" never yields "800".
+_NUMBER_RX = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
 
 
 @dataclass(frozen=True)
@@ -421,14 +427,67 @@ def classify_control_provenance(control: Any, state: Any) -> tuple[str, str]:
         return PROVENANCE_UNSUPPORTED, "operator_stated declared without an operator reference."
 
     if declared == PROVENANCE_SOURCE_EVIDENCE:
-        return _verify_source_evidence(record, state)
+        provenance_class, reason = _verify_source_evidence(record, state)
+        if provenance_class != PROVENANCE_SOURCE_EVIDENCE:
+            return provenance_class, reason
+        return _bind_to_control(control, _floatish(_get(record, "threshold_value")), provenance_class, reason)
 
     if declared == PROVENANCE_REPRODUCIBLE_DERIVED:
-        return _verify_derivation(_get(record, "derivation"))
+        derivation = _get(record, "derivation")
+        provenance_class, reason = _verify_derivation(derivation)
+        if provenance_class != PROVENANCE_REPRODUCIBLE_DERIVED:
+            return provenance_class, reason
+        return _bind_to_control(control, _floatish(_get(derivation, "result")), provenance_class, reason)
 
     if declared:
         return PROVENANCE_UNSUPPORTED, f"Unrecognised provenance class {declared!r}."
     return PROVENANCE_UNSUPPORTED, "No threshold provenance class was declared."
+
+
+def control_threshold_text(control: Any) -> str:
+    """The text in which a control states its threshold.
+
+    A circuit breaker states it in ``trip``; a canary in ``signal`` and
+    ``meaning``. The same text decides whether the control carries a numeric
+    threshold at all (``assess_control_thresholds``).
+    """
+    trip = _text(_get(control, "trip")).strip()
+    if trip:
+        return trip
+    return " ".join(
+        part for part in (_text(_get(control, "signal")), _text(_get(control, "meaning"))) if part
+    ).strip()
+
+
+def _bind_to_control(
+    control: Any, verified_value: float | None, provenance_class: str, reason: str
+) -> tuple[str, str]:
+    """Verified provenance only authorizes a control that uses the verified value.
+
+    The provenance record is checked on its own terms first (the evidence
+    states the value, or the derivation recomputes). That proves a number, not
+    that it is the number this control trips on. The link is an equality check:
+    the verified value must be one of the whole numbers written in the
+    control's own threshold text. When it is not, the provenance supports some
+    other figure, the link cannot be established, and an operator must review
+    it. Signs are not compared — direction lives in the prose ("falls below").
+    """
+    text = control_threshold_text(control)
+    if verified_value is not None and any(
+        abs(abs(verified_value) - literal) <= _DERIVATION_TOLERANCE for literal in _numeric_literals(text)
+    ):
+        return provenance_class, reason
+    shown = "no value" if verified_value is None else f"{verified_value:g}"
+    return (
+        PROVENANCE_REQUIRES_OPERATOR_REVIEW,
+        f"{reason} The verified value ({shown}) is not a number stated in the control "
+        f"threshold {_excerpt(text, 120)!r}, so it does not establish that threshold.",
+    )
+
+
+def _numeric_literals(text: str) -> tuple[float, ...]:
+    """Every whole number written in ``text``; ``1,200`` reads as 1200."""
+    return tuple(float(match.group(0).replace(",", "")) for match in _NUMBER_RX.finditer(text))
 
 
 def _verify_source_evidence(record: Any, state: Any) -> tuple[str, str]:
@@ -573,7 +632,7 @@ def assess_control_thresholds(state: Any) -> tuple[ControlThresholdAssessment, .
         return ()
     assessments: list[ControlThresholdAssessment] = []
     for index, breaker in enumerate(list(_get(monitor, "circuit_breakers") or [])):
-        statement = _text(_get(breaker, "trip")).strip()
+        statement = control_threshold_text(breaker)
         if not carries_numeric_threshold(statement):
             continue
         provenance_class, reason = classify_control_provenance(breaker, state)
@@ -587,9 +646,7 @@ def assess_control_thresholds(state: Any) -> tuple[ControlThresholdAssessment, .
             )
         )
     for index, canary in enumerate(list(_get(monitor, "canaries") or [])):
-        statement = " ".join(
-            part for part in (_text(_get(canary, "signal")), _text(_get(canary, "meaning"))) if part
-        ).strip()
+        statement = control_threshold_text(canary)
         if not carries_numeric_threshold(statement):
             continue
         provenance_class, reason = classify_control_provenance(canary, state)
