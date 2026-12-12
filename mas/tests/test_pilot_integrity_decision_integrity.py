@@ -361,12 +361,25 @@ class TestMeasurableCriteria(unittest.TestCase):
         assessed = di.assess_measurable_criteria(state)
         self.assertEqual(assessed[0].code, di.CODE_REQUIRED_EXCEEDS_POPULATION)
 
-    def test_eligible_exceeds_population_is_an_incompatible_denominator(self):
+    def test_repeated_measurement_of_the_same_units_is_feasible(self):
+        """Review finding: eligible_observations is how many times the
+        measurement is taken, so a unit measured more than once makes it exceed
+        the population. 2 successes from 8 measurements of 5 units can be met."""
         state = self._with_criteria(
             MeasurableCriterion(required_successes=2, population=5, eligible_observations=8)
         )
         assessed = di.assess_measurable_criteria(state)
-        self.assertEqual(assessed[0].code, di.CODE_ELIGIBLE_EXCEEDS_POPULATION)
+        self.assertEqual([c.status for c in assessed], [di.STATUS_FEASIBLE])
+        self.assertEqual(di.delivery_blocking_reasons(state), [])
+
+    def test_repeated_measurement_still_bounds_required_by_observations(self):
+        state = self._with_criteria(
+            MeasurableCriterion(required_successes=9, population=5, eligible_observations=8)
+        )
+        assessed = di.assess_measurable_criteria(state)
+        self.assertEqual(assessed[0].code, di.CODE_REQUIRED_EXCEEDS_POPULATION)
+        state.strategy.measurable_criteria[0].population = None
+        self.assertEqual(di.assess_measurable_criteria(state)[0].code, di.CODE_REQUIRED_EXCEEDS_ELIGIBLE)
 
     def test_deadline_makes_the_target_unreachable(self):
         state = self._with_criteria(

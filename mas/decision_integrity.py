@@ -195,13 +195,11 @@ CRITERION_STATUSES = (STATUS_FEASIBLE, STATUS_IMPOSSIBLE, STATUS_NOT_MACHINE_CHE
 
 CODE_REQUIRED_EXCEEDS_POPULATION = "required_exceeds_population"
 CODE_REQUIRED_EXCEEDS_ELIGIBLE = "required_exceeds_eligible_observations"
-CODE_ELIGIBLE_EXCEEDS_POPULATION = "eligible_exceeds_population"
 CODE_DEADLINE_UNREACHABLE = "required_exceeds_observations_by_deadline"
 
 IMPOSSIBILITY_CODES = (
     CODE_REQUIRED_EXCEEDS_POPULATION,
     CODE_REQUIRED_EXCEEDS_ELIGIBLE,
-    CODE_ELIGIBLE_EXCEEDS_POPULATION,
     CODE_DEADLINE_UNREACHABLE,
 )
 
@@ -311,11 +309,9 @@ def _assess_numbers(
             message=message,
         )
 
-    if eligible is not None and population is not None and eligible > population:
-        return impossible(
-            CODE_ELIGIBLE_EXCEEDS_POPULATION,
-            f"{eligible} eligible observations declared over a population of {population}.",
-        )
+    # eligible_observations is not compared with population: it counts how many
+    # times the measurement is taken, and one unit may be measured more than
+    # once, so more observations than units is a satisfiable plan.
     if required is not None:
         if population is not None and required > population:
             return impossible(
