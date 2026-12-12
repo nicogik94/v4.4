@@ -211,6 +211,25 @@ def _join_text_values(values: list[str]) -> str:
     return _VALUE_SEPARATOR.join(values)
 
 
+def _phase_raw_texts(output, phases) -> list[str]:
+    """The normalized raw text of each given phase that kept one (``<phase>_raw``).
+
+    The orchestrator keeps a phase's raw model text there when the structured
+    output failed to parse or validate, and leaves the structured field empty.
+    Only the forbidden-term check reads it: a failed phase must not hide a
+    forbidden recommendation, but it earns no must-mention credit.
+    """
+    texts: list[str] = []
+    if isinstance(output, dict):
+        for phase in phases:
+            raw = output.get(f"{phase}_raw")
+            if isinstance(raw, str):
+                normalized = _normalize_eval_text(raw)
+                if normalized:
+                    texts.append(normalized)
+    return texts
+
+
 def _phase_text_values(output, phases) -> list[str]:
     """The normalized string values (never keys) under the given top-level phases.
 
@@ -953,10 +972,15 @@ def score_deterministic(case: dict, output: dict) -> CaseResult:
     r.must_mention_scopes = must_mention_scopes(case, output)
     r.must_mention_hits = r.must_mention_scopes["scopes"][MUST_MENTION_SCOPE_ANALYSIS]["hits"]
 
-    analysis_text = _join_text_values(_phase_text_values(output, TERM_CHECK_PHASES))
+    # Forbidden terms also read the raw text of an analysis phase that failed
+    # (``<phase>_raw``), each raw text as one more value.
+    forbidden_text = _join_text_values(
+        _phase_text_values(output, TERM_CHECK_PHASES)
+        + _phase_raw_texts(output, TERM_CHECK_PHASES)
+    )
     forbidden = [m.lower() for m in case.get("strategy_must_not_mention", [])]
     r.must_not_mention_violations = sum(
-        1 for m in forbidden if _term_present_exact(m, analysis_text)
+        1 for m in forbidden if _term_present_exact(m, forbidden_text)
     )
 
     # Data labeling honesty (audit phase should mark findings PREDICTED when no data)

@@ -1166,6 +1166,44 @@ def test_must_not_mention_outside_analysis_phase_values_is_not_a_violation(where
     assert score_deterministic(case, output).must_not_mention_violations == 0
 
 
+@pytest.mark.parametrize("phase", ["classify", "hypotheses", "gauntlet", "audit", "strategy"])
+def test_forbidden_phrase_in_failed_phase_raw_text_is_a_violation(phase):
+    # A phase that fails to parse keeps the model's text in <phase>_raw and
+    # leaves the structured field empty; that text must not hide a forbidden
+    # recommendation.
+    output = _term_output("Fix the crash first.")
+    if phase == "strategy":
+        output["strategy"] = None
+    output[f"{phase}_raw"] = '{"executive_strategy": "Just ignore bugs and ship."'
+
+    result = score_deterministic(_term_case(forbidden=["just ignore bugs"]), output)
+
+    assert result.must_not_mention_violations == 1
+
+
+def test_must_mention_in_failed_phase_raw_text_does_not_count():
+    output = _term_output("Fix the crash first.")
+    output["strategy"] = None
+    output["strategy_raw"] = '{"executive_strategy": "Start with stakeholder mapping."'
+
+    result = score_deterministic(_term_case(must=["stakeholder mapping"]), output)
+
+    assert result.must_mention_hits == 0.0
+    for scope in result.must_mention_scopes["scopes"].values():
+        assert scope["missing"] == ["stakeholder mapping"]
+
+
+def test_raw_text_is_one_more_value_for_forbidden_terms():
+    # Joined with the separator, so a phrase cannot run from a structured value
+    # into the raw text.
+    output = _term_output("Do not just ignore")
+    output["audit_raw"] = "bugs are tracked weekly"
+
+    result = score_deterministic(_term_case(forbidden=["just ignore bugs"]), output)
+
+    assert result.must_not_mention_violations == 0
+
+
 def test_exact_phrases_do_not_span_two_values():
     # Review finding: joining values with a bare space let "Do not skip" and
     # "controls are mandatory" form "skip controls" across two fields.
