@@ -38,6 +38,43 @@ Each case is scored on **eight deterministic checks** plus an **LLM judge** (Son
 
 A case passes only if **all eight** are satisfied. The suite passes overall if **≥75% of cases pass**. Below that, CI fails and prevents merge.
 
+### Where the term checks look
+
+- **Frameworks** (`must_contain_frameworks`) are searched in the whole case
+  output, keys included, as any substring or, for a name of two or more words,
+  every word anywhere. Most frameworks appear in every full output (gauntlet
+  runs them all and the audit runs FMEA, HAZOP, STPA, FTA and Swiss Cheese), so
+  this check rarely fails.
+- **Must-mention** (`strategy_must_mention`) and **must-not-mention**
+  (`strategy_must_not_mention`) are searched only in the *text values* of the
+  five analysis phases — `classify`, `hypotheses`, `gauntlet`, `audit`,
+  `strategy` — joined (`TERM_CHECK_PHASES`). Keys, the brief and data (the
+  user's own words), `decision_objects` and `phase_summaries` (derived copies)
+  and run metadata do not count. Must-not-mention also reads the raw text of
+  an analysis phase that failed to parse or validate (a non-empty
+  `<phase>_raw`, such as `strategy_raw` or `audit_raw`), so a failed phase
+  cannot hide a forbidden recommendation; must-mention never reads raw text.
+- A must-mention term counts if its exact normalized phrase occurs as whole
+  words inside one text value, or, for two or more content words, if every
+  word occurs somewhere in that text, with plural and prefix tolerance: "Make
+  LinkedIn the primary channel" counts as "LinkedIn primary". A forbidden term
+  counts only as the exact phrase in whole words inside one text value. The
+  last word of an exact phrase may take a plural ending ("guaranteed rankings"
+  counts as "guaranteed ranking"); nothing else may be glued to either end
+  ("reversibility" is not in "irreversibility", "#1 Google" is not in
+  "Q1 Google"). The plural ending is only an added "s" or "es": a "y" → "ies"
+  plural is not covered, so "strategy" does not match "strategies" on this
+  path (a term of two or more words may still match through the paraphrase
+  fallback, whose prefix tolerance does cover it).
+- Each case also records `must_mention_scopes`, **informational only** (never
+  read by `pass_fail`): the must-mention score and missing terms in the gated
+  scope (`analysis_phases`), with every word inside one text value of those
+  phases (`analysis_one_value`), and inside one text value of `strategy`
+  (`strategy_one_value`). It is in `summary.json` and on each case's console
+  line.
+- In `--mock`, the must-mention terms are written as text values of `strategy`,
+  where the real check reads them.
+
 ### Citation Resolvability Dimension
 
 The `citation_resolvability` dimension is deterministic and offline. It reuses `cdp.citation_resolvability.build_defense_pass_result` and reports:

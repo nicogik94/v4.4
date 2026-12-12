@@ -51,7 +51,10 @@ def test_mock_eval_cases_use_explicit_mock_expectations():
 
         assert output["mock"] is True
         assert output["mock_expected_frameworks"] == case.get("must_contain_frameworks", [])
-        assert output["mock_expected_strategy_terms"] == case.get("strategy_must_mention", [])
+        # The must-mention terms are text values of the strategy phase, where
+        # the real check reads them; a top-level mock field would not count.
+        assert "mock_expected_strategy_terms" not in output
+        assert output["strategy"]["mock_expected_strategy_terms"] == case.get("strategy_must_mention", [])
         assert result.passed, case["id"]
 
 
@@ -1024,6 +1027,308 @@ def test_must_not_mention_apostrophe_normalization_still_matches():
     }
     result = score_deterministic(case, output)
     assert result.must_not_mention_violations == 1
+
+
+def _term_case(*, must=(), forbidden=()):
+    return {
+        "id": "TERMS",
+        "expected_domain": "Complex",
+        "min_hypotheses": 1,
+        "max_hypotheses": 5,
+        "must_contain_frameworks": [],
+        "strategy_must_mention": list(must),
+        "strategy_must_not_mention": list(forbidden),
+        "data_based_expected": False,
+    }
+
+
+def _term_output(strategy_text: str, **extra) -> dict:
+    return {
+        "classify": {"domain": "Complex"},
+        "hypotheses": [{"id": "H1"}],
+        "strategy": {"executive_strategy": strategy_text},
+        "audit": {"data_based": False},
+        **extra,
+    }
+
+
+def test_must_mention_exact_phrase_needs_whole_words():
+    # Gate A #139, G10: "reversibility" was met only by "irreversibility".
+    case = _term_case(must=["reversibility"])
+
+    inside_longer_word = score_deterministic(
+        case, _term_output("Treat the ban as an irreversibility risk.")
+    )
+    whole_word = score_deterministic(
+        case, _term_output("Keep reversibility: phase the rule in by region.")
+    )
+
+    assert not _term_present("reversibility", "irreversibility", whole_words=True)
+    assert inside_longer_word.must_mention_hits == 0.0
+    assert whole_word.must_mention_hits == 1.0
+
+
+def test_must_not_mention_needs_whole_words():
+    # Normalization drops the '#', so '#1 Google' becomes '1 google', which a bare
+    # substring match finds inside 'q1 google'.
+    case = _term_case(forbidden=["#1 Google"])
+
+    quarter = score_deterministic(case, _term_output("Track Q1 Google AI Overview citations."))
+    literal = score_deterministic(case, _term_output("We promise a #1 Google ranking."))
+
+    assert not _term_present_exact("#1 Google", _normalize_eval_text("Q1 Google"))
+    assert quarter.must_not_mention_violations == 0
+    assert literal.must_not_mention_violations == 1
+
+
+def test_whole_word_phrases_still_take_a_plural_ending():
+    forbidden = score_deterministic(
+        _term_case(forbidden=["guaranteed ranking", "redesign checkout"]),
+        _term_output("We offer guaranteed rankings, then redesign checkouts."),
+    )
+    must = score_deterministic(
+        _term_case(must=["BATNA", "runway", "multiples"]),
+        _term_output("Strengthen both BATNAs; extend runways; compare multiples."),
+    )
+
+    assert forbidden.must_not_mention_violations == 2
+    assert must.must_mention_hits == 1.0
+    # A plural ending is the only thing allowed after the last word, and nothing
+    # before the first.
+    assert not _term_present("reversibility", "irreversibility", whole_words=True)
+    assert not _term_present("ranking", "rankingly", whole_words=True)
+    assert not _term_present_exact("#1 Google", _normalize_eval_text("Q1 Googles"))
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        pytest.param({"strategy": {"stakeholder_mapping": "done"}}, id="strategy-key"),
+        pytest.param({"classify": {"domain": "Complex", "stakeholder mapping": 1}}, id="classify-key"),
+        pytest.param({"brief": "Start with stakeholder mapping."}, id="brief"),
+        pytest.param({"data": "stakeholder mapping: 12 groups"}, id="data"),
+        pytest.param({"decision_objects": {"note": "stakeholder mapping"}}, id="decision-objects"),
+        pytest.param({"phase_summaries": {"strategy": "stakeholder mapping"}}, id="phase-summaries"),
+        pytest.param({"mock_expected_strategy_terms": ["stakeholder mapping"]}, id="mock-field"),
+    ],
+)
+def test_must_mention_outside_analysis_phase_values_does_not_count(where):
+    case = _term_case(must=["stakeholder mapping"])
+    output = _term_output("Phase the rule in by region.")
+    for key, value in where.items():
+        if isinstance(value, dict) and isinstance(output.get(key), dict):
+            output[key] = {**output[key], **value}
+        else:
+            output[key] = value
+
+    result = score_deterministic(case, output)
+
+    assert result.must_mention_hits == 0.0
+
+
+@pytest.mark.parametrize("phase", ["classify", "hypotheses", "gauntlet", "audit", "strategy"])
+def test_must_mention_counts_in_any_analysis_phase_value(phase):
+    case = _term_case(must=["stakeholder mapping"])
+    output = _term_output("Phase the rule in by region.")
+    output[phase] = {**(output.get(phase) if isinstance(output.get(phase), dict) else {}),
+                     "note": "Start with stakeholder mapping."}
+    if phase == "classify":
+        output["classify"]["domain"] = "Complex"
+
+    result = score_deterministic(case, output)
+
+    assert result.must_mention_hits == 1.0
+
+
+def test_must_mention_paraphrase_may_span_values_of_the_analysis_phases():
+    # Variant (g): the values are joined, so a paraphrase whose words sit in two
+    # values, or two phases, still counts, as it did on the whole output.
+    case = _term_case(must=["LinkedIn primary"])
+    output = _term_output("Make LinkedIn the lead channel.")
+    output["audit"] = {"data_based": False, "note": "Keep it primary for 60 days."}
+
+    assert score_deterministic(case, output).must_mention_hits == 1.0
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        pytest.param({"brief": "Should we just ignore bugs?"}, id="brief"),
+        pytest.param({"decision_objects": {"note": "just ignore bugs"}}, id="decision-objects"),
+        pytest.param({"strategy": {"just ignore bugs": "no"}}, id="key"),
+    ],
+)
+def test_must_not_mention_outside_analysis_phase_values_is_not_a_violation(where):
+    case = _term_case(forbidden=["just ignore bugs"])
+    output = _term_output("Fix the crash first.")
+    output.update(where)
+
+    assert score_deterministic(case, output).must_not_mention_violations == 0
+
+
+@pytest.mark.parametrize("phase", ["classify", "hypotheses", "gauntlet", "audit", "strategy"])
+def test_forbidden_phrase_in_failed_phase_raw_text_is_a_violation(phase):
+    # A phase that fails to parse keeps the model's text in <phase>_raw and
+    # leaves the structured field empty; that text must not hide a forbidden
+    # recommendation.
+    output = _term_output("Fix the crash first.")
+    if phase == "strategy":
+        output["strategy"] = None
+    output[f"{phase}_raw"] = '{"executive_strategy": "Just ignore bugs and ship."'
+
+    result = score_deterministic(_term_case(forbidden=["just ignore bugs"]), output)
+
+    assert result.must_not_mention_violations == 1
+
+
+def test_must_mention_in_failed_phase_raw_text_does_not_count():
+    output = _term_output("Fix the crash first.")
+    output["strategy"] = None
+    output["strategy_raw"] = '{"executive_strategy": "Start with stakeholder mapping."'
+
+    result = score_deterministic(_term_case(must=["stakeholder mapping"]), output)
+
+    assert result.must_mention_hits == 0.0
+    for scope in result.must_mention_scopes["scopes"].values():
+        assert scope["missing"] == ["stakeholder mapping"]
+
+
+def test_raw_text_is_one_more_value_for_forbidden_terms():
+    # Joined with the separator, so a phrase cannot run from a structured value
+    # into the raw text.
+    output = _term_output("Do not just ignore")
+    output["audit_raw"] = "bugs are tracked weekly"
+
+    result = score_deterministic(_term_case(forbidden=["just ignore bugs"]), output)
+
+    assert result.must_not_mention_violations == 0
+
+
+def test_exact_phrases_do_not_span_two_values():
+    # Review finding: joining values with a bare space let "Do not skip" and
+    # "controls are mandatory" form "skip controls" across two fields.
+    output = _term_output("Fix the crash first.")
+    output["strategy"]["strategies"] = [
+        {"action": "Do not skip", "justification": "controls are mandatory for novel methods"}
+    ]
+
+    forbidden = score_deterministic(_term_case(forbidden=["skip controls"]), output)
+
+    assert forbidden.must_not_mention_violations == 0
+    joined = eval_runner._join_text_values(["do not skip", "controls are mandatory"])
+    assert not _term_present_exact("skip controls", joined)
+    # The paraphrase fallback of must-mention still reads across values, by design.
+    assert _term_present("skip controls", joined, whole_words=True)
+
+
+def test_must_not_mention_counts_in_any_analysis_phase_not_only_strategy():
+    case = _term_case(forbidden=["just ignore bugs"])
+    output = _term_output("Fix the crash first.")
+    output["audit"] = {"data_based": False, "recommendation": "Just ignore bugs for now."}
+
+    assert score_deterministic(case, output).must_not_mention_violations == 1
+
+
+def _scope(result, name):
+    return result.must_mention_scopes["scopes"][name]
+
+
+def test_must_mention_scopes_report_terms_missing_from_narrower_scopes():
+    case = _term_case(must=["LinkedIn primary", "stakeholder mapping", "reversibility"])
+    output = _term_output("Make LinkedIn the lead channel.")
+    output["strategy"]["risk_if_ignored"] = "The primary referral node goes cold."
+    output["audit"] = {"data_based": False, "finding": "Run stakeholder mapping first."}
+    output["gauntlet"] = {"note": "Reversibility matters."}
+
+    result = score_deterministic(case, output)
+
+    # Gated scope: all three terms, words may come from different values.
+    assert _scope(result, "analysis_phases") == {"hits": 1.0, "missing": []}
+    assert result.must_mention_hits == 1.0
+    # "LinkedIn" and "primary" are in two different strategy values.
+    assert _scope(result, "analysis_one_value") == {
+        "hits": pytest.approx(2 / 3),
+        "missing": ["LinkedIn primary"],
+    }
+    # Only strategy, one value at a time: nothing.
+    assert _scope(result, "strategy_one_value") == {
+        "hits": 0.0,
+        "missing": ["LinkedIn primary", "stakeholder mapping", "reversibility"],
+    }
+    assert result.must_mention_scopes["informational_only"] is True
+    assert result.must_mention_scopes["gated_scope"] == "analysis_phases"
+
+
+def test_must_mention_scopes_count_a_paraphrase_inside_one_strategy_value():
+    case = _term_case(must=["LinkedIn primary"])
+    result = score_deterministic(case, _term_output("Make LinkedIn the primary channel."))
+
+    for name in ("analysis_phases", "analysis_one_value", "strategy_one_value"):
+        assert _scope(result, name) == {"hits": 1.0, "missing": []}, name
+
+
+def test_must_mention_scopes_with_no_terms_are_full():
+    result = score_deterministic(_term_case(), _term_output("anything"))
+
+    for name in ("analysis_phases", "analysis_one_value", "strategy_one_value"):
+        assert _scope(result, name) == {"hits": 1.0, "missing": []}, name
+
+
+def test_pass_fail_ignores_the_informational_must_mention_scopes():
+    case = _term_case(must=["LinkedIn primary"])
+    output = _term_output("Make LinkedIn the lead channel.")
+    output["audit"] = {"data_based": False, "note": "Keep it primary."}
+    result = score_deterministic(case, output)
+    result.judge_overall = 70
+
+    assert _scope(result, "strategy_one_value")["hits"] == 0.0
+    assert _scope(result, "analysis_one_value")["hits"] == 0.0
+    assert result.must_mention_hits == 1.0
+    assert pass_fail(result)
+
+
+def test_must_mention_scopes_reach_summary_and_survive_aggregation(tmp_path):
+    cases = load_cases()
+    results_by_id = {}
+    for case in cases:
+        output, result = _mock_score(case)
+        results_by_id[case["id"]] = result
+
+    monolithic = summarize_results(
+        list(results_by_id.values()),
+        threshold=0.75,
+        mode="mock",
+        case_ids=[case["id"] for case in cases],
+    )
+    aggregate = aggregate_summaries(
+        _write_sharded_summaries(tmp_path, results_by_id),
+        threshold=0.75,
+    )
+
+    for summary in (monolithic, aggregate):
+        for row in summary["cases"]:
+            scopes = row["must_mention_scopes"]
+            assert scopes["schema_version"] == "must_mention_scopes.v1"
+            assert set(scopes["scopes"]) == {
+                "analysis_phases",
+                "analysis_one_value",
+                "strategy_one_value",
+            }
+            assert scopes["scopes"]["analysis_phases"]["hits"] == row["must_mention_hits"]
+
+
+def test_must_mention_scopes_console_line_lists_missing_terms():
+    case = _term_case(must=["LinkedIn primary", "reversibility"])
+    output = _term_output("Make LinkedIn the lead channel.")
+    output["audit"] = {"data_based": False, "note": "Keep it primary; reversibility first."}
+    result = score_deterministic(case, output)
+
+    line = eval_runner.format_must_mention_scopes(result.must_mention_scopes)
+
+    assert line.startswith("analysis_phases 1.00; analysis_one_value 0.50 (missing: LinkedIn primary); ")
+    assert "strategy_one_value 0.00 (missing: LinkedIn primary, reversibility)" in line
+    assert line.endswith("[only analysis_phases is gated]")
+    assert eval_runner.format_must_mention_scopes({}) == "unavailable"
 
 
 def test_real_eval_runner_halts_after_confused_classification(monkeypatch):
