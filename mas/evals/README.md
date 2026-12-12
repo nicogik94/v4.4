@@ -52,11 +52,14 @@ A case passes only if **all eight** are satisfied. The suite passes overall if *
   user's own words), `decision_objects` and `phase_summaries` (derived copies)
   and run metadata do not count.
 - A must-mention term counts if its exact normalized phrase occurs as whole
-  words, or, for two or more content words, if every word occurs somewhere in
-  that text, with plural and prefix tolerance: "Make LinkedIn the primary
-  channel" counts as "LinkedIn primary". A forbidden term counts only as the
-  exact phrase in whole words ("reversibility" is not in "irreversibility",
-  "#1 Google" is not in "Q1 Google").
+  words inside one text value, or, for two or more content words, if every
+  word occurs somewhere in that text, with plural and prefix tolerance: "Make
+  LinkedIn the primary channel" counts as "LinkedIn primary". A forbidden term
+  counts only as the exact phrase in whole words inside one text value. The
+  last word of an exact phrase may take a plural ending ("guaranteed rankings"
+  counts as "guaranteed ranking"); nothing else may be glued to either end
+  ("reversibility" is not in "irreversibility", "#1 Google" is not in
+  "Q1 Google").
 - Each case also records `must_mention_scopes`, **informational only** (never
   read by `pass_fail`): the must-mention score and missing terms in the gated
   scope (`analysis_phases`), with every word inside one text value of those
