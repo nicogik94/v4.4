@@ -2689,7 +2689,8 @@ def operator_sqi_summary(state: ProjectState) -> str:
         return "This section will populate after the SQI phase runs."
     rows = [["Field", "Value"], ["SQI overall", _fmt_value(state.sqi.sqi_overall)], ["Weakest link", state.sqi.weakest_link]]
     for dimension in state.sqi.dimensions or []:
-        rows.append([f"Dimension: {dimension.name}", f"{_fmt_value(dimension.score)} ({dimension.grade}) - {dimension.finding}"])
+        grade = f" ({dimension.grade})" if dimension.grade else ""
+        rows.append([f"Dimension: {dimension.name}", f"{_fmt_value(dimension.score)}{grade} - {dimension.finding}"])
     if state.sqi.improvement_actions:
         rows.append(["Improvement actions", "; ".join(state.sqi.improvement_actions)])
     strategy_metrics = getattr(getattr(state, "strategy", None), "success_metrics", None) or []

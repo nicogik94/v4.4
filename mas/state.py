@@ -805,7 +805,10 @@ class MonitorOutput(BaseModel):
 class SQIDimension(BaseModel):
     name: str
     score: float = 0.0
-    grade: str = "F"
+    # Empty when the model gave no letter grade. A default of "F" made every
+    # ungraded dimension read as failing in mas/decision_integrity.py, and the
+    # state store saves defaults, so a missing grade must not look like one.
+    grade: str = ""
     finding: str = ""
 
 

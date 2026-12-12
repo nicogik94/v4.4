@@ -102,6 +102,46 @@ class TestMaterialSQIFindings(unittest.TestCase):
         statements = " ".join(f.statement for f in di.material_sqi_findings(_state()))
         self.assertNotIn("Actions name owners and dates", statements)
 
+    def test_a_well_scored_dimension_without_a_grade_is_not_material(self):
+        """Review finding: a missing grade defaulted to "F", so a dimension the
+        model scored 88 was surfaced as an unresolved objection."""
+        state = _state()
+        state.sqi = SQIOutput.model_validate(
+            {"dimensions": [{"name": "Evidence Quality", "score": 88, "finding": "Strong, well-sourced."}]}
+        )
+        self.assertEqual(di.material_sqi_findings(state), ())
+        # The state store saves model_dump and reloads it: still not material.
+        reloaded = ProjectState.model_validate(state.model_dump(mode="json"))
+        self.assertEqual(di.material_sqi_findings(reloaded), ())
+
+    def test_a_low_scored_dimension_without_a_grade_is_still_material(self):
+        state = _state()
+        state.sqi = SQIOutput.model_validate(
+            {"dimensions": [{"name": "Evidence Quality", "score": 40, "finding": "Thin evidence."}]}
+        )
+        kinds = [f.kind for f in di.material_sqi_findings(state)]
+        self.assertEqual(kinds, [di.KIND_DIMENSION_FAILURE])
+
+    def test_an_explicit_failing_grade_is_still_material_with_a_passing_score(self):
+        state = _state()
+        state.sqi = SQIOutput.model_validate(
+            {"dimensions": [{"name": "Evidence Quality", "score": 65, "grade": "D", "finding": "Thin evidence."}]}
+        )
+        kinds = [f.kind for f in di.material_sqi_findings(state)]
+        self.assertEqual(kinds, [di.KIND_DIMENSION_FAILURE])
+
+    def test_the_operator_summary_prints_no_empty_grade(self):
+        from exporters import operator_sqi_summary
+
+        state = _state()
+        state.sqi = SQIOutput.model_validate(
+            {"dimensions": [{"name": "Evidence Quality", "score": 88, "finding": "Strong, well-sourced."}]}
+        )
+        summary = operator_sqi_summary(state)
+        self.assertIn("Strong, well-sourced.", summary)
+        self.assertNotIn("()", summary)
+        self.assertNotIn("(F)", summary)
+
     def test_default_rumelt_test_is_absent_data_not_failure(self):
         """``RumeltTest`` defaults every sub-test to ``pass=False``."""
         state = _state()
