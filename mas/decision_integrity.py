@@ -255,10 +255,10 @@ def assess_measurable_criteria(state: Any) -> tuple[CriterionAssessment, ...]:
                 criterion_id=_text(_get(criterion, "criterion_id")).strip()
                 or _stable_id("crit", source, _text(_get(criterion, "statement"))),
                 statement=_excerpt(_get(criterion, "statement"), 300),
-                required=_intish(_get(criterion, "required_successes")),
-                population=_intish(_get(criterion, "population")),
-                eligible=_intish(_get(criterion, "eligible_observations")),
-                by_deadline=_intish(_get(criterion, "observations_by_deadline")),
+                required=_count(_get(criterion, "required_successes")),
+                population=_count(_get(criterion, "population")),
+                eligible=_count(_get(criterion, "eligible_observations")),
+                by_deadline=_count(_get(criterion, "observations_by_deadline")),
                 hard_gate=bool(_get(criterion, "hard_gate")),
             )
         )
@@ -1035,6 +1035,12 @@ def _intish(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _count(value: Any) -> int | None:
+    """A declared count, or nothing: a negative count was misread, not stated."""
+    number = _intish(value)
+    return None if number is None or number < 0 else number
 
 
 def _floatish(value: Any) -> float | None:

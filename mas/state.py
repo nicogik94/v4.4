@@ -565,7 +565,10 @@ class MeasurableCriterion(BaseModel):
     )
     @classmethod
     def _read_count(cls, value: Any) -> Optional[int]:
-        return _lenient_optional_int(value)
+        # A count cannot be negative; one that is was not read correctly, and a
+        # misread count must not produce an "impossible" verdict.
+        number = _lenient_optional_int(value)
+        return None if number is None or number < 0 else number
 
     @field_validator("hard_gate", mode="before")
     @classmethod

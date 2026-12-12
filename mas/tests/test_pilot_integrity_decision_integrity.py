@@ -1081,6 +1081,32 @@ class TestMalformedOptionalFieldsDoNotFailThePhase(unittest.TestCase):
         self.assertTrue(first.hard_gate)
         self.assertEqual(second.statement, "At least 3 of 5 accounts renew.")
 
+    def test_a_negative_count_reads_as_unstated(self):
+        """Review finding: population=-1 made 3 required successes "impossible"
+        and blocked delivery review over a malformed model value."""
+        criterion = MeasurableCriterion(required_successes=3, population=-1, eligible_observations=-4)
+        self.assertIsNone(criterion.population)
+        self.assertIsNone(criterion.eligible_observations)
+        self.assertEqual(criterion.required_successes, 3)
+        state = _state()
+        state.strategy.success_metrics = []
+        state.strategy.measurable_criteria = [criterion]
+        self.assertEqual(di.impossible_criteria(state), ())
+        self.assertEqual(di.delivery_blocking_reasons(state), [])
+
+    def test_a_negative_count_in_a_plain_dict_reads_as_unstated(self):
+        """The checks are duck-typed; an unvalidated dict gets the same reading."""
+        state = _state()
+        state.strategy = type("Strategy", (), {})()
+        state.strategy.success_metrics = []
+        state.strategy.measurable_criteria = [{"required_successes": 3, "population": -1}]
+        assessed = di.assess_measurable_criteria(state)
+        self.assertEqual([c.status for c in assessed], [di.STATUS_NOT_MACHINE_CHECKABLE])
+
+    def test_a_zero_count_is_still_read(self):
+        criterion = MeasurableCriterion(required_successes=3, eligible_observations=0)
+        self.assertEqual(criterion.eligible_observations, 0)
+
     def test_an_unreadable_hard_gate_fails_closed(self):
         """Unknown gate status is treated as a gate, so it cannot pass unchecked."""
         criterion = MeasurableCriterion(statement="Retention improves.", hard_gate="maybe")
