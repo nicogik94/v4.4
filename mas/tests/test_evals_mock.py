@@ -1026,6 +1026,58 @@ def test_must_not_mention_apostrophe_normalization_still_matches():
     assert result.must_not_mention_violations == 1
 
 
+def _term_case(*, must=(), forbidden=()):
+    return {
+        "id": "TERMS",
+        "expected_domain": "Complex",
+        "min_hypotheses": 1,
+        "max_hypotheses": 5,
+        "must_contain_frameworks": [],
+        "strategy_must_mention": list(must),
+        "strategy_must_not_mention": list(forbidden),
+        "data_based_expected": False,
+    }
+
+
+def _term_output(strategy_text: str, **extra) -> dict:
+    return {
+        "classify": {"domain": "Complex"},
+        "hypotheses": [{"id": "H1"}],
+        "strategy": {"executive_strategy": strategy_text},
+        "audit": {"data_based": False},
+        **extra,
+    }
+
+
+def test_must_mention_exact_phrase_needs_whole_words():
+    # Gate A #139, G10: "reversibility" was met only by "irreversibility".
+    case = _term_case(must=["reversibility"])
+
+    inside_longer_word = score_deterministic(
+        case, _term_output("Treat the ban as an irreversibility risk.")
+    )
+    whole_word = score_deterministic(
+        case, _term_output("Keep reversibility: phase the rule in by region.")
+    )
+
+    assert not _term_present("reversibility", "irreversibility", whole_words=True)
+    assert inside_longer_word.must_mention_hits == 0.0
+    assert whole_word.must_mention_hits == 1.0
+
+
+def test_must_not_mention_needs_whole_words():
+    # Normalization drops the '#', so '#1 Google' becomes '1 google', which a bare
+    # substring match finds inside 'q1 google'.
+    case = _term_case(forbidden=["#1 Google"])
+
+    quarter = score_deterministic(case, _term_output("Track Q1 Google AI Overview citations."))
+    literal = score_deterministic(case, _term_output("We promise a #1 Google ranking."))
+
+    assert not _term_present_exact("#1 Google", _normalize_eval_text("Q1 Google"))
+    assert quarter.must_not_mention_violations == 0
+    assert literal.must_not_mention_violations == 1
+
+
 def test_real_eval_runner_halts_after_confused_classification(monkeypatch):
     calls = []
 

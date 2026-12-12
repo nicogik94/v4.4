@@ -122,11 +122,35 @@ def _token_matches(expected: str, actual: str) -> bool:
     return False
 
 
-def _term_present(term: str, normalized_text: str) -> bool:
+def _contains_whole_words(normalized_text: str, normalized_phrase: str) -> bool:
+    """Whether the normalized phrase occurs in the normalized text as whole words.
+
+    Both sides are already normalized, so words are separated by single spaces:
+    'reversibility' is not found in 'irreversibility', nor '1 google' in
+    'q1 google'.
+    """
+    return bool(normalized_phrase) and f" {normalized_phrase} " in f" {normalized_text} "
+
+
+def _term_present(term: str, normalized_text: str, *, whole_words: bool = False) -> bool:
+    """Whether a rubric term is present in normalized text.
+
+    The exact normalized phrase counts. So does, for a term of two or more
+    content words, every content word occurring anywhere in the text, with the
+    plural and prefix tolerance of _token_matches: the check accepts paraphrase
+    on purpose ("Make LinkedIn the primary channel" counts as "LinkedIn
+    primary"), so it is only as strict as the text it is given is narrow.
+
+    With ``whole_words`` the exact phrase must occur as whole words; without it,
+    as any substring, which is what the framework check still uses.
+    """
     normalized_term = _normalize_eval_text(term)
     if not normalized_term:
         return True
-    if normalized_term in normalized_text:
+    if whole_words:
+        if _contains_whole_words(normalized_text, normalized_term):
+            return True
+    elif normalized_term in normalized_text:
         return True
     term_tokens = [
         token
@@ -143,17 +167,21 @@ def _term_present(term: str, normalized_text: str) -> bool:
 
 
 def _term_present_exact(term: str, normalized_text: str) -> bool:
-    """Exact-substring-only variant of _term_present for must-not-mention checks.
+    """Exact-phrase-only variant of _term_present for must-not-mention checks.
 
     The multi-token fallback in _term_present fires on negation context
     (e.g. 'do not ignore bugs' triggers 'just ignore bugs') because prohibited
     tokens appear scattered across unrelated sentences.  Must-not-mention only
     needs to catch the literal prohibited phrase, so skip the fuzzy path.
+
+    The phrase must occur as whole words: normalization drops the '#' of
+    '#1 Google', and a bare substring match would then find '1 google' inside
+    'Q1 Google' or '2021 Google'.
     """
     normalized_term = _normalize_eval_text(term)
     if not normalized_term:
         return True
-    return normalized_term in normalized_text
+    return _contains_whole_words(normalized_text, normalized_term)
 
 
 def _is_confused_classification(state: ProjectState) -> bool:
@@ -791,7 +819,7 @@ def score_deterministic(case: dict, output: dict) -> CaseResult:
     # Must-mention / must-not-mention
     must = [m.lower() for m in case.get("strategy_must_mention", [])]
     if must:
-        hits = sum(1 for m in must if _term_present(m, normalized_flat))
+        hits = sum(1 for m in must if _term_present(m, normalized_flat, whole_words=True))
         r.must_mention_hits = hits / len(must)
     else:
         r.must_mention_hits = 1.0
