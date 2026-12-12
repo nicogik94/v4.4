@@ -54,6 +54,7 @@ from report_quality import (
     threshold_section_classification,
 )
 import report_freshness
+from decision_integrity import classify_control_provenance, control_surface_threshold
 from hypothesis_coverage import assess_hypothesis_variable_coverage
 from monitoring_templates import monitoring_template_xlsx_bytes
 from state import REPORT_MODE_DECISION_MEMO_PILOT_PLAN, ProjectState
@@ -3000,15 +3001,40 @@ def summarize_monitoring(state: ProjectState) -> str:
         "### Circuit Breakers",
         _markdown_table(
             [["Strategy / control", "Trip condition", "Reset condition", "Operator action"]]
-            + [[item.strategy_ref, item.trip, item.reset, "Pause or change course only after operator review confirms the trip condition."] for item in state.monitor.circuit_breakers]
+            + [
+                [
+                    item.strategy_ref,
+                    _guarded_threshold(item.trip, item, state),
+                    item.reset,
+                    "Pause or change course only after operator review confirms the trip condition.",
+                ]
+                for item in state.monitor.circuit_breakers
+            ]
         ),
         "### Canaries",
         _markdown_table(
             [["Signal", "Expected direction", "Review window", "What it means", "Operator action"]]
-            + [[item.signal, item.direction, item.window, item.meaning, "Investigate the early-warning signal before changing the plan."] for item in state.monitor.canaries]
+            + [
+                [
+                    _guarded_threshold(item.signal, item, state),
+                    item.direction,
+                    item.window,
+                    _guarded_threshold(item.meaning, item, state),
+                    "Investigate the early-warning signal before changing the plan.",
+                ]
+                for item in state.monitor.canaries
+            ]
         ),
     ]
     return "\n\n".join(lines)
+
+
+def _guarded_threshold(value: Any, control: Any, state: ProjectState) -> str:
+    """P0-3: a control's threshold text, labelled when its provenance is unverified.
+
+    The monitoring workbook applies the same rule; the dossier must not show the
+    same figure as an authoritative condition."""
+    return control_surface_threshold(value, classify_control_provenance(control, state)[0])
 
 
 def summarize_policy(state: ProjectState) -> str:

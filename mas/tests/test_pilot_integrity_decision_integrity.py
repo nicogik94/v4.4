@@ -1138,6 +1138,50 @@ class TestControlSurfaceAfterRendering(unittest.TestCase):
         self.assertNotIn(di.ADVISORY_THRESHOLD_PREFIX, rows[0].warning_sign)
 
 
+class TestClientDeliverablesLabelUnverifiedThresholds(unittest.TestCase):
+    """Review finding: the guard covered the monitoring workbook only. The client
+    dossier's Circuit Breakers / Canaries tables and the delivery package's
+    review triggers wrote the same unverified trip as a plain condition."""
+
+    VERIFIED = ThresholdProvenance(provenance_class="operator_stated", operator_reference="Operator floor")
+
+    def _dossier_rows(self, state: ProjectState, needle: str) -> list[str]:
+        from exporters import summarize_monitoring
+
+        return [line for line in summarize_monitoring(state).splitlines() if needle in line]
+
+    def test_the_dossier_labels_an_unverified_trip(self):
+        rows = self._dossier_rows(_monitor_state(), "$800")
+        self.assertEqual(len(rows), 1)
+        self.assertIn(di.ADVISORY_THRESHOLD_PREFIX, rows[0])
+
+    def test_the_dossier_keeps_a_verified_trip_as_written(self):
+        rows = self._dossier_rows(_monitor_state(self.VERIFIED), "$800")
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn(di.ADVISORY_THRESHOLD_PREFIX, rows[0])
+
+    def test_the_dossier_labels_an_unverified_canary(self):
+        state = _state()
+        state.monitor = MonitorOutput(
+            canaries=[MonitorCanary(signal="Margin below 12%", direction="down", window="14d", meaning="Erosion")]
+        )
+        rows = self._dossier_rows(state, "12%")
+        self.assertEqual(len(rows), 1)
+        self.assertIn(di.ADVISORY_THRESHOLD_PREFIX, rows[0])
+
+    def test_review_triggers_built_from_trips_are_labelled(self):
+        from client_delivery.extract import build_delivery_package
+
+        for provenance, labelled in ((None, True), (self.VERIFIED, False)):
+            with self.subTest(verified=not labelled):
+                state = _monitor_state(provenance)
+                state.strategy.reentry_check = ""
+                triggers = [str(t) for t in build_delivery_package(state).review.reentry_triggers]
+                carrying = [t for t in triggers if "$800" in t]
+                self.assertEqual(len(carrying), 1, triggers)
+                self.assertEqual(di.ADVISORY_THRESHOLD_PREFIX in carrying[0], labelled)
+
+
 class TestMalformedOptionalFieldsDoNotFailThePhase(unittest.TestCase):
     """Review finding: the new fields are optional and model-generated, but one
     malformed value made StrategyOutput/MonitorOutput raise, which costs a
