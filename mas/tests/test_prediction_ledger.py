@@ -743,6 +743,66 @@ class TestThresholdUnits(_LedgerStoreTestCase):
         self.assertIn("String(r.threshold_value) + (r.threshold_unit || '')", html)
 
 
+class TestWithdrawalRetry(_LedgerStoreTestCase):
+    """Codex P2: a failed withdrawal must not lose its retry trigger."""
+
+    async def _fail_withdrawal(self, state: ProjectState, reason: str = "operator_edit:strategy") -> dict:
+        with patch.object(pl, "_pool", new=AsyncMock(side_effect=ConnectionError("db down"))):
+            return await pl.withdraw_predictions(state, reason=reason)
+
+    async def test_a_failed_withdrawal_keeps_a_marker_and_the_next_one_supersedes(self):
+        state = _state()
+        await self._finalize(state)
+        pending = len(await self._rows(state, "pending"))
+        self.assertGreater(pending, 0)
+
+        failed = await self._fail_withdrawal(state)
+        self.assertEqual(failed, {"status": "failed", "error_type": "ConnectionError"})
+        marker = state.prediction_ledger[pl.PENDING_WITHDRAWAL]
+        self.assertEqual(marker["reason"], "operator_edit:strategy")
+        self.assertNotIn("predictions", state.prediction_ledger)
+        self.assertEqual(len(await self._rows(state, "pending")), pending)
+
+        retried = await pl.withdraw_if_strategy_invalidated(state, ["strategy"], reason="upstream_rerun:plan")
+        self.assertEqual(retried, {"status": "withdrawn", "superseded": pending})
+        self.assertEqual(state.prediction_ledger, {})
+        self.assertEqual(await self._rows(state, "pending"), [])
+        reasons = {e["payload"]["reason"] for e in self._events(state, "prediction.superseded")}
+        self.assertEqual(reasons, {"upstream_rerun:plan"})
+
+    async def test_the_marker_survives_a_save_and_warns_before_delivery(self):
+        import store
+
+        state = _state()
+        await self._finalize(state)
+        await self._fail_withdrawal(state)
+        await store.save(state)
+        loaded = await store.load(state.project_id)
+        self.assertIn(pl.PENDING_WITHDRAWAL, loaded.prediction_ledger)
+
+        readiness = build_delivery_review_readiness(loaded.project_id, loaded)
+        self.assertIn(pl.WARNING_MESSAGES[pl.WARNING_WITHDRAWAL_PENDING], readiness.review_warnings)
+        self.assertFalse(any("prediction" in reason.lower() for reason in readiness.blocking_reasons))
+
+        self.assertEqual((await pl.withdraw_predictions(loaded, reason="workflow_resume:plan"))["status"], "withdrawn")
+        self.assertEqual(await self._rows(loaded, "pending"), [])
+
+    async def test_a_report_finalization_after_a_failed_withdrawal_supersedes_stale_keys(self):
+        state = _state()
+        await self._finalize(state)
+        stale = {r["prediction_key"] for r in await self._rows(state, "pending")}
+        await self._fail_withdrawal(state)
+
+        state.strategy.measurable_criteria = []
+        state.strategy.success_metrics = []
+        ledger = await self._finalize(state)
+        self.assertNotIn(pl.PENDING_WITHDRAWAL, ledger)
+        derived = {item["prediction_key"] for item in ledger["predictions"]}
+        self.assertTrue(stale - derived)
+        still_pending = {r["prediction_key"] for r in await self._rows(state, "pending")}
+        self.assertEqual(still_pending, derived)
+
+
 class TestPromptIsolation(unittest.TestCase):
     """The ledger is an operator record: no prompt builder may read it (cf. #135)."""
 

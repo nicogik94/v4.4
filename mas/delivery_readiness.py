@@ -255,7 +255,8 @@ def _prediction_ledger_signal(state: ProjectState) -> tuple[dict[str, Any], list
 
     ledger = getattr(state, "prediction_ledger", None) or {}
     signal = {
-        "available": bool(ledger),
+        "available": bool(ledger) and prediction_ledger.PENDING_WITHDRAWAL not in ledger,
+        "withdrawal_pending": prediction_ledger.PENDING_WITHDRAWAL in ledger,
         "schema_version": ledger.get("schema_version", ""),
         "prediction_count": len(ledger.get("predictions") or []),
         "rejected_count": len(ledger.get("rejected") or []),

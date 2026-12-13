@@ -112,6 +112,9 @@ REASON_DUPLICATE = "duplicate_prediction"
 
 WARNING_NO_VALID = "no_valid_predictions"
 WARNING_NO_PRIMARY = "no_primary_decision_prediction"
+WARNING_WITHDRAWAL_PENDING = "withdrawal_pending"
+# Key of the marker a failed withdrawal leaves on state.prediction_ledger.
+PENDING_WITHDRAWAL = "pending_withdrawal"
 
 WARNING_MESSAGES = {
     WARNING_NO_VALID: (
@@ -121,6 +124,10 @@ WARNING_MESSAGES = {
     WARNING_NO_PRIMARY: (
         "No verifiable prediction is tied to the primary decision's success "
         "criteria; only secondary predictions were recorded."
+    ),
+    WARNING_WITHDRAWAL_PENDING: (
+        "Predictions of a replaced or invalidated strategy could not be withdrawn; "
+        "they stay pending until the next invalidation or report finalization retries."
     ),
 }
 
@@ -885,11 +892,15 @@ async def withdraw_predictions(state: Any, *, reason: str, pool: Any = None) -> 
     showing expectations of a withdrawn plan. The next report finalization
     derives again; a key it derives again is reinstated. Resolved and expired
     rows are never touched. Acts only when a ledger was recorded; fail-soft.
+
+    When the database write fails, the ledger keeps a withdrawal marker in
+    place of the predictions, so the saved state still triggers the next
+    withdrawal and the operator is warned. A later report finalization
+    replaces the marker and its sync supersedes every key it no longer derives.
     """
     project_id = _text(getattr(state, "project_id", ""))
     if not getattr(state, "prediction_ledger", None) or not project_id:
         return {"status": "skipped"}
-    state.prediction_ledger = {}
     try:
         pool = pool if pool is not None else await _pool()
         if pool is None:
@@ -904,7 +915,18 @@ async def withdraw_predictions(state: Any, *, reason: str, pool: Any = None) -> 
                 superseded = [row["prediction_key"] for row in await conn.fetch(_SUPERSEDE_SQL, project_id, [])]
     except Exception as exc:
         logger.warning(f"withdrawing predictions failed for {project_id}: {type(exc).__name__}")
-        return {"status": "failed", "error_type": type(exc).__name__}
+        result = {"status": "failed", "error_type": type(exc).__name__}
+        state.prediction_ledger = {
+            PENDING_WITHDRAWAL: {
+                "reason": reason,
+                "error_type": result["error_type"],
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+            },
+            "warnings": [WARNING_WITHDRAWAL_PENDING],
+            "persistence": result,
+        }
+        return result
+    state.prediction_ledger = {}
     for key in superseded:
         await _append_event(project_id, "prediction.superseded", {"prediction_key": key, "reason": reason})
     return {"status": "withdrawn", "superseded": len(superseded)}
