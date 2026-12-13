@@ -1154,5 +1154,52 @@ class TestStrategyPromptAsksForTheFields(unittest.TestCase):
         self.assertEqual((criterion.comparator, criterion.threshold_value, criterion.due), ("<", 4.31, "2027-01-15"))
 
 
+class TestStrategyPromptStatesToday(unittest.TestCase):
+    """Pilot run 2 dated every criterion in 2025 on 2026-12-13: the model had no clock."""
+
+    PINNED = date(2031, 5, 6)
+
+    def _state(self, name: str) -> ProjectState:
+        from tests.test_workflow_runner import make_completed_state
+
+        return make_completed_state(name)
+
+    def test_the_strategy_prompt_carries_the_injected_date(self):
+        import orchestrator
+
+        prompt = orchestrator.build_strategy_prompt(self._state("today-strategy"), today=self.PINNED)
+        self.assertIn("today is 2031-05-06 (YYYY-MM-DD)", prompt)
+        self.assertIn("Every absolute date in due or review_date must be after 2031-05-06", prompt)
+        self.assertIn('prefer one horizon counted from today ("6 weeks", "Day 30")', prompt)
+        # Beside the due and review_date instructions, not somewhere else.
+        dates_at = prompt.index("today is 2031-05-06")
+        self.assertLess(prompt.index("Never put two dates or a description in due."), dates_at)
+        self.assertLess(prompt.index("review_date, confidence, and reentry_check must be terse"), dates_at)
+        self.assertLess(dates_at, prompt.index("Return JSON:"))
+
+    def test_the_recovery_prompt_carries_the_injected_date(self):
+        import orchestrator
+
+        recovery = orchestrator.build_strategy_recovery_prompt(
+            self._state("today-recovery"), stop_reason="max_tokens", initial_response="{}", today=self.PINNED
+        )
+        self.assertIn("Today is 2031-05-06 (YYYY-MM-DD).", recovery)
+        self.assertIn("An absolute review_date must be after 2031-05-06", recovery)
+        self.assertLess(recovery.index("Today is 2031-05-06"), recovery.index("UNTRUSTED RECOVERED CONTENT"))
+        self.assertLessEqual(len(recovery), orchestrator.STRATEGY_RECOVERY_PROMPT_MAX_CHARS)
+
+    def test_without_a_date_both_prompts_use_todays_utc_date(self):
+        import orchestrator
+
+        before = datetime.now(timezone.utc).date().isoformat()
+        prompt = orchestrator.build_strategy_prompt(self._state("today-default"))
+        recovery = orchestrator.build_strategy_recovery_prompt(
+            self._state("today-default-recovery"), stop_reason="max_tokens", initial_response="{}"
+        )
+        after = datetime.now(timezone.utc).date().isoformat()
+        self.assertTrue(any(f"today is {d} (YYYY-MM-DD)" in prompt for d in {before, after}))
+        self.assertTrue(any(f"Today is {d} (YYYY-MM-DD)." in recovery for d in {before, after}))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
