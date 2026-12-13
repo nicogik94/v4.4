@@ -835,5 +835,324 @@ class TestPromptIsolation(unittest.TestCase):
             self.assertNotIn(marker, prompt, name)
 
 
+
+# ══════════════════════════════════════════════════════════════════════════
+# Structured criterion fields: comparator, threshold_value, threshold_unit, due
+# ══════════════════════════════════════════════════════════════════════════
+
+C1_REF = "strategy.measurable_criteria[id=C1]"
+C3_REF = "strategy.measurable_criteria[id=C3]"
+C4_REF = "strategy.measurable_criteria[id=C4]"
+H2_REF = "strategy.preliminary_verdicts[id=H2]"
+# The first pilot run's review_date, verbatim: two milestones in one field.
+TWO_DATE_REVIEW = "End of Week 2 (after benchmark suite completes); then end of Week 4 (after Sonnet canary Gate A)"
+
+
+def _with_criteria(*extra: MeasurableCriterion, **strategy_overrides) -> ProjectState:
+    state = _state(**strategy_overrides)
+    state.strategy.measurable_criteria = list(state.strategy.measurable_criteria) + list(extra)
+    return state
+
+
+def _cost_criterion(**fields) -> MeasurableCriterion:
+    values = {"criterion_id": "C3", "statement": "Mean run cost stays under the ceiling",
+              "comparator": "<", "threshold_value": 4.31}
+    values.update(fields)
+    return MeasurableCriterion(**values)
+
+
+class TestStructuredCriterionThreshold(unittest.TestCase):
+    def test_a_stated_threshold_is_read_when_there_is_no_count(self):
+        ledger = _derive(_with_criteria(_cost_criterion()))
+        c3 = next(p for p in ledger["predictions"] if p["source_ref"] == C3_REF)
+        self.assertEqual((c3["comparator"], c3["threshold_value"], c3["threshold_unit"]), ("<", 4.31, ""))
+        self.assertTrue(c3["primary_decision"])
+        self.assertEqual(c3["metric"], "Mean run cost stays under the ceiling")
+
+    def test_a_percentage_threshold_keeps_its_unit_and_its_own_key(self):
+        percent = _by_ref(_derive(_with_criteria(_cost_criterion(comparator="<=", threshold_value=1, threshold_unit="%"))), C3_REF)
+        bare = _by_ref(_derive(_with_criteria(_cost_criterion(comparator="<=", threshold_value=1))), C3_REF)
+        self.assertEqual((percent["comparator"], percent["threshold_value"], percent["threshold_unit"]), ("<=", 1.0, "%"))
+        self.assertNotIn("reasons", percent)
+        self.assertNotEqual(percent["prediction_key"], bare["prediction_key"])
+
+    def test_required_successes_wins_and_keeps_the_count_key(self):
+        before = _by_ref(_derive(_state()), C1_REF)
+        state = _state()
+        state.strategy.measurable_criteria[0].comparator = "<"
+        state.strategy.measurable_criteria[0].threshold_value = 99
+        state.strategy.measurable_criteria[0].threshold_unit = "%"
+        after = _by_ref(_derive(state), C1_REF)
+        self.assertEqual((after["comparator"], after["threshold_value"], after["threshold_unit"]), (">=", 3.0, ""))
+        self.assertEqual(after["prediction_key"], before["prediction_key"])
+
+    def test_a_unit_the_outcomes_table_cannot_store_is_rejected_not_dropped(self):
+        c3 = _by_ref(_derive(_with_criteria(_cost_criterion(threshold_unit="USD"))), C3_REF)
+        self.assertIn(pl.REASON_UNSUPPORTED_THRESHOLD_UNIT, c3["reasons"])
+        self.assertEqual(c3["threshold_unit"], "USD")
+
+    def test_a_half_stated_threshold_is_rejected(self):
+        no_value = _by_ref(_derive(_with_criteria(_cost_criterion(threshold_value=None))), C3_REF)
+        self.assertIn(pl.REASON_MISSING_THRESHOLD, no_value["reasons"])
+        no_comparator = _by_ref(_derive(_with_criteria(_cost_criterion(comparator=None))), C3_REF)
+        self.assertIn(pl.REASON_MISSING_COMPARATOR, no_comparator["reasons"])
+
+    def test_threshold_text_in_the_statement_alone_is_never_read(self):
+        for statement in (
+            "Run cost < 4.31 after migration",
+            "Parse-failure rate ≤ 4.x baseline + 1 percentage point",
+            "Score ≥ current baseline",
+            "Token ratio between 0.85 and 1.15",
+        ):
+            c3 = _by_ref(_derive(_with_criteria(MeasurableCriterion(criterion_id="C3", statement=statement))), C3_REF)
+            self.assertIn(pl.REASON_MISSING_THRESHOLD, c3["reasons"], statement)
+            self.assertIsNone(c3["threshold_value"], statement)
+
+
+class TestStructuredCriterionDueDate(unittest.TestCase):
+    def test_the_criterions_own_iso_date_wins_over_review_date(self):
+        c3 = _by_ref(_derive(_with_criteria(_cost_criterion(due="2027-02-01"))), C3_REF)
+        self.assertEqual(c3["due_date"], "2027-02-01")
+        self.assertEqual(c3["due_date_basis"], f"{C3_REF}.due: 2027-02-01")
+        # The others still take review_date ("Day 90" from 2026-12-01).
+        self.assertEqual(_by_ref(_derive(_with_criteria(_cost_criterion(due="2027-02-01"))), C1_REF)["due_date"], "2027-03-01")
+
+    def test_an_own_relative_horizon_is_anchored_to_the_strategy_run(self):
+        c3 = _by_ref(_derive(_with_criteria(_cost_criterion(due="6 weeks"))), C3_REF)
+        self.assertEqual(c3["due_date"], "2027-01-12")
+
+    def test_criteria_resolving_at_different_times_get_different_dates(self):
+        state = _with_criteria(
+            _cost_criterion(due="2 weeks"),
+            _cost_criterion(criterion_id="C4", statement="Quality score holds", comparator=">=", threshold_value=80,
+                            due="4 weeks"),
+        )
+        ledger = _derive(state)
+        self.assertEqual(_by_ref(ledger, C3_REF)["due_date"], "2026-12-15")
+        self.assertEqual(_by_ref(ledger, C4_REF)["due_date"], "2026-12-29")
+
+    def test_an_unreadable_own_due_date_rejects_without_falling_back_to_review_date(self):
+        c3 = _by_ref(_derive(_with_criteria(_cost_criterion(due="End of Week 2"))), C3_REF)
+        self.assertIsNone(c3["due_date"])
+        self.assertIn(pl.REASON_UNREADABLE_DUE_DATE, c3["reasons"])
+        self.assertEqual(c3["due_date_basis"], f"{C3_REF}.due: End of Week 2")
+
+    def test_a_non_text_due_is_rejected_not_ignored(self):
+        c3 = _by_ref(_derive(_with_criteria(_cost_criterion(due=30))), C3_REF)
+        self.assertIsNone(c3["due_date"])
+        self.assertIn(pl.REASON_UNREADABLE_DUE_DATE, c3["reasons"])
+
+    def test_a_blank_or_absent_due_uses_review_date(self):
+        for due in (None, "", "   "):
+            c3 = _by_ref(_derive(_with_criteria(_cost_criterion(due=due))), C3_REF)
+            self.assertEqual(c3["due_date"], "2027-03-01", repr(due))
+            self.assertTrue(c3["due_date_basis"].startswith("strategy.review_date: "), repr(due))
+
+    def test_an_own_due_date_past_or_today_is_not_future(self):
+        c3 = _by_ref(_derive(_with_criteria(_cost_criterion(due="2026-12-12"))), C3_REF)
+        self.assertEqual(c3["reasons"], [pl.REASON_DUE_DATE_NOT_FUTURE])
+
+    def test_the_own_due_date_is_not_part_of_the_key(self):
+        a = _by_ref(_derive(_with_criteria(_cost_criterion(due="2027-02-01"))), C3_REF)
+        b = _by_ref(_derive(_with_criteria(_cost_criterion(due="8 weeks"))), C3_REF)
+        c = _by_ref(_derive(_with_criteria(_cost_criterion())), C3_REF)
+        self.assertEqual({a["prediction_key"], b["prediction_key"], c["prediction_key"]}, {a["prediction_key"]})
+
+
+class TestTwoDateReviewDateRegression(unittest.TestCase):
+    """First pilot run: one review_date naming two milestones rejected all 18 candidates.
+
+    It must still be rejected, never resolved by picking one of the two dates.
+    """
+
+    def _state(self) -> ProjectState:
+        state = _state(review_date=TWO_DATE_REVIEW)
+        state.monitor.canaries[0].window = ""  # falls back to review_date
+        return state
+
+    def test_parse_due_date_still_refuses_it(self):
+        anchor = datetime(2026, 12, 1, 10)
+        self.assertEqual(pl.parse_due_date(TWO_DATE_REVIEW, anchor), (None, pl.REASON_UNREADABLE_DUE_DATE))
+        self.assertEqual(pl.parse_due_date("End of Week 2", anchor), (None, pl.REASON_UNREADABLE_DUE_DATE))
+
+    def test_every_source_is_rejected_and_told_why(self):
+        ledger = _derive(self._state())
+        self.assertEqual(ledger["predictions"], [])
+        self.assertEqual(ledger["warnings"], [pl.WARNING_NO_VALID])
+        for ref in (C1_REF, "strategy.measurable_criteria[id=C2]", H2_REF, "monitor.canaries[0]"):
+            item = _by_ref(ledger, ref)
+            self.assertIsNone(item["due_date"], ref)
+            self.assertIn(pl.REASON_UNREADABLE_DUE_DATE, item["reasons"], ref)
+            self.assertIn(pl.REASON_AMBIGUOUS_DUE_DATE, item["reasons"], ref)
+        self.assertEqual(ledger["retained_keys"], [])
+
+    def test_a_single_unreadable_date_is_not_called_ambiguous(self):
+        reasons = _reasons(_derive(_state(review_date="End of Week 2")), C1_REF)
+        self.assertIn(pl.REASON_UNREADABLE_DUE_DATE, reasons)
+        self.assertNotIn(pl.REASON_AMBIGUOUS_DUE_DATE, reasons)
+
+    def test_an_own_two_date_due_is_rejected_too(self):
+        c3 = _by_ref(_derive(_with_criteria(_cost_criterion(due=TWO_DATE_REVIEW))), C3_REF)
+        self.assertEqual(c3["reasons"][:2], [pl.REASON_UNREADABLE_DUE_DATE, pl.REASON_AMBIGUOUS_DUE_DATE])
+
+    def test_a_criterion_with_its_own_date_is_no_longer_blocked_by_it(self):
+        state = _with_criteria(_cost_criterion(due="2027-01-15"), review_date=TWO_DATE_REVIEW)
+        ledger = _derive(state)
+        self.assertEqual([p["source_ref"] for p in ledger["predictions"]], [C3_REF])
+        self.assertIn(pl.REASON_AMBIGUOUS_DUE_DATE, _reasons(ledger, C1_REF))
+
+
+class TestDiagnosticReasons(unittest.TestCase):
+    """ambiguous_* only explain a rejection; they never reject on their own."""
+
+    def test_a_compound_criterion_statement_explains_its_missing_threshold(self):
+        criterion = MeasurableCriterion(criterion_id="C3", statement="Agreement >= 95% AND kappa >= 0.90")
+        reasons = _reasons(_derive(_with_criteria(criterion)), C3_REF)
+        self.assertIn(pl.REASON_MISSING_THRESHOLD, reasons)
+        self.assertIn(pl.REASON_AMBIGUOUS_THRESHOLD, reasons)
+
+    def test_a_compound_confirm_explains_the_hypothesis_rejection(self):
+        state = _state()
+        state.hypotheses[1].confirm = ">=95% agreement AND Fleiss kappa >=0.90"
+        reasons = _reasons(_derive(state), H2_REF)
+        self.assertIn(pl.REASON_MISSING_THRESHOLD, reasons)
+        self.assertIn(pl.REASON_AMBIGUOUS_THRESHOLD, reasons)
+
+    def test_one_comparison_against_a_baseline_is_missing_not_ambiguous(self):
+        criterion = MeasurableCriterion(criterion_id="C3", statement="Failure rate ≤ 4.x baseline + 1 percentage point")
+        reasons = _reasons(_derive(_with_criteria(criterion)), C3_REF)
+        self.assertIn(pl.REASON_MISSING_THRESHOLD, reasons)
+        self.assertNotIn(pl.REASON_AMBIGUOUS_THRESHOLD, reasons)
+
+    def test_an_arrow_is_not_a_comparison(self):
+        criterion = MeasurableCriterion(criterion_id="C3", statement="H1 -> pilot -> rollout")
+        self.assertNotIn(pl.REASON_AMBIGUOUS_THRESHOLD, _reasons(_derive(_with_criteria(criterion)), C3_REF))
+
+    def test_a_criterion_with_a_threshold_is_not_flagged_for_its_wording(self):
+        state = _with_criteria(_cost_criterion(statement="Cost < 4.31 and latency < 2 s"))
+        self.assertIn(C3_REF, [p["source_ref"] for p in _derive(state)["predictions"]])
+
+    def test_diagnostics_never_appear_alone(self):
+        state = _with_criteria(
+            MeasurableCriterion(criterion_id="C3", statement="A >= 1 OR B <= 2"),
+            review_date=TWO_DATE_REVIEW,
+        )
+        state.hypotheses[1].confirm = ">1 and <5"
+        ledger = _derive(state)
+        self.assertEqual(ledger["predictions"], [])
+        for item in ledger["rejected"]:
+            if pl.REASON_AMBIGUOUS_DUE_DATE in item["reasons"]:
+                self.assertIn(pl.REASON_UNREADABLE_DUE_DATE, item["reasons"])
+            if pl.REASON_AMBIGUOUS_THRESHOLD in item["reasons"]:
+                self.assertIn(pl.REASON_MISSING_THRESHOLD, item["reasons"])
+
+
+class TestCriterionFieldReading(unittest.TestCase):
+    """A malformed structured field is read as absent, never coerced into a value."""
+
+    def test_comparators(self):
+        for raw, read in ((">=", ">="), ("≥", ">="), (" ≤ ", "<="), ("<", "<"), ("=", "=")):
+            self.assertEqual(MeasurableCriterion(comparator=raw).comparator, read, raw)
+        for raw in ("less than", "=>", "==", "", 1, None, [">"]):
+            self.assertIsNone(MeasurableCriterion(comparator=raw).comparator, repr(raw))
+
+    def test_threshold_values(self):
+        self.assertEqual(MeasurableCriterion(threshold_value=4.31).threshold_value, 4.31)
+        self.assertEqual(MeasurableCriterion(threshold_value=" 4.31 ").threshold_value, 4.31)
+        self.assertEqual(MeasurableCriterion(threshold_value=-2).threshold_value, -2.0)
+        for raw in ("$4.31", "4.x", "4,31", "70%", "", float("nan"), float("inf"), True, None, {"v": 1}):
+            self.assertIsNone(MeasurableCriterion(threshold_value=raw).threshold_value, repr(raw))
+
+    def test_an_unreadable_unit_voids_the_value_with_it(self):
+        for raw in (5, ["%"], "x" * 40):
+            criterion = MeasurableCriterion(comparator="<", threshold_value=4.31, threshold_unit=raw)
+            self.assertIsNone(criterion.threshold_value, repr(raw))
+            self.assertEqual(criterion.threshold_unit, "", repr(raw))
+        kept = MeasurableCriterion(comparator="<", threshold_value=4.31, threshold_unit=" % ")
+        self.assertEqual((kept.threshold_value, kept.threshold_unit), (4.31, "%"))
+        self.assertEqual(MeasurableCriterion(threshold_value=4.31, threshold_unit=None).threshold_value, 4.31)
+
+    def test_due_is_kept_as_written_or_absent(self):
+        self.assertEqual(MeasurableCriterion(due=" 2027-01-15 ").due, "2027-01-15")
+        self.assertEqual(MeasurableCriterion(due="End of Week 2").due, "End of Week 2")
+        for raw in (None, "", "  "):
+            self.assertIsNone(MeasurableCriterion(due=raw).due, repr(raw))
+        self.assertEqual(MeasurableCriterion(due=30).due, "30")
+        self.assertEqual(MeasurableCriterion(due={"week": 2}).due, '{"week": 2}')
+
+    def test_a_legacy_criterion_has_none_of_the_new_fields(self):
+        criterion = StrategyOutput(measurable_criteria=[{"criterion_id": "C1", "required_successes": 3}]).measurable_criteria[0]
+        self.assertEqual(
+            (criterion.comparator, criterion.threshold_value, criterion.threshold_unit, criterion.due),
+            (None, None, "", None),
+        )
+
+    def test_the_fields_round_trip_through_a_saved_state(self):
+        state = _with_criteria(_cost_criterion(threshold_unit="%", due="6 weeks"))
+        restored = ProjectState.model_validate_json(state.model_dump_json())
+        c3 = restored.strategy.measurable_criteria[-1]
+        self.assertEqual((c3.comparator, c3.threshold_value, c3.threshold_unit, c3.due), ("<", 4.31, "%", "6 weeks"))
+
+
+class TestStructuredCriterionPersistence(_LedgerStoreTestCase):
+    async def test_a_stated_threshold_and_its_own_due_date_are_stored(self):
+        state = _with_criteria(_cost_criterion(comparator="<=", threshold_value=1, threshold_unit="%", due="2027-01-15"))
+        await self._finalize(state)
+        row = next(r for r in await self._rows(state) if r["source_ref"] == C3_REF)
+        self.assertEqual((row["comparator"], row["threshold_value"], row["threshold_unit"], row["due_date"]),
+                         ("<=", 1.0, "%", "2027-01-15"))
+
+    async def test_an_unsupported_unit_is_never_persisted(self):
+        state = _with_criteria(_cost_criterion(threshold_unit="USD", due="2027-01-15"))
+        await self._finalize(state)
+        self.assertNotIn(C3_REF, [r["source_ref"] for r in await self._rows(state)])
+
+
+class TestStrategyPromptAsksForTheFields(unittest.TestCase):
+    def test_the_strategy_prompt_states_the_fields_and_their_formats(self):
+        import orchestrator
+        from tests.test_workflow_runner import make_completed_state
+
+        prompt = orchestrator.build_strategy_prompt(make_completed_state("criterion-fields"))
+        self.assertIn('"hard_gate":false,"comparator":null,"threshold_value":null,"threshold_unit":"","due":null}', prompt)
+        for phrase in (
+            "When required_successes is set, leave comparator and threshold_value null.",
+            "one date as YYYY-MM-DD",
+            "Never put two dates or a description in due.",
+            '"%" for a percentage, otherwise empty',
+        ):
+            self.assertIn(phrase, prompt)
+        # review_date and the hypothesis confirm keep their wording.
+        self.assertIn('"review_date":"",', prompt)
+        self.assertIn("review_date, confidence, and reentry_check must be terse contractual values.", prompt)
+        self.assertIn('"confirm":"threshold"', orchestrator.build_hypotheses_prompt(make_completed_state("confirm")))
+
+    def test_the_recovery_contract_still_leaves_criteria_to_the_carry_over(self):
+        import orchestrator
+        from tests.test_workflow_runner import make_completed_state
+
+        recovery = orchestrator.build_strategy_recovery_prompt(
+            make_completed_state("criterion-recovery"), stop_reason="max_tokens", initial_response="{}"
+        )
+        self.assertNotIn("measurable_criteria", recovery)
+        self.assertEqual(orchestrator.STRATEGY_CARRIED_OPTIONAL_KEYS, ("measurable_criteria",))
+
+    def test_the_new_fields_survive_recovery_carry_over(self):
+        import json
+
+        import orchestrator
+        from tests.test_workflow_runner import make_strategy_payload
+
+        first = make_strategy_payload()
+        first["preliminary_verdicts"] = "not a list"
+        first["measurable_criteria"] = [{
+            "criterion_id": "C3", "statement": "Mean run cost stays under the ceiling",
+            "comparator": "<", "threshold_value": 4.31, "threshold_unit": "", "due": "2027-01-15",
+        }]
+        carried = orchestrator._carry_strategy_optional_values(make_strategy_payload(), json.dumps(first))
+        criterion = StrategyOutput(**carried).measurable_criteria[0]
+        self.assertEqual((criterion.comparator, criterion.threshold_value, criterion.due), ("<", 4.31, "2027-01-15"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
