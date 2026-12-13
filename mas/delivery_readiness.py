@@ -60,6 +60,7 @@ def build_delivery_review_readiness(
         ("evidence_review", _evidence_review_signal),
         ("risk_gate", _risk_gate_signal),
         ("decision_integrity", _decision_integrity_signal),
+        ("prediction_ledger", _prediction_ledger_signal),
         ("phase_state", lambda value: _phase_state_signal(value, workspace_summary)),
         ("approvals", lambda value: _approvals_signal(value, workspace_summary)),
         ("staleness", _staleness_signal),
@@ -242,6 +243,26 @@ def _decision_integrity_signal(state: ProjectState) -> tuple[dict[str, Any], lis
         decision_integrity.delivery_blocking_reasons(state),
         decision_integrity.delivery_review_warnings(state),
     )
+
+
+def _prediction_ledger_signal(state: ProjectState) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Verifiable predictions from the last report finalization.
+
+    Having none is something the operator should know before delivery, never a
+    blocker: the report is still deliverable, it just cannot be checked later.
+    """
+    import prediction_ledger
+
+    ledger = getattr(state, "prediction_ledger", None) or {}
+    signal = {
+        "available": bool(ledger),
+        "schema_version": ledger.get("schema_version", ""),
+        "prediction_count": len(ledger.get("predictions") or []),
+        "rejected_count": len(ledger.get("rejected") or []),
+        "warnings": list(ledger.get("warnings") or []),
+        "persistence": (ledger.get("persistence") or {}).get("status", ""),
+    }
+    return signal, [], prediction_ledger.delivery_review_warnings(state)
 
 
 def _phase_state_signal(

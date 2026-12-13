@@ -1361,6 +1361,11 @@ class ProjectState(BaseModel):
     # because, unlike every other integrity value, it cannot be derived from
     # the rest of the state after the fact.
     build_provenance: dict[str, Any] = Field(default_factory=dict)
+    # Decision ledger (mas/prediction_ledger.py): the verifiable predictions
+    # derived at the last report finalization, the candidates rejected with
+    # their reasons, operator warnings and persistence status. Deterministic
+    # record for the operator; never read by a prompt builder.
+    prediction_ledger: dict[str, Any] = Field(default_factory=dict)
 
     # ═══ v4.3 POLICY LAYER (deterministic enforcement) ═══
     # See mas/policy.py for the enforcement logic. These fields are

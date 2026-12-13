@@ -43,6 +43,7 @@ from decision_objects import ensure_decision_objects
 from clarifications import current_authoritative_answers
 from knowledge.retrieval import evaluate_phase_retrieval
 import decision_integrity
+import prediction_ledger
 import research_evidence_context
 import report_freshness
 import version
@@ -3273,6 +3274,11 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
             generation_metadata,
         )
         _record_research_evidence_attribution_check(state)
+        # Decision ledger: verifiable predictions derived from structured state
+        # and persisted as pending outcomes. Deterministic and fail-soft; it
+        # never changes the report or blocks delivery.
+        prediction_ledger.apply_prediction_ledger(state)
+        await prediction_ledger.sync_predictions(state)
         state.phase_status[phase] = PhaseStatus.COMPLETED
         state.phase_confidence[phase] = 1.0
         _clear_phase_failure(state, phase)

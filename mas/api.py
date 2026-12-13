@@ -18,7 +18,7 @@ from typing import Any
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from cdp.citation_resolvability import (
     CitationResolution,
@@ -122,6 +122,7 @@ from exporters import (
 )
 from config import APP_VERSION, OPERATOR_AUTH_HEADER, get_operator_auth_config
 import decision_integrity
+import prediction_ledger
 from version import get_git_sha
 import store
 import state_coherence
@@ -1191,6 +1192,8 @@ async def patch_phase_output(project_id: str, phase: str, payload: Any = Body(..
 
     _log_operator_edit(state, phase, changed_field_paths, invalidated)
     ensure_decision_objects(state, trigger=f"api.patch_phase:{phase}")
+    if phase == "report":
+        await prediction_ledger.sync_predictions(state)
     await store.save(state)
     return {
         "status": "updated",
@@ -1346,18 +1349,41 @@ async def delete_project(project_id: str):
 # ═══ Outcomes (feedback loop) ═══
 
 class OutcomeRecord(BaseModel):
-    hypothesis_id: str
-    phase: str
-    predicted_probability: float
+    """A realized outcome.
+
+    With ``prediction_id`` it resolves a pending decision-ledger prediction
+    (mas/prediction_ledger.py); the prediction already carries its hypothesis,
+    phase and probability. Without it, the original manual record, which needs
+    all three.
+    """
+
+    prediction_id: str | None = None
+    hypothesis_id: str | None = None
+    phase: str | None = None
+    predicted_probability: float | None = None
     realized: bool
     realized_value: float | None = None
     notes: str = ""
     recorded_by: str = "client"
 
+    @model_validator(mode="after")
+    def _manual_record_is_complete(self):
+        if self.prediction_id is None:
+            missing = [
+                name
+                for name in ("hypothesis_id", "phase", "predicted_probability")
+                if getattr(self, name) is None
+            ]
+            if missing:
+                raise ValueError("missing for a manual outcome: " + ", ".join(missing))
+        return self
+
 
 @app.post("/projects/{project_id}/outcomes", dependencies=[Depends(require_operator_auth)])
 async def record_outcome(project_id: str, outcome: OutcomeRecord):
     """Record a realized outcome. Feeds jobs/update_priors.py the next time it runs."""
+    if outcome.prediction_id is not None:
+        return await _resolve_ledger_prediction(project_id, outcome)
     pool = await store._get_pool()
     if pool is None:
         raise HTTPException(503, "Outcomes require database persistence (set DATABASE_URL)")
@@ -1402,6 +1428,44 @@ async def record_outcome(project_id: str, outcome: OutcomeRecord):
     except Exception as e:
         logger.debug(f"decision event append skipped for outcome ({e})")
     return {"status": "recorded", "project_id": project_id, "hypothesis_id": outcome.hypothesis_id}
+
+
+async def _resolve_ledger_prediction(project_id: str, outcome: OutcomeRecord) -> dict:
+    try:
+        row = await prediction_ledger.resolve_prediction(
+            project_id,
+            outcome.prediction_id,
+            realized=outcome.realized,
+            realized_value=outcome.realized_value,
+            notes=outcome.notes,
+            recorded_by=outcome.recorded_by,
+        )
+    except prediction_ledger.PredictionNotFound:
+        raise HTTPException(404, "Prediction not found for this project")
+    except prediction_ledger.PredictionNotPending as exc:
+        raise HTTPException(409, f"Prediction is already {exc.status}; only a pending prediction can be resolved")
+    return {"status": "resolved", "project_id": project_id, "prediction": row}
+
+
+_PREDICTION_STATUS_FILTERS = ("pending", "overdue", "expired", "resolved", "superseded", "all")
+
+
+@app.get("/projects/{project_id}/predictions")
+async def project_predictions(project_id: str, status: str = "pending"):
+    """Decision-ledger predictions of one project. ``overdue``: pending and past due."""
+    if status not in _PREDICTION_STATUS_FILTERS:
+        raise HTTPException(400, f"status must be one of {list(_PREDICTION_STATUS_FILTERS)}")
+    rows = await prediction_ledger.list_predictions(project_id, status=status)
+    return {"project_id": project_id, "status": status, "predictions": rows}
+
+
+@app.get("/predictions")
+async def predictions_for_review(status: str = "pending"):
+    """Decision-ledger predictions across projects, for the review queue."""
+    if status not in _PREDICTION_STATUS_FILTERS:
+        raise HTTPException(400, f"status must be one of {list(_PREDICTION_STATUS_FILTERS)}")
+    rows = await prediction_ledger.list_predictions(None, status=status)
+    return {"status": status, "predictions": rows}
 
 
 @app.get("/projects/{project_id}/calibration")
@@ -1916,6 +1980,7 @@ def _finalize_phase_output_edit(state: ProjectState, phase: str) -> None:
         # An operator-edited report is still a finalized report, so the same
         # deterministic guarantees apply to it.
         decision_integrity.apply_decision_integrity(state)
+        prediction_ledger.apply_prediction_ledger(state)
     state.phase_summaries[phase] = summarize_phase_output(phase, state)
 
 
