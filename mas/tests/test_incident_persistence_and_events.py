@@ -121,6 +121,14 @@ class _IncidentConn:
 
         return None
 
+    async def fetchval(self, query: str, *args):
+        normalized = " ".join(query.split()).lower()
+        if "from outcomes" in normalized and "prediction_key is not null" in normalized:
+            # This fake stores manual outcomes only, so no hypothesis is
+            # tracked by a decision-ledger prediction.
+            return 0
+        return None
+
 
 class _IncidentPool:
     def __init__(self):

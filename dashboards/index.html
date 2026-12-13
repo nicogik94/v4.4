@@ -5133,7 +5133,7 @@ async function loadReport(pid) {
    ─────────────────────────────────────────────────────────────────────── */
 async function loadCalibration(pid) {
   if (!state.project) return;
-  const [projectCalibRes, priorsRes, frameworkRes] = await Promise.all([
+  const [projectCalibRes, priorsRes, frameworkRes, predictionsRes] = await Promise.all([
     apiGet(`/projects/${pid}/calibration`)
       .then(data => ({ data, error: null }))
       .catch(error => ({ data: null, error })),
@@ -5141,6 +5141,9 @@ async function loadCalibration(pid) {
       .then(data => ({ data, error: null }))
       .catch(error => ({ data: null, error })),
     apiGet('/calibration/framework-performance?days=30')
+      .then(data => ({ data, error: null }))
+      .catch(error => ({ data: null, error })),
+    apiGet(`/projects/${pid}/predictions?status=all`)
       .then(data => ({ data, error: null }))
       .catch(error => ({ data: null, error })),
   ]);
@@ -5155,6 +5158,8 @@ async function loadCalibration(pid) {
     byTemplateDeltasError: null,
     frameworkPerf: frameworkRes.data,
     frameworkPerfError: frameworkRes.error,
+    predictions: predictionsRes.data,
+    predictionsError: predictionsRes.error,
   };
 }
 
@@ -7086,6 +7091,7 @@ function renderCalibrationTab() {
     <div class="calib">
       ${c.projectCalibError ? renderTaxonomyNote(c.projectCalibError, 'selected-project-data') : ''}
       ${renderCalibrationKpis(c.projectCalib)}
+      ${renderPendingPredictions(c.predictions, c.predictionsError)}
       ${renderOutcomeForm()}
       ${renderPriorsPanel(c.priors)}
       ${renderTemplateBuckets(c.metaLearning, c.byTemplateDeltas)}
@@ -7146,6 +7152,83 @@ function renderCalibrationKpis(projectCalib) {
       </div>
     </section>
   `;
+}
+
+/* Decision ledger — "Pending review": verifiable predictions recorded at report
+   finalization (mas/prediction_ledger.py). Resolving one posts to the same
+   outcomes endpoint with prediction_id. A pending or expired prediction can be
+   resolved; a resolved or superseded one is refused by the API (409). */
+function renderPendingPredictions(payload, error) {
+  if (error) {
+    return `
+      <section class="calib-section" id="calib-pending-section">
+        <header class="calib-section-head"><h3>Pending review</h3><span class="meta">unavailable</span></header>
+        <div class="calib-section-body">${renderTaxonomyNote(error, 'selected-project-data')}</div>
+      </section>
+    `;
+  }
+  const rows = Array.isArray(payload?.predictions) ? payload.predictions : [];
+  const pendingOnly = rows.filter(r => r.status === 'pending');
+  const expired = rows.filter(r => r.status === 'expired');
+  const pending = pendingOnly.concat(expired);
+  const overdue = pendingOnly.filter(r => r.overdue).length;
+  const meta = `${pendingOnly.length} pending${overdue ? ` · ${overdue} overdue` : ''}${expired.length ? ` · ${expired.length} expired` : ''}`;
+  const threshold = r => `${escapeHtml(r.comparator || '')} ${r.threshold_value != null ? escapeHtml(String(r.threshold_value) + (r.threshold_unit || '')) : '—'}`;
+  return `
+    <section class="calib-section" id="calib-pending-section">
+      <header class="calib-section-head"><h3>Pending review</h3><span class="meta">${escapeHtml(meta)}</span></header>
+      <div class="calib-section-body">
+        ${pending.length === 0
+          ? `<p class="calib-empty">No predictions to review. They are recorded when a report is finalized with a verifiable metric, threshold, future due date and probability.</p>`
+          : `<div class="calib-table-wrap">
+              <table class="calib-table" id="calib-pending-table">
+                <thead><tr><th>Due</th><th>Metric</th><th>Threshold</th><th class="num">p</th><th>Source</th><th>Owner</th><th>Outcome</th></tr></thead>
+                <tbody>
+                  ${pending.map(r => `
+                    <tr data-prediction-id="${escapeHtml(r.id)}">
+                      <td class="mono">${escapeHtml(r.due_date || '')}${r.overdue ? ' <strong>overdue</strong>' : ''}${r.status === 'expired' ? ' <strong>expired</strong>' : ''}</td>
+                      <td>${escapeHtml(String(r.metric || '').slice(0, 140))}</td>
+                      <td class="mono">${threshold(r)}</td>
+                      <td class="num mono">${r.predicted_probability != null ? Number(r.predicted_probability).toFixed(2) : '—'}</td>
+                      <td>${escapeHtml(r.source || '')}${r.primary_decision ? ' · primary' : ''}</td>
+                      <td>${escapeHtml(r.owner || 'Unassigned')}</td>
+                      <td>
+                        <button class="btn btn-sm calib-pred-resolve" type="button" data-prediction-id="${escapeHtml(r.id)}" data-realized="true">Met</button>
+                        <button class="btn btn-sm calib-pred-resolve" type="button" data-prediction-id="${escapeHtml(r.id)}" data-realized="false">Not met</button>
+                      </td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>`}
+        ${expired.length ? `<p class="calib-empty">${fmtInt(expired.length)} prediction(s) expired unresolved. They are excluded from Brier until resolved, and can still be resolved.</p>` : ''}
+        <div class="calib-form-status" id="calib-pending-status"></div>
+      </div>
+    </section>
+  `;
+}
+
+async function onPredictionResolve(event) {
+  const btn = event.currentTarget;
+  const pid = state.selectedProjectId;
+  const predictionId = btn?.dataset?.predictionId;
+  if (!pid || !predictionId) return;
+  const status = $('calib-pending-status');
+  document.querySelectorAll('.calib-pred-resolve').forEach(b => { b.disabled = true; });
+  try {
+    await apiPost(`/projects/${pid}/outcomes`, {
+      prediction_id: predictionId,
+      realized: btn.dataset.realized === 'true',
+      recorded_by: 'operator-console-v5',
+    });
+    toast('Prediction resolved.', 'ok');
+    await loadCalibration(pid);
+    renderMain();
+  } catch (e) {
+    const info = classifyOperatorError(e, 'selected-project-data');
+    if (status) { status.textContent = `${info.title}. ${info.detail}`; status.className = 'calib-form-status err'; }
+    document.querySelectorAll('.calib-pred-resolve').forEach(b => { b.disabled = false; });
+  }
 }
 
 function renderOutcomeForm() {
@@ -7338,6 +7421,7 @@ function wireCalibration() {
     }
   });
   $('calib-out-submit')?.addEventListener('click', onOutcomeSubmit);
+  document.querySelectorAll('.calib-pred-resolve').forEach(b => b.addEventListener('click', onPredictionResolve));
 }
 
 async function onOutcomeSubmit() {

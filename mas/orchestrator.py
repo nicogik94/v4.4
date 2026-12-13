@@ -43,6 +43,7 @@ from decision_objects import ensure_decision_objects
 from clarifications import current_authoritative_answers
 from knowledge.retrieval import evaluate_phase_retrieval
 import decision_integrity
+import prediction_ledger
 import research_evidence_context
 import report_freshness
 import version
@@ -2680,6 +2681,8 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
                 "Strategy replacement invalidated derived phases: %s",
                 invalidated,
             )
+        # The predictions recorded from the replaced strategy no longer stand.
+        await prediction_ledger.withdraw_predictions(state, reason="strategy_rerun")
 
     prerequisites_met, prerequisite_reason = _phase_prerequisites_met(state, phase)
     if not prerequisites_met:
@@ -3273,6 +3276,11 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
             generation_metadata,
         )
         _record_research_evidence_attribution_check(state)
+        # Decision ledger: verifiable predictions derived from structured state
+        # and persisted as pending outcomes. Deterministic and fail-soft; it
+        # never changes the report or blocks delivery.
+        prediction_ledger.apply_prediction_ledger(state)
+        await prediction_ledger.sync_predictions(state)
         state.phase_status[phase] = PhaseStatus.COMPLETED
         state.phase_confidence[phase] = 1.0
         _clear_phase_failure(state, phase)
@@ -3307,6 +3315,9 @@ async def run_workflow_sequence(
             f"Resuming workflow at {start_phase}; invalidated downstream phases: {invalidated}"
         )
         ensure_decision_objects(state, trigger=f"workflow_resume:{start_phase}")
+        await prediction_ledger.withdraw_if_strategy_invalidated(
+            state, invalidated, reason=f"workflow_resume:{start_phase}"
+        )
 
     sequence = workflow_phase_sequence_for_state(state)
     start_index = sequence.index(start_phase)

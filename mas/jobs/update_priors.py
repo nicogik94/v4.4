@@ -10,6 +10,11 @@ meta-learner is decorative infrastructure.
 Designed to be idempotent: running it twice on the same day just overwrites the
 last snapshot for each phase.
 
+Before computing snapshots it marks decision-ledger predictions whose due date
+has passed without a resolution as expired (sql/v65, mas/prediction_ledger.py).
+An expired prediction keeps realized NULL, so it enters no Brier score unless an
+operator resolves it later.
+
 Usage:
     python -m jobs.update_priors                   # run against $DATABASE_URL
     python -m jobs.update_priors --dry-run         # compute, don't write
@@ -57,6 +62,20 @@ async def fetch_resolved_by_phase(pool, window_days: int) -> dict[str, list[Pred
             Prediction(predicted_probability=r["predicted_probability"], realized=r["realized"])
         )
     return by_phase
+
+
+async def expire_overdue_predictions(pool, dry_run: bool, today: date | None = None) -> int:
+    """Pending predictions past their due date become expired. Fail-soft."""
+    try:
+        import prediction_ledger
+
+        expired = await prediction_ledger.expire_overdue_predictions(pool=pool, dry_run=dry_run, today=today)
+    except Exception as e:
+        logger.warning(f"Expiring overdue predictions failed (is sql/v65 applied?): {type(e).__name__}: {e}")
+        return 0
+    verb = "would expire" if dry_run else "expired"
+    logger.info(f"Decision ledger: {verb} {len(expired)} overdue prediction(s)")
+    return len(expired)
 
 
 async def upsert_snapshot(pool, phase: str, snapshot: dict, dry_run: bool):
@@ -198,6 +217,7 @@ async def main():
 
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=4)
     try:
+        await expire_overdue_predictions(pool, args.dry_run)
         by_phase = await fetch_resolved_by_phase(pool, args.window_days)
         logger.info(f"Found resolved outcomes for {len(by_phase)} phases "
                     f"over {args.window_days}-day window")

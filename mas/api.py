@@ -18,7 +18,7 @@ from typing import Any
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from cdp.citation_resolvability import (
     CitationResolution,
@@ -122,6 +122,7 @@ from exporters import (
 )
 from config import APP_VERSION, OPERATOR_AUTH_HEADER, get_operator_auth_config
 import decision_integrity
+import prediction_ledger
 from version import get_git_sha
 import store
 import state_coherence
@@ -1078,6 +1079,9 @@ async def run_single_phase_endpoint(project_id: str, req: RunPhaseRequest):
             req.phase,
             invalidated,
         )
+    await prediction_ledger.withdraw_if_strategy_invalidated(
+        state, invalidated, reason=f"upstream_rerun:{req.phase}"
+    )
 
     # The manual phase endpoint is a supported entry point and carries its own
     # truthful identity: the project it acts on and the phase it runs.
@@ -1155,6 +1159,8 @@ async def patch_project_input(project_id: str, req: PatchProjectInputRequest):
 
     _log_operator_edit(state, "input", changed_field_paths, invalidated)
     ensure_decision_objects(state, trigger="api.patch_input")
+    if "strategy" in invalidated:
+        await prediction_ledger.withdraw_predictions(state, reason="operator_edit:input")
     await store.save(state)
     return {
         "status": "updated",
@@ -1191,6 +1197,10 @@ async def patch_phase_output(project_id: str, phase: str, payload: Any = Body(..
 
     _log_operator_edit(state, phase, changed_field_paths, invalidated)
     ensure_decision_objects(state, trigger=f"api.patch_phase:{phase}")
+    if phase == "report":
+        await prediction_ledger.sync_predictions(state)
+    elif phase == "strategy" or "strategy" in invalidated:
+        await prediction_ledger.withdraw_predictions(state, reason=f"operator_edit:{phase}")
     await store.save(state)
     return {
         "status": "updated",
@@ -1346,38 +1356,102 @@ async def delete_project(project_id: str):
 # ═══ Outcomes (feedback loop) ═══
 
 class OutcomeRecord(BaseModel):
-    hypothesis_id: str
-    phase: str
-    predicted_probability: float
+    """A realized outcome.
+
+    With ``prediction_id`` it resolves a pending or expired decision-ledger prediction
+    (mas/prediction_ledger.py); the prediction already carries its hypothesis,
+    phase and probability. Without it, the original manual record, which needs
+    all three.
+    """
+
+    prediction_id: str | None = None
+    hypothesis_id: str | None = None
+    phase: str | None = None
+    predicted_probability: float | None = None
     realized: bool
     realized_value: float | None = None
     notes: str = ""
     recorded_by: str = "client"
 
+    @model_validator(mode="after")
+    def _manual_record_is_complete(self):
+        if self.prediction_id is None:
+            missing = [
+                name
+                for name in ("hypothesis_id", "phase", "predicted_probability")
+                if getattr(self, name) is None
+            ]
+            if missing:
+                raise ValueError("missing for a manual outcome: " + ", ".join(missing))
+        return self
 
-@app.post("/projects/{project_id}/outcomes", dependencies=[Depends(require_operator_auth)])
-async def record_outcome(project_id: str, outcome: OutcomeRecord):
-    """Record a realized outcome. Feeds jobs/update_priors.py the next time it runs."""
-    pool = await store._get_pool()
-    if pool is None:
-        raise HTTPException(503, "Outcomes require database persistence (set DATABASE_URL)")
+
+# asyncpg errors raised when the outcomes table predates sql/v65 (a column, the
+# partial unique index named by ON CONFLICT, or the table itself is missing).
+_LEDGER_SCHEMA_ERRORS = frozenset({"UndefinedColumnError", "UndefinedTableError", "InvalidColumnReferenceError"})
+
+
+def _raise_if_ledger_schema_missing(exc: Exception) -> None:
+    if type(exc).__name__ in _LEDGER_SCHEMA_ERRORS:
+        raise HTTPException(
+            503,
+            "The outcomes schema predates the decision ledger: apply sql/v65_decision_ledger_predictions.sql",
+        ) from exc
+
+
+async def _record_manual_outcome(pool, project_id: str, outcome: "OutcomeRecord") -> None:
     async with pool.acquire() as conn:
+        # A hypothesis tracked by a decision-ledger prediction is resolved
+        # through that prediction; a second, manual row would put the same
+        # expectation into Brier twice.
+        tracked = await conn.fetchval(
+            """
+            SELECT count(*) FROM outcomes
+            WHERE project_id = $1::uuid AND hypothesis_id = $2
+              AND prediction_key IS NOT NULL AND status <> 'superseded'
+            """,
+            project_id, outcome.hypothesis_id,
+        )
+        if tracked:
+            raise HTTPException(
+                409,
+                f"{outcome.hypothesis_id} is tracked by a decision-ledger prediction; "
+                "resolve it from the pending predictions instead",
+            )
+        # The partial unique index of sql/v65 covers manual outcomes only
+        # (prediction_key IS NULL); a manual outcome is resolved when recorded.
         await conn.execute(
             """
             INSERT INTO outcomes (
                 project_id, hypothesis_id, phase, predicted_probability,
-                realized, realized_value, notes, recorded_by, resolution_date
-            ) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, NOW())
-            ON CONFLICT (project_id, hypothesis_id) DO UPDATE
+                realized, realized_value, notes, recorded_by, resolution_date, status
+            ) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, NOW(), 'resolved')
+            ON CONFLICT (project_id, hypothesis_id) WHERE prediction_key IS NULL DO UPDATE
             SET realized = EXCLUDED.realized,
                 realized_value = EXCLUDED.realized_value,
                 notes = EXCLUDED.notes,
-                resolution_date = NOW()
+                resolution_date = NOW(),
+                status = 'resolved'
             """,
             project_id, outcome.hypothesis_id, outcome.phase,
             outcome.predicted_probability, outcome.realized,
             outcome.realized_value, outcome.notes, outcome.recorded_by,
         )
+
+
+@app.post("/projects/{project_id}/outcomes", dependencies=[Depends(require_operator_auth)])
+async def record_outcome(project_id: str, outcome: OutcomeRecord):
+    """Record a realized outcome. Feeds jobs/update_priors.py the next time it runs."""
+    if outcome.prediction_id is not None:
+        return await _resolve_ledger_prediction(project_id, outcome)
+    pool = await store._get_pool()
+    if pool is None:
+        raise HTTPException(503, "Outcomes require database persistence (set DATABASE_URL)")
+    try:
+        await _record_manual_outcome(pool, project_id, outcome)
+    except Exception as exc:
+        _raise_if_ledger_schema_missing(exc)
+        raise
     try:
         import decision_events
 
@@ -1399,6 +1473,55 @@ async def record_outcome(project_id: str, outcome: OutcomeRecord):
     except Exception as e:
         logger.debug(f"decision event append skipped for outcome ({e})")
     return {"status": "recorded", "project_id": project_id, "hypothesis_id": outcome.hypothesis_id}
+
+
+async def _resolve_ledger_prediction(project_id: str, outcome: OutcomeRecord) -> dict:
+    try:
+        row = await prediction_ledger.resolve_prediction(
+            project_id,
+            outcome.prediction_id,
+            realized=outcome.realized,
+            realized_value=outcome.realized_value,
+            notes=outcome.notes,
+            recorded_by=outcome.recorded_by,
+        )
+    except prediction_ledger.PredictionNotFound:
+        raise HTTPException(404, "Prediction not found for this project")
+    except prediction_ledger.PredictionNotResolvable as exc:
+        raise HTTPException(
+            409, f"Prediction is {exc.status}; only a pending or expired prediction can be resolved"
+        )
+    except Exception as exc:
+        _raise_if_ledger_schema_missing(exc)
+        raise
+    return {"status": "resolved", "project_id": project_id, "prediction": row}
+
+
+async def _list_ledger_predictions(project_id: str | None, status: str) -> list[dict]:
+    if status not in _PREDICTION_STATUS_FILTERS:
+        raise HTTPException(400, f"status must be one of {list(_PREDICTION_STATUS_FILTERS)}")
+    try:
+        return await prediction_ledger.list_predictions(project_id, status=status)
+    except Exception as exc:
+        _raise_if_ledger_schema_missing(exc)
+        raise
+
+
+_PREDICTION_STATUS_FILTERS = ("pending", "overdue", "expired", "resolved", "superseded", "all")
+
+
+@app.get("/projects/{project_id}/predictions")
+async def project_predictions(project_id: str, status: str = "pending"):
+    """Decision-ledger predictions of one project. ``overdue``: pending and past due."""
+    rows = await _list_ledger_predictions(project_id, status)
+    return {"project_id": project_id, "status": status, "predictions": rows}
+
+
+@app.get("/predictions")
+async def predictions_for_review(status: str = "pending"):
+    """Decision-ledger predictions across projects, for the review queue."""
+    rows = await _list_ledger_predictions(None, status)
+    return {"status": status, "predictions": rows}
 
 
 @app.get("/projects/{project_id}/calibration")
@@ -1913,6 +2036,7 @@ def _finalize_phase_output_edit(state: ProjectState, phase: str) -> None:
         # An operator-edited report is still a finalized report, so the same
         # deterministic guarantees apply to it.
         decision_integrity.apply_decision_integrity(state)
+        prediction_ledger.apply_prediction_ledger(state)
     state.phase_summaries[phase] = summarize_phase_output(phase, state)
 
 
