@@ -12,7 +12,8 @@ last snapshot for each phase.
 
 Before computing snapshots it marks decision-ledger predictions whose due date
 has passed without a resolution as expired (sql/v65, mas/prediction_ledger.py).
-An expired prediction keeps realized NULL, so it never enters a Brier score.
+An expired prediction keeps realized NULL, so it enters no Brier score unless an
+operator resolves it later.
 
 Usage:
     python -m jobs.update_priors                   # run against $DATABASE_URL

@@ -385,14 +385,34 @@ class TestPersistenceLifecycle(_LedgerStoreTestCase):
 
         row = await pl.resolve_prediction(state.project_id, prediction_id, realized=False, recorded_by="op")
         self.assertEqual((row["status"], row["realized"]), (pl.STATUS_RESOLVED, False))
-        with self.assertRaises(pl.PredictionNotPending) as raised:
+        with self.assertRaises(pl.PredictionNotResolvable) as raised:
             await pl.resolve_prediction(state.project_id, prediction_id, realized=True, recorded_by="op")
         self.assertEqual(raised.exception.status, pl.STATUS_RESOLVED)
         self.assertEqual(len(self._events(state, "prediction.resolved")), 1)
         with self.assertRaises(pl.PredictionNotFound):
             await pl.resolve_prediction("other-project", prediction_id, realized=True)
 
-    async def test_an_overdue_prediction_expires_and_can_no_longer_be_resolved(self):
+    async def test_resolving_twice_is_rejected_for_an_expired_prediction_too(self):
+        state = _state()
+        await self._finalize(state)
+        prediction_id = (await self._rows(state))[0]["id"]
+        await pl.expire_overdue_predictions(today=date(2027, 12, 1))
+
+        await pl.resolve_prediction(state.project_id, prediction_id, realized=True)
+        with self.assertRaises(pl.PredictionNotResolvable) as raised:
+            await pl.resolve_prediction(state.project_id, prediction_id, realized=False)
+        self.assertEqual(raised.exception.status, pl.STATUS_RESOLVED)
+
+    async def test_a_superseded_prediction_cannot_be_resolved(self):
+        state = _state()
+        await self._finalize(state)
+        prediction_id = (await self._rows(state))[0]["id"]
+        await pl.withdraw_predictions(state, reason="strategy_rerun")
+        with self.assertRaises(pl.PredictionNotResolvable) as raised:
+            await pl.resolve_prediction(state.project_id, prediction_id, realized=True)
+        self.assertEqual(raised.exception.status, pl.STATUS_SUPERSEDED)
+
+    async def test_an_overdue_prediction_expires_and_can_still_be_resolved(self):
         state = _state()
         await self._finalize(state)
         rows = await self._rows(state)
@@ -406,9 +426,12 @@ class TestPersistenceLifecycle(_LedgerStoreTestCase):
         self.assertEqual(len(expired), 3)
         self.assertTrue(all(row["status"] == pl.STATUS_EXPIRED for row in await self._rows(state, "all")))
         self.assertEqual(len(self._events(state, "prediction.expired")), 3)
-        with self.assertRaises(pl.PredictionNotPending) as raised:
-            await pl.resolve_prediction(state.project_id, rows[0]["id"], realized=True)
-        self.assertEqual(raised.exception.status, pl.STATUS_EXPIRED)
+
+        row = await pl.resolve_prediction(state.project_id, rows[0]["id"], realized=True, recorded_by="op")
+        self.assertEqual((row["status"], row["realized"]), (pl.STATUS_RESOLVED, True))
+        self.assertIsNotNone(row["resolution_date"])
+        self.assertIsNotNone(row["expired_at"])  # the history is kept
+        self.assertEqual(len(await self._rows(state, "expired")), 2)
 
     async def test_persistence_failure_is_recorded_and_never_raised(self):
         class _BrokenPool:
@@ -452,6 +475,21 @@ class TestReviewFindings(_LedgerStoreTestCase):
 
         again = await self._finalize(state)
         self.assertEqual((again["persistence"]["created"], again["persistence"]["updated"]), (0, 0))
+
+    async def test_the_updated_event_carries_previous_and_new_probability_and_due_date(self):
+        state = _state()
+        await self._finalize(state)
+        state.strategy.review_date = "2027-06-01"
+        state.strategy.confidence = "High"
+        await self._finalize(state)
+
+        events = {e["payload"]["criterion_id"]: e["payload"] for e in self._events(state, "prediction.updated")}
+        c1 = events["C1"]  # probability from the confidence label: 0.60 -> 0.75
+        self.assertEqual(c1["previous"], {"predicted_probability": 0.60, "due_date": "2027-03-01"})
+        self.assertEqual(c1["new"], {"predicted_probability": 0.75, "due_date": "2027-06-01"})
+        c2 = events["C2"]  # probability from H1's posterior: unchanged
+        self.assertEqual(c2["previous"], {"predicted_probability": 0.6, "due_date": "2027-03-01"})
+        self.assertEqual(c2["new"], {"predicted_probability": 0.6, "due_date": "2027-06-01"})
 
     async def test_a_resolved_row_is_not_refreshed(self):
         state = _state()

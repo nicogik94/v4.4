@@ -7156,8 +7156,8 @@ function renderCalibrationKpis(projectCalib) {
 
 /* Decision ledger — "Pending review": verifiable predictions recorded at report
    finalization (mas/prediction_ledger.py). Resolving one posts to the same
-   outcomes endpoint with prediction_id; only a pending prediction can be
-   resolved, a second attempt is refused by the API (409). */
+   outcomes endpoint with prediction_id. A pending or expired prediction can be
+   resolved; a resolved or superseded one is refused by the API (409). */
 function renderPendingPredictions(payload, error) {
   if (error) {
     return `
@@ -7168,24 +7168,25 @@ function renderPendingPredictions(payload, error) {
     `;
   }
   const rows = Array.isArray(payload?.predictions) ? payload.predictions : [];
-  const pending = rows.filter(r => r.status === 'pending');
+  const pendingOnly = rows.filter(r => r.status === 'pending');
   const expired = rows.filter(r => r.status === 'expired');
-  const overdue = pending.filter(r => r.overdue).length;
-  const meta = `${pending.length} pending${overdue ? ` · ${overdue} overdue` : ''}${expired.length ? ` · ${expired.length} expired` : ''}`;
+  const pending = pendingOnly.concat(expired);
+  const overdue = pendingOnly.filter(r => r.overdue).length;
+  const meta = `${pendingOnly.length} pending${overdue ? ` · ${overdue} overdue` : ''}${expired.length ? ` · ${expired.length} expired` : ''}`;
   const threshold = r => `${escapeHtml(r.comparator || '')} ${r.threshold_value != null ? escapeHtml(String(r.threshold_value)) : '—'}`;
   return `
     <section class="calib-section" id="calib-pending-section">
       <header class="calib-section-head"><h3>Pending review</h3><span class="meta">${escapeHtml(meta)}</span></header>
       <div class="calib-section-body">
         ${pending.length === 0
-          ? `<p class="calib-empty">No pending predictions. They are recorded when a report is finalized with a verifiable metric, threshold, future due date and probability.</p>`
+          ? `<p class="calib-empty">No predictions to review. They are recorded when a report is finalized with a verifiable metric, threshold, future due date and probability.</p>`
           : `<div class="calib-table-wrap">
               <table class="calib-table" id="calib-pending-table">
                 <thead><tr><th>Due</th><th>Metric</th><th>Threshold</th><th class="num">p</th><th>Source</th><th>Owner</th><th>Outcome</th></tr></thead>
                 <tbody>
                   ${pending.map(r => `
                     <tr data-prediction-id="${escapeHtml(r.id)}">
-                      <td class="mono">${escapeHtml(r.due_date || '')}${r.overdue ? ' <strong>overdue</strong>' : ''}</td>
+                      <td class="mono">${escapeHtml(r.due_date || '')}${r.overdue ? ' <strong>overdue</strong>' : ''}${r.status === 'expired' ? ' <strong>expired</strong>' : ''}</td>
                       <td>${escapeHtml(String(r.metric || '').slice(0, 140))}</td>
                       <td class="mono">${threshold(r)}</td>
                       <td class="num mono">${r.predicted_probability != null ? Number(r.predicted_probability).toFixed(2) : '—'}</td>
@@ -7200,7 +7201,7 @@ function renderPendingPredictions(payload, error) {
                 </tbody>
               </table>
             </div>`}
-        ${expired.length ? `<p class="calib-empty">${fmtInt(expired.length)} prediction(s) expired unresolved; they are excluded from Brier.</p>` : ''}
+        ${expired.length ? `<p class="calib-empty">${fmtInt(expired.length)} prediction(s) expired unresolved. They are excluded from Brier until resolved, and can still be resolved.</p>` : ''}
         <div class="calib-form-status" id="calib-pending-status"></div>
       </div>
     </section>

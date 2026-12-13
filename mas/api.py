@@ -1355,7 +1355,7 @@ async def delete_project(project_id: str):
 class OutcomeRecord(BaseModel):
     """A realized outcome.
 
-    With ``prediction_id`` it resolves a pending decision-ledger prediction
+    With ``prediction_id`` it resolves a pending or expired decision-ledger prediction
     (mas/prediction_ledger.py); the prediction already carries its hypothesis,
     phase and probability. Without it, the original manual record, which needs
     all three.
@@ -1484,8 +1484,10 @@ async def _resolve_ledger_prediction(project_id: str, outcome: OutcomeRecord) ->
         )
     except prediction_ledger.PredictionNotFound:
         raise HTTPException(404, "Prediction not found for this project")
-    except prediction_ledger.PredictionNotPending as exc:
-        raise HTTPException(409, f"Prediction is already {exc.status}; only a pending prediction can be resolved")
+    except prediction_ledger.PredictionNotResolvable as exc:
+        raise HTTPException(
+            409, f"Prediction is {exc.status}; only a pending or expired prediction can be resolved"
+        )
     except Exception as exc:
         _raise_if_ledger_schema_missing(exc)
         raise

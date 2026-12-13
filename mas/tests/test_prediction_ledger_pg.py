@@ -187,7 +187,7 @@ class TestLedgerSql(LedgerPgTestCase):
         prediction_id = str(await self.conn.fetchval("SELECT id FROM outcomes WHERE prediction_key IS NOT NULL LIMIT 1"))
         row = await pl.resolve_prediction(self.project_id, prediction_id, realized=True, recorded_by="op", pool=self.conn)
         self.assertEqual(row["status"], pl.STATUS_RESOLVED)
-        with self.assertRaises(pl.PredictionNotPending):
+        with self.assertRaises(pl.PredictionNotResolvable):
             await pl.resolve_prediction(self.project_id, prediction_id, realized=False, pool=self.conn)
         with self.assertRaises(pl.PredictionNotFound):
             await pl.resolve_prediction(self.project_id, str(uuid.uuid4()), realized=False, pool=self.conn)
@@ -281,6 +281,50 @@ class TestReviewFindingsSql(LedgerPgTestCase):
         self.assertEqual(len(result["skipped_manually_resolved"]), 1)
         self.assertEqual(await self.conn.fetchval(
             "SELECT count(*) FROM outcomes WHERE hypothesis_id = 'H2' AND prediction_key IS NOT NULL"), 0)
+
+
+class TestExpiredAndUpdatedSql(LedgerPgTestCase):
+    async def test_expired_then_resolved_counts_in_brier(self):
+        from jobs import update_priors
+
+        await self.conn.execute("DELETE FROM outcomes")
+        state = self._ledger_state()
+        await self._finalize(state)
+        await update_priors.expire_overdue_predictions(self.conn, dry_run=False, today=date(2027, 12, 1))
+        view = await self.conn.fetchrow("SELECT n_resolved, mean_brier FROM calibration_deltas WHERE project_id = $1::uuid",
+                                        self.project_id)
+        self.assertEqual((view["n_resolved"], view["mean_brier"]), (0, None))  # expired: not counted
+
+        h2 = str(await self.conn.fetchval("SELECT id FROM outcomes WHERE source_ref = 'strategy.preliminary_verdicts[id=H2]'"))
+        row = await pl.resolve_prediction(self.project_id, h2, realized=True, recorded_by="op", pool=self.conn)
+        self.assertEqual(row["status"], "resolved")
+        stored = await self.conn.fetchrow("SELECT resolution_date, expired_at FROM outcomes WHERE id = $1::uuid", h2)
+        self.assertIsNotNone(stored["resolution_date"])
+        self.assertIsNotNone(stored["expired_at"])
+
+        view = await self.conn.fetchrow("SELECT n_resolved, mean_brier FROM calibration_deltas WHERE project_id = $1::uuid",
+                                        self.project_id)
+        self.assertEqual(view["n_resolved"], 1)
+        self.assertAlmostEqual(view["mean_brier"], (0.70 - 1.0) ** 2, places=9)
+        by_phase = await update_priors.fetch_resolved_by_phase(self.conn, 90)
+        self.assertEqual({k: [(p.predicted_probability, p.realized) for p in v] for k, v in by_phase.items()},
+                         {pl.PHASE_HYPOTHESIS: [(0.70, True)]})
+        with self.assertRaises(pl.PredictionNotResolvable):
+            await pl.resolve_prediction(self.project_id, h2, realized=False, pool=self.conn)
+
+    async def test_updated_event_carries_previous_and_new_values(self):
+        state = self._ledger_state()
+        await self._finalize(state)
+        state.strategy.review_date = "2027-06-01"
+        state.strategy.confidence = "High"
+        await self._finalize(state)
+        events = {
+            e["payload"]["criterion_id"]: e["payload"]
+            for e in decision_events._mem_events.get(self.project_id, [])
+            if e["event_type"] == "prediction.updated"
+        }
+        self.assertEqual(events["C1"]["previous"], {"predicted_probability": 0.60, "due_date": "2027-03-01"})
+        self.assertEqual(events["C1"]["new"], {"predicted_probability": 0.75, "due_date": "2027-06-01"})
 
 
 class TestBrier(LedgerPgTestCase):

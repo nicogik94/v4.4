@@ -47,8 +47,11 @@ Validation
 
 Lifecycle (persisted as ``outcomes`` rows, sql/v65)
     pending -> resolved (operator), pending -> expired (update_priors, past due),
-    pending -> superseded (a later finalization no longer derives the key).
-    Resolved and expired rows are never changed by a finalization. Time passing
+    expired -> resolved (operator; an outcome measured on the due date is often
+    recorded later), pending -> superseded (a later finalization no longer
+    derives the key). Only a resolved or superseded prediction cannot be
+    resolved. Resolved and expired rows are never changed by a finalization,
+    and an expired one counts in Brier only once it is resolved. Time passing
     alone never supersedes: a key whose only rejection today is a due date now
     in the past is retained.
 """
@@ -620,9 +623,14 @@ class PredictionNotFound(LookupError):
     pass
 
 
-class PredictionNotPending(RuntimeError):
+RESOLVABLE_STATUSES = (STATUS_PENDING, STATUS_EXPIRED)
+
+
+class PredictionNotResolvable(RuntimeError):
+    """The prediction is resolved already, or superseded by a later finalization."""
+
     def __init__(self, status: str):
-        super().__init__(f"prediction is {status}, not pending")
+        super().__init__(f"prediction is {status}; only a pending or expired prediction can be resolved")
         self.status = status
 
 
@@ -674,6 +682,12 @@ RETURNING id, (xmax = 0) AS inserted
 
 # Hypotheses whose outcome was already recorded by hand: not predicted again,
 # or one expectation would enter Brier twice.
+_CURRENT_VALUES_SQL = """
+SELECT prediction_key, predicted_probability, due_date FROM outcomes
+WHERE project_id = $1::uuid AND prediction_key = ANY($2::text[])
+FOR UPDATE
+"""
+
 _MANUALLY_RESOLVED_SQL = """
 SELECT hypothesis_id FROM outcomes
 WHERE project_id = $1::uuid AND prediction_key IS NULL AND status = 'resolved'
@@ -693,7 +707,7 @@ UPDATE outcomes
 SET status = 'resolved', realized = $3, realized_value = $4, notes = $5,
     recorded_by = $6, resolution_date = NOW()
 WHERE id = $1::uuid AND project_id = $2::uuid
-  AND prediction_key IS NOT NULL AND status = 'pending'
+  AND prediction_key IS NOT NULL AND status IN ('pending', 'expired')
 RETURNING {_ROW_COLUMNS}
 """
 
@@ -782,7 +796,23 @@ async def sync_predictions(state: Any, *, pool: Any = None) -> dict[str, Any]:
     for key in result["reinstated"]:
         await _append_event(project_id, "prediction.reinstated", _event_payload(by_key[key]))
     for key in result["updated"]:
-        await _append_event(project_id, "prediction.updated", _event_payload(by_key[key]))
+        previous = result["previous"].get(key, {})
+        current = by_key[key]
+        await _append_event(
+            project_id,
+            "prediction.updated",
+            {
+                **_event_payload(current),
+                "previous": {
+                    "predicted_probability": previous.get("predicted_probability"),
+                    "due_date": _iso(previous.get("due_date")),
+                },
+                "new": {
+                    "predicted_probability": current["predicted_probability"],
+                    "due_date": current["due_date"],
+                },
+            },
+        )
     for key in result["superseded"]:
         await _append_event(project_id, "prediction.superseded", {"prediction_key": key})
     ledger["persistence"] = {
@@ -830,6 +860,10 @@ async def withdraw_predictions(state: Any, *, reason: str, pool: Any = None) -> 
     return {"status": "withdrawn", "superseded": len(superseded)}
 
 
+def _iso(value: Any) -> Any:
+    return value.isoformat() if isinstance(value, (date, datetime)) else value
+
+
 def _event_payload(prediction: dict[str, Any]) -> dict[str, Any]:
     return {
         key: prediction.get(key)
@@ -847,6 +881,7 @@ def _memory_sync(
     rows = _memory_rows.setdefault(project_id, {})
     build = ledger.get("build") or {}
     created, reinstated, updated, superseded = [], [], [], []
+    previous: dict[str, dict[str, Any]] = {}
     for prediction in predictions:
         key = prediction["prediction_key"]
         existing = rows.get(key)
@@ -896,6 +931,10 @@ def _memory_sync(
                 "owner": prediction.get("owner", ""),
             }
             if existing["status"] == STATUS_PENDING and any(existing[k] != v for k, v in refreshed.items()):
+                previous[key] = {
+                    "predicted_probability": existing["predicted_probability"],
+                    "due_date": existing["due_date"],
+                }
                 existing.update(
                     refreshed,
                     notes=prediction.get("due_date_basis", ""),
@@ -913,7 +952,7 @@ def _memory_sync(
             superseded.append(key)
     return {
         "backend": "memory", "created": created, "reinstated": reinstated, "updated": updated,
-        "superseded": superseded, "skipped_manual": [],
+        "superseded": superseded, "skipped_manual": [], "previous": previous,
     }
 
 
@@ -932,6 +971,13 @@ async def _pg_sync(
                 else:
                     to_write.append(prediction)
             valid_keys = [item["prediction_key"] for item in to_write]
+            previous = {
+                row["prediction_key"]: {
+                    "predicted_probability": row["predicted_probability"],
+                    "due_date": row["due_date"],
+                }
+                for row in await conn.fetch(_CURRENT_VALUES_SQL, project_id, valid_keys)
+            }
             for row in await conn.fetch(_REINSTATE_SQL, project_id, valid_keys):
                 reinstated.append(row["prediction_key"])
             for prediction in to_write:
@@ -971,6 +1017,7 @@ async def _pg_sync(
     return {
         "backend": "postgres", "created": created, "reinstated": reinstated, "updated": updated,
         "superseded": superseded, "skipped_manual": skipped_manual,
+        "previous": {key: previous[key] for key in updated if key in previous},
     }
 
 
@@ -1012,7 +1059,12 @@ async def resolve_prediction(
     today: Optional[date] = None,
     pool: Any = None,
 ) -> dict[str, Any]:
-    """Resolve one pending prediction. Raises PredictionNotFound / PredictionNotPending."""
+    """Resolve a pending or expired prediction.
+
+    Raises PredictionNotFound, or PredictionNotResolvable when it is resolved
+    already or superseded. An expired prediction keeps its expired_at; its
+    resolution_date is the time it is resolved.
+    """
     today = today or date.today()
     pool = pool if pool is not None else await _pool()
     if pool is None:
@@ -1022,8 +1074,8 @@ async def resolve_prediction(
         )
         if row is None:
             raise PredictionNotFound(prediction_id)
-        if row["status"] != STATUS_PENDING:
-            raise PredictionNotPending(row["status"])
+        if row["status"] not in RESOLVABLE_STATUSES:
+            raise PredictionNotResolvable(row["status"])
         row.update(
             status=STATUS_RESOLVED,
             realized=bool(realized),
@@ -1044,7 +1096,7 @@ async def resolve_prediction(
                 status = await conn.fetchval(_STATUS_SQL, prediction_id, project_id)
                 if status is None:
                     raise PredictionNotFound(prediction_id)
-                raise PredictionNotPending(status)
+                raise PredictionNotResolvable(status)
         resolved = dict(record)
     await _append_event(
         project_id,
