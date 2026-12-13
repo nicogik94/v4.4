@@ -3315,6 +3315,9 @@ async def run_workflow_sequence(
             f"Resuming workflow at {start_phase}; invalidated downstream phases: {invalidated}"
         )
         ensure_decision_objects(state, trigger=f"workflow_resume:{start_phase}")
+        await prediction_ledger.withdraw_if_strategy_invalidated(
+            state, invalidated, reason=f"workflow_resume:{start_phase}"
+        )
 
     sequence = workflow_phase_sequence_for_state(state)
     start_index = sequence.index(start_phase)

@@ -193,14 +193,35 @@ def primary_decision_id(project_id: str) -> str:
 
 
 def strategy_anchor(state: Any) -> Optional[datetime]:
-    """When the strategy phase last completed: the anchor for relative horizons."""
+    """When the current strategy was produced: the anchor for relative horizons.
+
+    A model run records phase_run_completed_at["strategy"]. An accepted
+    operator edit deliberately leaves that unset (it is not a model run), so
+    the anchor then falls back to the latest operator edit of Strategy in the
+    policy audit log. Both are fixed once written, so finalizing the report
+    again keeps the same due dates.
+    """
     value = (getattr(state, "phase_run_completed_at", None) or {}).get("strategy")
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        return datetime.fromisoformat(value.strip())
-    except ValueError:
-        return None
+    if isinstance(value, str) and value.strip():
+        try:
+            return datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+    return _latest_operator_strategy_edit(state)
+
+
+def _latest_operator_strategy_edit(state: Any) -> Optional[datetime]:
+    latest: Optional[float] = None
+    for event in getattr(state, "policy_audit_log", None) or []:
+        if not isinstance(event, dict) or event.get("event_type") != "operator_state_edit":
+            continue
+        details = event.get("details") or {}
+        ts = event.get("ts")
+        if details.get("section") != "strategy" or not isinstance(ts, (int, float)):
+            continue
+        latest = ts if latest is None else max(latest, ts)
+    # Same naive local clock as orchestrator's datetime.now().isoformat().
+    return datetime.fromtimestamp(latest) if latest is not None else None
 
 
 def parse_due_date(text: Any, anchor: Optional[datetime]) -> tuple[Optional[date], str]:
@@ -825,6 +846,19 @@ async def sync_predictions(state: Any, *, pool: Any = None) -> dict[str, Any]:
         "skipped_manually_resolved": list(result["skipped_manual"]),
     }
     return ledger["persistence"]
+
+
+async def withdraw_if_strategy_invalidated(
+    state: Any, invalidated: Any, *, reason: str, pool: Any = None
+) -> dict[str, Any]:
+    """Withdraw the ledger when an invalidation boundary cleared Strategy.
+
+    Upstream reruns and workflow resumes invalidate Strategy without running
+    it, so they cannot rely on the hook in Strategy's own execution.
+    """
+    if "strategy" not in (invalidated or ()):
+        return {"status": "skipped"}
+    return await withdraw_predictions(state, reason=reason, pool=pool)
 
 
 async def withdraw_predictions(state: Any, *, reason: str, pool: Any = None) -> dict[str, Any]:

@@ -1079,6 +1079,9 @@ async def run_single_phase_endpoint(project_id: str, req: RunPhaseRequest):
             req.phase,
             invalidated,
         )
+    await prediction_ledger.withdraw_if_strategy_invalidated(
+        state, invalidated, reason=f"upstream_rerun:{req.phase}"
+    )
 
     # The manual phase endpoint is a supported entry point and carries its own
     # truthful identity: the project it acts on and the phase it runs.

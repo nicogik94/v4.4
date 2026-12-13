@@ -532,6 +532,101 @@ class TestReviewFindings(_LedgerStoreTestCase):
         self.assertEqual(await self._rows(state, "pending"), [])
         self.assertEqual((await store.load(state.project_id)).prediction_ledger, {})
 
+    async def test_an_accepted_operator_strategy_edit_records_a_new_anchor(self):
+        """Codex P2: an edited strategy must still anchor relative review dates."""
+        import api
+        import store
+
+        state = _state()
+        await self._finalize(state)
+        await store.save(state)
+        payload = state.strategy.model_dump(mode="json")
+        payload["executive_strategy"] = "Run a smaller pilot."
+        with patch("api.workflow_run_state.has_active_project_run", new=AsyncMock(return_value=False)):
+            await api.patch_phase_output(state.project_id, "strategy", payload)
+
+        edited = await store.load(state.project_id)
+        # An edit is not a model run: the completion timestamp stays unset
+        # (test_operator_dossier pins this), and the edit itself anchors.
+        self.assertNotIn("strategy", edited.phase_run_completed_at)
+        anchor = pl.strategy_anchor(edited)
+        self.assertIsNotNone(anchor)
+        ledger = _derive(edited, today=anchor.date())
+        self.assertNotIn(pl.REASON_NO_ANCHOR, _reasons(ledger, "strategy.measurable_criteria[id=C1]"))
+        self.assertTrue(any(p["source_ref"] == "strategy.measurable_criteria[id=C1]" for p in ledger["predictions"]))
+
+    def test_a_model_run_anchor_wins_over_an_earlier_operator_edit(self):
+        state = _state()
+        state.policy_audit_log.append(
+            {"ts": datetime(2026, 11, 1).timestamp(), "event_type": "operator_state_edit",
+             "phase": "strategy", "details": {"section": "strategy"}}
+        )
+        self.assertEqual(pl.strategy_anchor(state), datetime.fromisoformat(STRATEGY_DONE))
+
+    def test_no_anchor_without_a_run_or_a_strategy_edit(self):
+        state = _state()
+        state.phase_run_completed_at.pop("strategy")
+        state.policy_audit_log.append(
+            {"ts": datetime(2026, 11, 1).timestamp(), "event_type": "operator_state_edit",
+             "phase": "monitor", "details": {"section": "monitor"}}
+        )
+        self.assertIsNone(pl.strategy_anchor(state))
+
+    async def test_a_manual_upstream_rerun_withdraws_the_invalidated_strategys_predictions(self):
+        """Codex P2: POST /phase on an upstream phase clears Strategy, so its predictions go too."""
+        import api
+        import store
+
+        state = _state()
+        await self._finalize(state)
+        await store.save(state)
+        with patch("api.workflow_run_state.has_active_project_run", new=AsyncMock(return_value=False)), \
+                patch("api.run_phase_node", new=AsyncMock(side_effect=lambda s, phase: s)):
+            await api.run_single_phase_endpoint(state.project_id, api.RunPhaseRequest(phase="hypotheses"))
+
+        self.assertEqual(await self._rows(state, "pending"), [])
+        superseded = self._events(state, "prediction.superseded")
+        self.assertEqual(len(superseded), 3)
+        self.assertEqual({e["payload"]["reason"] for e in superseded}, {"upstream_rerun:hypotheses"})
+        self.assertEqual((await store.load(state.project_id)).prediction_ledger, {})
+
+    async def test_a_manual_report_rerun_keeps_the_predictions(self):
+        import api
+        import store
+
+        state = _state()
+        await self._finalize(state)
+        await store.save(state)
+        with patch("api.workflow_run_state.has_active_project_run", new=AsyncMock(return_value=False)), \
+                patch("api.run_phase_node", new=AsyncMock(side_effect=lambda s, phase: s)):
+            await api.run_single_phase_endpoint(state.project_id, api.RunPhaseRequest(phase="report"))
+        self.assertEqual(len(await self._rows(state, "pending")), 3)
+
+    async def test_a_workflow_resume_that_invalidates_strategy_withdraws_its_predictions(self):
+        """The resumable runner clears Strategy too; a run that halts before it must not leave them pending."""
+        import orchestrator
+        from state import PhaseStatus
+
+        state = _state()
+        await self._finalize(state)
+        for phase in ("classify", "strategy", "report"):
+            state.phase_status[phase] = PhaseStatus.COMPLETED
+        state.phase_status["hypotheses"] = PhaseStatus.STALE
+
+        async def _halt(s, phase):
+            s.phase_status[phase] = PhaseStatus.FAILED
+            return s
+
+        with patch("orchestrator.get_first_unfinished_phase", return_value="hypotheses"), \
+                patch("orchestrator.run_phase_node", new=AsyncMock(side_effect=_halt)):
+            await orchestrator.run_workflow_sequence(state)
+
+        self.assertEqual(await self._rows(state, "pending"), [])
+        self.assertEqual(
+            {e["payload"]["reason"] for e in self._events(state, "prediction.superseded")},
+            {"workflow_resume:hypotheses"},
+        )
+
     async def test_manual_outcome_on_an_unmigrated_schema_is_a_clear_503(self):
         import api
         from fastapi import HTTPException
