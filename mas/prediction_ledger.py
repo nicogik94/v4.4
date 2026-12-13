@@ -11,8 +11,14 @@ Sources (in priority order)
     ``strategy.measurable_criteria``   threshold = required_successes, ``>=``;
                                        without it, the criterion's own
                                        comparator + threshold_value, with a
-                                       unit of "%" or none (another unit is
-                                       rejected, not dropped).
+                                       unit of "%" or none. Another unit
+                                       (USD, $, ms) is stored as none and
+                                       kept in the metric text, with a
+                                       threshold_unit_moved_to_metric
+                                       diagnostic; the value is never
+                                       changed. A unit that reads as a
+                                       percentage but is not "%" is
+                                       rejected, never normalized.
     ``strategy.success_metrics``       only when there are no measurable
                                        criteria; a count ratio read by
                                        decision_integrity's ratio reader.
@@ -118,6 +124,16 @@ REASON_DUPLICATE = "duplicate_prediction"
 # The outcomes table (sql/v65) stores only these threshold units.
 REASON_UNSUPPORTED_THRESHOLD_UNIT = "unsupported_threshold_unit"
 THRESHOLD_UNITS = ("", "%")
+# A criterion unit that is a percentage in other words (or a fraction of one):
+# storing it as none would read the same number as a plain count, so it is
+# rejected as unsupported instead of normalized.
+_PERCENT_LIKE_UNIT_RX = re.compile(
+    r"%|per\s*cent|percentage|pct|porcent|\bp\.?\s*p\.?(?![a-z])|\bbps?\b|basis\s*points?|puntos?\s*(?:b[aá]sicos?|porcentuales?)",
+    re.IGNORECASE,
+)
+# Diagnostic on an accepted prediction: its criterion's unit could not be
+# stored, so the unit was kept in the metric text and the stored unit is none.
+DIAGNOSTIC_UNIT_MOVED_TO_METRIC = "threshold_unit_moved_to_metric"
 # Diagnostics only: added beside the rejection they explain, never on their own.
 REASON_AMBIGUOUS_DUE_DATE = "ambiguous_due_date"
 REASON_AMBIGUOUS_THRESHOLD = "ambiguous_threshold"
@@ -194,6 +210,11 @@ class _Candidate:
     evoi_rank: int = 1
     order: int = 0
     reasons: list[str] = field(default_factory=list)
+    # Not reasons: what was normalized on the way in. Never rejects.
+    diagnostics: list[str] = field(default_factory=list)
+    # The metric as written, kept when normalization appends a unit to it:
+    # the owner lookup matches monitor metrics against the text as written.
+    metric_as_written: str = ""
 
     @property
     def primary_decision(self) -> bool:
@@ -429,8 +450,7 @@ def _criterion_candidates(state: Any, anchor: Optional[datetime]) -> list[_Candi
         )
         candidate.reasons.extend(criterion_due_reasons)
         _explain_missing_threshold(candidate, statement)
-        if candidate.threshold_unit not in THRESHOLD_UNITS:
-            candidate.reasons.append(REASON_UNSUPPORTED_THRESHOLD_UNIT)
+        _normalize_criterion_unit(candidate)
         if statuses.get(f"strategy.measurable_criteria[{index}]") == di.STATUS_IMPOSSIBLE:
             candidate.reasons.append(REASON_CRITERION_IMPOSSIBLE)
         _criterion_probability(candidate, statement, hypotheses, strategy)
@@ -480,6 +500,35 @@ def _criterion_threshold(criterion: Any) -> tuple[str, Optional[float], str]:
     threshold = _finite(_get(criterion, "threshold_value"))
     unit = _text(_get(criterion, "threshold_unit")) if threshold is not None else ""
     return comparator, threshold, unit
+
+
+def _mentions_unit(metric: str, unit: str) -> bool:
+    """Whether the metric text already names the unit: "300ms" names ms, "items" does not."""
+    before = r"(?<![a-z])" if unit[0].isalpha() else ""
+    after = r"(?![a-z])" if unit[-1].isalpha() else ""
+    return re.search(before + re.escape(unit) + after, metric, re.IGNORECASE) is not None
+
+
+def _normalize_criterion_unit(candidate: _Candidate) -> None:
+    """Fit a criterion's unit to what the outcomes table stores ("" or "%").
+
+    Any other unit (USD, $, ms, ...) is stored as none and kept in the metric
+    text, which is what the operator reads when resolving; threshold_value is
+    never touched. A unit that reads as a percentage is rejected instead: as
+    none, its number would read as a plain count.
+    """
+    unit = candidate.threshold_unit
+    if unit in THRESHOLD_UNITS:
+        return
+    if _PERCENT_LIKE_UNIT_RX.search(unit):
+        candidate.reasons.append(REASON_UNSUPPORTED_THRESHOLD_UNIT)
+        return
+    if not _mentions_unit(candidate.metric, unit):
+        candidate.metric_as_written = candidate.metric
+        suffix = f" (unit: {unit[:40]})"
+        candidate.metric = candidate.metric[: 500 - len(suffix)] + suffix
+    candidate.threshold_unit = ""
+    candidate.diagnostics.append(f"{DIAGNOSTIC_UNIT_MOVED_TO_METRIC}: {unit}")
 
 
 _EVOI_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -660,7 +709,8 @@ def derive_predictions(state: Any, *, today: Optional[date] = None, now: Optiona
             "criterion_id": candidate.criterion_id,
             "decision_id": decision_id,
             "primary_decision": candidate.primary_decision,
-            "owner": owners.get(candidate.metric.casefold(), ""),
+            "owner": owners.get((candidate.metric_as_written or candidate.metric).casefold(), ""),
+            "diagnostics": list(candidate.diagnostics),
         }
         if reasons:
             rejected.append({**entry, "reasons": reasons})
