@@ -92,7 +92,7 @@ class TestDerivation(unittest.TestCase):
 
         self.assertEqual(
             [p["source_ref"] for p in ledger["predictions"]],
-            ["strategy.measurable_criteria[0]", "strategy.measurable_criteria[1]", "strategy.preliminary_verdicts[1]"],
+            ["strategy.measurable_criteria[id=C1]", "strategy.measurable_criteria[id=C2]", "strategy.preliminary_verdicts[id=H2]"],
         )
         c1, c2, h2 = ledger["predictions"]
         self.assertEqual((c1["comparator"], c1["threshold_value"], c1["due_date"]), (">=", 3.0, "2027-03-01"))
@@ -144,19 +144,19 @@ class TestValidationRules(unittest.TestCase):
 
     def test_due_date_in_the_past_fails(self):
         ledger = _derive(_state(review_date="2026-06-01"))
-        self.assertIn(pl.REASON_DUE_DATE_NOT_FUTURE, _reasons(ledger, "strategy.measurable_criteria[0]"))
+        self.assertIn(pl.REASON_DUE_DATE_NOT_FUTURE, _reasons(ledger, "strategy.measurable_criteria[id=C1]"))
 
     def test_due_date_today_is_not_future(self):
         ledger = _derive(_state(review_date="2026-12-12"))
-        self.assertIn(pl.REASON_DUE_DATE_NOT_FUTURE, _reasons(ledger, "strategy.measurable_criteria[0]"))
+        self.assertIn(pl.REASON_DUE_DATE_NOT_FUTURE, _reasons(ledger, "strategy.measurable_criteria[id=C1]"))
 
     def test_missing_unreadable_and_unanchored_due_dates_fail(self):
-        self.assertIn(pl.REASON_MISSING_DUE_DATE, _reasons(_derive(_state(review_date="")), "strategy.measurable_criteria[0]"))
+        self.assertIn(pl.REASON_MISSING_DUE_DATE, _reasons(_derive(_state(review_date="")), "strategy.measurable_criteria[id=C1]"))
         self.assertIn(pl.REASON_UNREADABLE_DUE_DATE,
-                      _reasons(_derive(_state(review_date="end of Q2")), "strategy.measurable_criteria[0]"))
+                      _reasons(_derive(_state(review_date="end of Q2")), "strategy.measurable_criteria[id=C1]"))
         state = _state()
         state.phase_run_completed_at.pop("strategy")
-        self.assertIn(pl.REASON_NO_ANCHOR, _reasons(_derive(state), "strategy.measurable_criteria[0]"))
+        self.assertIn(pl.REASON_NO_ANCHOR, _reasons(_derive(state), "strategy.measurable_criteria[id=C1]"))
 
     def test_relative_horizons_read_whole_field_only(self):
         anchor = datetime(2026, 12, 1, 10)
@@ -171,39 +171,39 @@ class TestValidationRules(unittest.TestCase):
     def test_missing_metric_fails(self):
         criteria = [MeasurableCriterion(criterion_id="C1", statement="", required_successes=3, population=5)]
         self.assertIn(pl.REASON_MISSING_METRIC,
-                      _reasons(_derive(_state(measurable_criteria=criteria)), "strategy.measurable_criteria[0]"))
+                      _reasons(_derive(_state(measurable_criteria=criteria)), "strategy.measurable_criteria[id=C1]"))
 
     def test_missing_threshold_fails(self):
         criteria = [MeasurableCriterion(criterion_id="C1", statement="Pilot accounts sign", population=5)]
-        reasons = _reasons(_derive(_state(measurable_criteria=criteria)), "strategy.measurable_criteria[0]")
+        reasons = _reasons(_derive(_state(measurable_criteria=criteria)), "strategy.measurable_criteria[id=C1]")
         self.assertIn(pl.REASON_MISSING_THRESHOLD, reasons)
         self.assertIn(pl.REASON_MISSING_COMPARATOR, reasons)
 
     def test_prose_confirm_value_gives_no_threshold(self):
         state = _state()
         state.hypotheses[1].confirm = "editors up 15%"
-        self.assertIn(pl.REASON_MISSING_THRESHOLD, _reasons(_derive(state), "strategy.preliminary_verdicts[1]"))
+        self.assertIn(pl.REASON_MISSING_THRESHOLD, _reasons(_derive(state), "strategy.preliminary_verdicts[id=H2]"))
 
     def test_probability_above_the_range_fails(self):
         state = _state()
         state.hypotheses[1].alpha, state.hypotheses[1].beta = 19.5, 0.5  # 0.975
-        self.assertIn(pl.REASON_PROBABILITY_OUT_OF_RANGE, _reasons(_derive(state), "strategy.preliminary_verdicts[1]"))
+        self.assertIn(pl.REASON_PROBABILITY_OUT_OF_RANGE, _reasons(_derive(state), "strategy.preliminary_verdicts[id=H2]"))
 
     def test_probability_below_the_range_fails(self):
         state = _state()
         state.hypotheses[1].alpha, state.hypotheses[1].beta = 1, 39  # 0.025
-        self.assertIn(pl.REASON_PROBABILITY_OUT_OF_RANGE, _reasons(_derive(state), "strategy.preliminary_verdicts[1]"))
+        self.assertIn(pl.REASON_PROBABILITY_OUT_OF_RANGE, _reasons(_derive(state), "strategy.preliminary_verdicts[id=H2]"))
 
     def test_range_bounds_are_inclusive(self):
         state = _state()
         state.hypotheses[1].alpha, state.hypotheses[1].beta = 19, 1  # exactly 0.95
-        self.assertIn("strategy.preliminary_verdicts[1]", [p["source_ref"] for p in _derive(state)["predictions"]])
+        self.assertIn("strategy.preliminary_verdicts[id=H2]", [p["source_ref"] for p in _derive(state)["predictions"]])
 
     def test_missing_probability_fails(self):
         ledger = _derive(_state(confidence=""))
-        self.assertIn(pl.REASON_MISSING_PROBABILITY, _reasons(ledger, "strategy.measurable_criteria[0]"))
+        self.assertIn(pl.REASON_MISSING_PROBABILITY, _reasons(ledger, "strategy.measurable_criteria[id=C1]"))
         # A criterion citing a hypothesis still has one.
-        self.assertIn("strategy.measurable_criteria[1]", [p["source_ref"] for p in ledger["predictions"]])
+        self.assertIn("strategy.measurable_criteria[id=C2]", [p["source_ref"] for p in ledger["predictions"]])
 
     def test_unknown_or_ambiguous_hypothesis_reference_fails(self):
         criteria = [
@@ -211,13 +211,13 @@ class TestValidationRules(unittest.TestCase):
             MeasurableCriterion(criterion_id="C2", statement="H1 and H2: 3 of 5 sign", required_successes=3, population=5),
         ]
         ledger = _derive(_state(measurable_criteria=criteria))
-        self.assertEqual(_reasons(ledger, "strategy.measurable_criteria[0]"), [pl.REASON_UNRESOLVED_HYPOTHESIS])
-        self.assertEqual(_reasons(ledger, "strategy.measurable_criteria[1]"), [pl.REASON_UNRESOLVED_HYPOTHESIS])
+        self.assertEqual(_reasons(ledger, "strategy.measurable_criteria[id=C1]"), [pl.REASON_UNRESOLVED_HYPOTHESIS])
+        self.assertEqual(_reasons(ledger, "strategy.measurable_criteria[id=C2]"), [pl.REASON_UNRESOLVED_HYPOTHESIS])
 
     def test_impossible_criterion_fails(self):
         criteria = [MeasurableCriterion(criterion_id="C1", statement="9 of 6 sign", required_successes=9, population=6)]
         self.assertIn(pl.REASON_CRITERION_IMPOSSIBLE,
-                      _reasons(_derive(_state(measurable_criteria=criteria)), "strategy.measurable_criteria[0]"))
+                      _reasons(_derive(_state(measurable_criteria=criteria)), "strategy.measurable_criteria[id=C1]"))
 
     def test_at_most_five_predictions_primary_first(self):
         criteria = [
@@ -338,8 +338,9 @@ class TestPersistenceLifecycle(_LedgerStoreTestCase):
         ledger = await self._finalize(state)
         statuses = {row["prediction_key"]: row["status"] for row in await self._rows(state, "all")}
         self.assertEqual(statuses[old_c1], pl.STATUS_SUPERSEDED)
-        self.assertEqual(ledger["persistence"], {"status": "persisted", "backend": "memory",
-                                                 "created": 1, "reinstated": 0, "superseded": 1})
+        self.assertEqual(ledger["persistence"], {"status": "persisted", "backend": "memory", "created": 1,
+                                                 "reinstated": 0, "updated": 0, "superseded": 1,
+                                                 "skipped_manually_resolved": []})
         self.assertEqual([e["payload"]["prediction_key"] for e in self._events(state, "prediction.superseded")], [old_c1])
 
         state.strategy.measurable_criteria[0].required_successes = 3
@@ -419,6 +420,111 @@ class TestPersistenceLifecycle(_LedgerStoreTestCase):
         result = await pl.sync_predictions(state, pool=_BrokenPool())
         self.assertEqual(result, {"status": "failed", "error_type": "ConnectionError"})
         self.assertEqual(state.prediction_ledger["persistence"]["status"], "failed")
+
+
+class TestReviewFindings(_LedgerStoreTestCase):
+    """Regressions for the /code-review findings on this branch."""
+
+    async def test_reordering_criteria_keeps_their_keys(self):
+        state = _state()
+        await self._finalize(state)
+        resolved_id = next(r["id"] for r in await self._rows(state) if r["criterion_id"] == "C1")
+        await pl.resolve_prediction(state.project_id, resolved_id, realized=True)
+
+        criteria = list(state.strategy.measurable_criteria)
+        new = MeasurableCriterion(criterion_id="C0", statement="1 of 5 accounts renew", required_successes=1, population=5)
+        state.strategy.measurable_criteria = [new, criteria[1], criteria[0]]
+        ledger = await self._finalize(state)
+
+        self.assertEqual(ledger["persistence"]["created"], 1)  # C0 only
+        self.assertEqual(ledger["persistence"]["superseded"], 0)
+        c1_rows = [r for r in await self._rows(state) if r["criterion_id"] == "C1"]
+        self.assertEqual([r["status"] for r in c1_rows], [pl.STATUS_RESOLVED])
+
+    async def test_a_changed_review_date_refreshes_the_pending_row_once(self):
+        state = _state()
+        await self._finalize(state)
+        state.strategy.review_date = "2027-06-01"
+        ledger = await self._finalize(state)
+        self.assertEqual(ledger["persistence"]["updated"], 3)
+        self.assertEqual({r["due_date"] for r in await self._rows(state)}, {"2027-06-01"})
+        self.assertEqual(len(self._events(state, "prediction.updated")), 3)
+
+        again = await self._finalize(state)
+        self.assertEqual((again["persistence"]["created"], again["persistence"]["updated"]), (0, 0))
+
+    async def test_a_resolved_row_is_not_refreshed(self):
+        state = _state()
+        await self._finalize(state)
+        row = (await self._rows(state))[0]
+        await pl.resolve_prediction(state.project_id, row["id"], realized=True)
+        state.strategy.review_date = "2027-06-01"
+        await self._finalize(state)
+        resolved = next(r for r in await self._rows(state, "resolved") if r["id"] == row["id"])
+        self.assertEqual(resolved["due_date"], row["due_date"])
+
+    async def test_withdrawing_supersedes_pending_and_clears_the_ledger(self):
+        state = _state()
+        await self._finalize(state)
+        row = (await self._rows(state))[0]
+        await pl.resolve_prediction(state.project_id, row["id"], realized=True)
+
+        result = await pl.withdraw_predictions(state, reason="strategy_rerun")
+        self.assertEqual(result, {"status": "withdrawn", "superseded": 2})
+        self.assertEqual(state.prediction_ledger, {})
+        self.assertEqual(await self._rows(state, "pending"), [])
+        self.assertEqual(len(await self._rows(state, "resolved")), 1)
+        reasons = {e["payload"]["reason"] for e in self._events(state, "prediction.superseded")}
+        self.assertEqual(reasons, {"strategy_rerun"})
+        self.assertFalse(any(
+            "prediction" in w.lower() for w in build_delivery_review_readiness(state.project_id, state).review_warnings
+        ))
+
+    async def test_an_operator_strategy_edit_withdraws_the_predictions(self):
+        import api
+        import store
+
+        state = _state()
+        await self._finalize(state)
+        await store.save(state)
+        payload = state.strategy.model_dump(mode="json")
+        payload["executive_strategy"] = "Run a smaller pilot."
+        with patch("api.workflow_run_state.has_active_project_run", new=AsyncMock(return_value=False)):
+            await api.patch_phase_output(state.project_id, "strategy", payload)
+        self.assertEqual(await self._rows(state, "pending"), [])
+        self.assertEqual((await store.load(state.project_id)).prediction_ledger, {})
+
+    async def test_manual_outcome_on_an_unmigrated_schema_is_a_clear_503(self):
+        import api
+        from fastapi import HTTPException
+
+        class UndefinedColumnError(Exception):
+            pass
+
+        class _Conn:
+            async def fetchval(self, *args):
+                raise UndefinedColumnError('column "prediction_key" does not exist')
+
+        class _Pool:
+            def acquire(self):
+                conn = _Conn()
+
+                class _Ctx:
+                    async def __aenter__(self):
+                        return conn
+
+                    async def __aexit__(self, *exc):
+                        return False
+
+                return _Ctx()
+
+        with patch("store._get_pool", new=AsyncMock(return_value=_Pool())):
+            with self.assertRaises(HTTPException) as raised:
+                await api.record_outcome(
+                    "p", api.OutcomeRecord(hypothesis_id="H1", phase="strategy", predicted_probability=0.5, realized=True)
+                )
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertIn("v65", raised.exception.detail)
 
 
 class TestOutcomesEndpoint(_LedgerStoreTestCase):

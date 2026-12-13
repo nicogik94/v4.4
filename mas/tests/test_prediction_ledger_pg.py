@@ -52,10 +52,11 @@ class LedgerPgTestCase(unittest.IsolatedAsyncioTestCase):
         pg._run_script(self.admin, pg.INIT_SQL)
         pg._run_script(self.admin, pg.OUTCOMES_SQL)
         self.project_id = str(self.admin.execute("INSERT INTO projects (name) VALUES ('ledger') RETURNING id").fetchone()[0])
-        # Outcomes recorded before v65: one never resolved, one resolved.
+        # Outcomes recorded before v65 (one never resolved, one resolved), on
+        # hypotheses the ledger state below does not use.
         self.admin.execute(
             "INSERT INTO outcomes (project_id, hypothesis_id, phase, predicted_probability, realized) "
-            "VALUES (%s, 'H1', 'strategy', 0.7, NULL), (%s, 'H2', 'strategy', 0.4, TRUE)",
+            "VALUES (%s, 'H8', 'strategy', 0.7, NULL), (%s, 'H9', 'strategy', 0.4, TRUE)",
             (self.project_id, self.project_id),
         )
         pg._run_script(self.admin, V65_SQL)
@@ -96,7 +97,7 @@ class LedgerPgTestCase(unittest.IsolatedAsyncioTestCase):
 class TestMigration(LedgerPgTestCase):
     def test_legacy_rows_are_backfilled_from_realized(self):
         rows = dict(self.admin.execute("SELECT hypothesis_id, status FROM outcomes ORDER BY hypothesis_id").fetchall())
-        self.assertEqual(rows, {"H1": "pending", "H2": "resolved"})
+        self.assertEqual(rows, {"H8": "pending", "H9": "resolved"})
 
     def test_migration_is_rerunnable(self):
         pg._run_script(self.admin, V65_SQL)
@@ -105,7 +106,7 @@ class TestMigration(LedgerPgTestCase):
     def test_status_must_agree_with_realized(self):
         psycopg = pg.psycopg_module()
         with self.assertRaises(psycopg.errors.CheckViolation):
-            self.admin.execute("UPDATE outcomes SET status = 'resolved' WHERE hypothesis_id = 'H1'")
+            self.admin.execute("UPDATE outcomes SET status = 'resolved' WHERE hypothesis_id = 'H8'")
         with self.assertRaises(psycopg.errors.NotNullViolation):
             self.admin.execute(
                 "INSERT INTO outcomes (project_id, hypothesis_id, phase, predicted_probability, realized) "
@@ -129,7 +130,7 @@ class TestMigration(LedgerPgTestCase):
         with self.assertRaises(psycopg.errors.UniqueViolation):
             self.admin.execute(
                 "INSERT INTO outcomes (project_id, hypothesis_id, phase, predicted_probability, realized, status) "
-                "VALUES (%s, 'H2', 'strategy', 0.5, TRUE, 'resolved')",
+                "VALUES (%s, 'H9', 'strategy', 0.5, TRUE, 'resolved')",
                 (self.project_id,),
             )
 
@@ -160,7 +161,7 @@ class TestLedgerSql(LedgerPgTestCase):
         )
         row = await self.conn.fetchrow(
             "SELECT phase, probability_source, primary_decision, code_version FROM outcomes "
-            "WHERE source_ref = 'strategy.measurable_criteria[0]'"
+            "WHERE source_ref = 'strategy.measurable_criteria[id=C1]'"
         )
         self.assertEqual(
             (row["phase"], row["probability_source"], row["primary_decision"]),
@@ -209,13 +210,77 @@ class TestLedgerSql(LedgerPgTestCase):
         import api
 
         with patch("store._get_pool", new=AsyncMock(return_value=_ConnPool(self.conn))):
-            for realized in (True, False):  # second call takes the ON CONFLICT path
+            # H8 is the legacy row left pending by the backfill: both calls take
+            # the ON CONFLICT path, the first one resolving it.
+            for realized in (True, False):
                 await api.record_outcome(
                     self.project_id,
-                    api.OutcomeRecord(hypothesis_id="H1", phase="strategy", predicted_probability=0.7, realized=realized),
+                    api.OutcomeRecord(hypothesis_id="H8", phase="strategy", predicted_probability=0.7, realized=realized),
                 )
-        row = await self.conn.fetchrow("SELECT status, realized FROM outcomes WHERE hypothesis_id = 'H1'")
-        self.assertEqual((row["status"], row["realized"]), ("resolved", False))
+            # A hypothesis with no row yet takes the INSERT path.
+            await api.record_outcome(
+                self.project_id,
+                api.OutcomeRecord(hypothesis_id="H7", phase="strategy", predicted_probability=0.3, realized=True),
+            )
+        rows = {
+            r["hypothesis_id"]: (r["status"], r["realized"])
+            for r in await self.conn.fetch("SELECT hypothesis_id, status, realized FROM outcomes")
+        }
+        self.assertEqual(rows["H8"], ("resolved", False))
+        self.assertEqual(rows["H7"], ("resolved", True))
+        self.assertEqual(len(rows), 3)
+
+
+class TestReviewFindingsSql(LedgerPgTestCase):
+    async def test_a_changed_review_date_refreshes_pending_rows_only_once(self):
+        state = self._ledger_state()
+        await self._finalize(state)
+        state.strategy.review_date = "2027-06-01"
+        changed = await self._finalize(state)
+        again = await self._finalize(state)
+        self.assertEqual((changed["created"], changed["updated"]), (0, 3))
+        self.assertEqual((again["created"], again["updated"]), (0, 0))
+        dues = {r["due_date"] for r in await self.conn.fetch(
+            "SELECT due_date FROM outcomes WHERE prediction_key IS NOT NULL")}
+        self.assertEqual(dues, {date(2027, 6, 1)})
+
+    async def test_withdraw_supersedes_every_pending_row(self):
+        state = self._ledger_state()
+        await self._finalize(state)
+        result = await pl.withdraw_predictions(state, reason="strategy_rerun", pool=self.conn)
+        self.assertEqual(result, {"status": "withdrawn", "superseded": 3})
+        self.assertEqual(set((await self._statuses()).values()), {"superseded"})
+
+    async def test_a_hypothesis_tracked_by_a_prediction_refuses_a_manual_outcome(self):
+        import api
+        from fastapi import HTTPException
+
+        state = self._ledger_state()
+        await self._finalize(state)  # creates the H2 prediction (and C2, citing H1)
+        with patch("store._get_pool", new=AsyncMock(return_value=_ConnPool(self.conn))):
+            with self.assertRaises(HTTPException) as raised:
+                await api.record_outcome(
+                    self.project_id,
+                    api.OutcomeRecord(hypothesis_id="H2", phase="strategy", predicted_probability=0.7, realized=True),
+                )
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(await self.conn.fetchval(
+            "SELECT count(*) FROM outcomes WHERE hypothesis_id = 'H2' AND prediction_key IS NULL"), 0)
+
+    async def test_a_manually_resolved_hypothesis_is_not_predicted_again(self):
+        # Legacy H2 row: resolved by hand before the ledger existed.
+        await self.conn.execute(
+            "INSERT INTO outcomes (project_id, hypothesis_id, phase, predicted_probability, realized, status) "
+            "VALUES ($1::uuid, 'H2', 'strategy', 0.7, FALSE, 'resolved') "
+            "ON CONFLICT (project_id, hypothesis_id) WHERE prediction_key IS NULL DO NOTHING",
+            self.project_id,
+        )
+        state = self._ledger_state()
+        result = await self._finalize(state)
+        self.assertEqual(result["created"], 2)
+        self.assertEqual(len(result["skipped_manually_resolved"]), 1)
+        self.assertEqual(await self.conn.fetchval(
+            "SELECT count(*) FROM outcomes WHERE hypothesis_id = 'H2' AND prediction_key IS NOT NULL"), 0)
 
 
 class TestBrier(LedgerPgTestCase):
@@ -233,8 +298,8 @@ class TestBrier(LedgerPgTestCase):
             for r in await self.conn.fetch("SELECT id, source_ref FROM outcomes WHERE prediction_key IS NOT NULL")
         }
         # C1 (p=0.60, confidence label) met; H2 (p=0.70, posterior) not met.
-        await pl.resolve_prediction(self.project_id, rows["strategy.measurable_criteria[0]"], realized=True, pool=self.conn)
-        await pl.resolve_prediction(self.project_id, rows["strategy.preliminary_verdicts[1]"], realized=False, pool=self.conn)
+        await pl.resolve_prediction(self.project_id, rows["strategy.measurable_criteria[id=C1]"], realized=True, pool=self.conn)
+        await pl.resolve_prediction(self.project_id, rows["strategy.preliminary_verdicts[id=H2]"], realized=False, pool=self.conn)
         # C2 (p=0.60) stays pending. Add an expired and a superseded row that
         # would move the score if they were read.
         for status, key in (("expired", "k-expired"), ("superseded", "k-superseded")):

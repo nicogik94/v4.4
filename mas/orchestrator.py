@@ -2681,6 +2681,8 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
                 "Strategy replacement invalidated derived phases: %s",
                 invalidated,
             )
+        # The predictions recorded from the replaced strategy no longer stand.
+        await prediction_ledger.withdraw_predictions(state, reason="strategy_rerun")
 
     prerequisites_met, prerequisite_reason = _phase_prerequisites_met(state, phase)
     if not prerequisites_met:

@@ -289,6 +289,22 @@ def _criterion_probability(
         candidate.probability_source = PROBABILITY_SOURCE_CONFIDENCE
 
 
+def _stable_refs(prefix: str, ids: list[str]) -> list[str]:
+    """``prefix[id=<id>]`` for an entry with a unique id, else ``prefix[<index>]``.
+
+    Part of the prediction key: an id-based reference keeps the key when the
+    list is reordered or an entry is inserted above another.
+    """
+    counts: dict[str, int] = {}
+    for item in ids:
+        if item:
+            counts[item] = counts.get(item, 0) + 1
+    return [
+        f"{prefix}[id={item}]" if item and counts[item] == 1 else f"{prefix}[{index}]"
+        for index, item in enumerate(ids)
+    ]
+
+
 def _criterion_candidates(state: Any, anchor: Optional[datetime]) -> list[_Candidate]:
     import decision_integrity as di
 
@@ -302,8 +318,9 @@ def _criterion_candidates(state: Any, anchor: Optional[datetime]) -> list[_Candi
     candidates: list[_Candidate] = []
 
     criteria = list(_get(strategy, "measurable_criteria") or [])
+    refs = _stable_refs("strategy.measurable_criteria", [_text(_get(c, "criterion_id")) for c in criteria])
     for index, criterion in enumerate(criteria):
-        source_ref = f"strategy.measurable_criteria[{index}]"
+        source_ref = refs[index]
         statement = _text(_get(criterion, "statement"))
         required = _finite(_get(criterion, "required_successes"))
         candidate = _Candidate(
@@ -320,7 +337,7 @@ def _criterion_candidates(state: Any, anchor: Optional[datetime]) -> list[_Candi
         )
         if due_reason:
             candidate.reasons.append(due_reason)
-        if statuses.get(source_ref) == di.STATUS_IMPOSSIBLE:
+        if statuses.get(f"strategy.measurable_criteria[{index}]") == di.STATUS_IMPOSSIBLE:
             candidate.reasons.append(REASON_CRITERION_IMPOSSIBLE)
         _criterion_probability(candidate, statement, hypotheses, strategy)
         candidates.append(candidate)
@@ -365,14 +382,16 @@ def _hypothesis_candidates(state: Any, anchor: Optional[datetime]) -> list[_Cand
     hypotheses = {_text(_get(h, "id")): h for h in (getattr(state, "hypotheses", None) or []) if _text(_get(h, "id"))}
     due, due_reason = parse_due_date(_get(strategy, "review_date"), anchor)
     candidates: list[_Candidate] = []
-    for index, verdict in enumerate(list(_get(strategy, "preliminary_verdicts") or [])):
+    verdicts = list(_get(strategy, "preliminary_verdicts") or [])
+    refs = _stable_refs("strategy.preliminary_verdicts", [_text(_get(v, "id")) for v in verdicts])
+    for index, verdict in enumerate(verdicts):
         if _text(_get(verdict, "verdict")) != "NEEDS_MONITORING":
             continue
         hypothesis_id = _text(_get(verdict, "id"))
         hypothesis = hypotheses.get(hypothesis_id)
         candidate = _Candidate(
             source=SOURCE_HYPOTHESIS,
-            source_ref=f"strategy.preliminary_verdicts[{index}]",
+            source_ref=refs[index],
             metric=_text(_get(hypothesis, "signal"))[:500] if hypothesis is not None else "",
             due_date=due,
             due_date_basis=f"strategy.review_date: {_text(_get(strategy, 'review_date'))}",
@@ -634,8 +653,30 @@ INSERT INTO outcomes (
     $13, $14, $15, $16, $17,
     $18, $19, $20
 )
-ON CONFLICT (project_id, prediction_key) WHERE prediction_key IS NOT NULL DO NOTHING
-RETURNING id
+ON CONFLICT (project_id, prediction_key) WHERE prediction_key IS NOT NULL DO UPDATE
+SET due_date = EXCLUDED.due_date,
+    predicted_probability = EXCLUDED.predicted_probability,
+    probability_source = EXCLUDED.probability_source,
+    phase = EXCLUDED.phase,
+    owner = EXCLUDED.owner,
+    notes = EXCLUDED.notes,
+    code_version = EXCLUDED.code_version,
+    git_sha = EXCLUDED.git_sha,
+    git_sha_status = EXCLUDED.git_sha_status
+WHERE outcomes.status = 'pending'
+  AND (outcomes.due_date, outcomes.predicted_probability, outcomes.probability_source,
+       outcomes.phase, outcomes.owner)
+      IS DISTINCT FROM
+      (EXCLUDED.due_date, EXCLUDED.predicted_probability, EXCLUDED.probability_source,
+       EXCLUDED.phase, EXCLUDED.owner)
+RETURNING id, (xmax = 0) AS inserted
+"""
+
+# Hypotheses whose outcome was already recorded by hand: not predicted again,
+# or one expectation would enter Brier twice.
+_MANUALLY_RESOLVED_SQL = """
+SELECT hypothesis_id FROM outcomes
+WHERE project_id = $1::uuid AND prediction_key IS NULL AND status = 'resolved'
 """
 
 _SUPERSEDE_SQL = """
@@ -708,9 +749,13 @@ async def _append_event(project_id: str, event_type: str, payload: dict[str, Any
 async def sync_predictions(state: Any, *, pool: Any = None) -> dict[str, Any]:
     """Persist the last derivation: insert new keys, supersede dropped pending ones.
 
-    Idempotent: finalizing again with the same predictions inserts nothing and
-    emits no event. Resolved and expired rows are never touched. Fail-soft: a
-    database error is recorded on the ledger and logged, never raised.
+    A key already pending is refreshed when its due date, probability or owner
+    changed (an explicit new review date, a re-run strategy); the outcome is
+    still unknown, so this is not hindsight. Idempotent: finalizing again with
+    the same predictions writes nothing and emits no event. Resolved and expired
+    rows are never touched. A hypothesis whose outcome was recorded by hand is
+    not predicted again. Fail-soft: a database error is recorded on the ledger
+    and logged, never raised.
     """
     ledger = getattr(state, "prediction_ledger", None) or {}
     project_id = _text(getattr(state, "project_id", ""))
@@ -736,6 +781,8 @@ async def sync_predictions(state: Any, *, pool: Any = None) -> dict[str, Any]:
         await _append_event(project_id, "prediction.created", _event_payload(by_key[key]))
     for key in result["reinstated"]:
         await _append_event(project_id, "prediction.reinstated", _event_payload(by_key[key]))
+    for key in result["updated"]:
+        await _append_event(project_id, "prediction.updated", _event_payload(by_key[key]))
     for key in result["superseded"]:
         await _append_event(project_id, "prediction.superseded", {"prediction_key": key})
     ledger["persistence"] = {
@@ -743,9 +790,44 @@ async def sync_predictions(state: Any, *, pool: Any = None) -> dict[str, Any]:
         "backend": result["backend"],
         "created": len(result["created"]),
         "reinstated": len(result["reinstated"]),
+        "updated": len(result["updated"]),
         "superseded": len(result["superseded"]),
+        "skipped_manually_resolved": list(result["skipped_manual"]),
     }
     return ledger["persistence"]
+
+
+async def withdraw_predictions(state: Any, *, reason: str, pool: Any = None) -> dict[str, Any]:
+    """The strategy the predictions came from was replaced or invalidated.
+
+    Every pending prediction of the project is superseded and the state's
+    ledger is cleared, so neither the review list nor delivery readiness keeps
+    showing expectations of a withdrawn plan. The next report finalization
+    derives again; a key it derives again is reinstated. Resolved and expired
+    rows are never touched. Acts only when a ledger was recorded; fail-soft.
+    """
+    project_id = _text(getattr(state, "project_id", ""))
+    if not getattr(state, "prediction_ledger", None) or not project_id:
+        return {"status": "skipped"}
+    state.prediction_ledger = {}
+    try:
+        pool = pool if pool is not None else await _pool()
+        if pool is None:
+            superseded = []
+            for key, row in _memory_rows.get(project_id, {}).items():
+                if row["status"] == STATUS_PENDING:
+                    row["status"] = STATUS_SUPERSEDED
+                    row["superseded_at"] = datetime.now(timezone.utc)
+                    superseded.append(key)
+        else:
+            async with _acquire(pool) as conn:
+                superseded = [row["prediction_key"] for row in await conn.fetch(_SUPERSEDE_SQL, project_id, [])]
+    except Exception as exc:
+        logger.warning(f"withdrawing predictions failed for {project_id}: {type(exc).__name__}")
+        return {"status": "failed", "error_type": type(exc).__name__}
+    for key in superseded:
+        await _append_event(project_id, "prediction.superseded", {"prediction_key": key, "reason": reason})
+    return {"status": "withdrawn", "superseded": len(superseded)}
 
 
 def _event_payload(prediction: dict[str, Any]) -> dict[str, Any]:
@@ -764,7 +846,7 @@ def _memory_sync(
 ) -> dict[str, Any]:
     rows = _memory_rows.setdefault(project_id, {})
     build = ledger.get("build") or {}
-    created, reinstated, superseded = [], [], []
+    created, reinstated, updated, superseded = [], [], [], []
     for prediction in predictions:
         key = prediction["prediction_key"]
         existing = rows.get(key)
@@ -801,30 +883,58 @@ def _memory_sync(
                 "superseded_at": None,
             }
             created.append(key)
-        elif existing["status"] == STATUS_SUPERSEDED:
-            existing["status"] = STATUS_PENDING
-            existing["superseded_at"] = None
-            reinstated.append(key)
+        else:
+            if existing["status"] == STATUS_SUPERSEDED:
+                existing["status"] = STATUS_PENDING
+                existing["superseded_at"] = None
+                reinstated.append(key)
+            refreshed = {
+                "due_date": date.fromisoformat(prediction["due_date"]),
+                "predicted_probability": prediction["predicted_probability"],
+                "probability_source": prediction["probability_source"],
+                "phase": prediction["phase"],
+                "owner": prediction.get("owner", ""),
+            }
+            if existing["status"] == STATUS_PENDING and any(existing[k] != v for k, v in refreshed.items()):
+                existing.update(
+                    refreshed,
+                    notes=prediction.get("due_date_basis", ""),
+                    code_version=build.get("code_version", ""),
+                    git_sha=build.get("git_sha", ""),
+                    git_sha_status=build.get("git_sha_status", ""),
+                )
+                if key not in reinstated:
+                    updated.append(key)
     keep = set(keep_keys)
     for key, row in rows.items():
         if row["status"] == STATUS_PENDING and key not in keep:
             row["status"] = STATUS_SUPERSEDED
             row["superseded_at"] = datetime.now(timezone.utc)
             superseded.append(key)
-    return {"backend": "memory", "created": created, "reinstated": reinstated, "superseded": superseded}
+    return {
+        "backend": "memory", "created": created, "reinstated": reinstated, "updated": updated,
+        "superseded": superseded, "skipped_manual": [],
+    }
 
 
 async def _pg_sync(
     pool: Any, project_id: str, predictions: list[dict[str, Any]], keep_keys: list[str], ledger: dict[str, Any]
 ) -> dict[str, Any]:
     build = ledger.get("build") or {}
-    created, reinstated, superseded = [], [], []
-    valid_keys = [item["prediction_key"] for item in predictions]
+    created, reinstated, updated, superseded, skipped_manual = [], [], [], [], []
     async with _acquire(pool) as conn:
         async with conn.transaction():
+            manual = {row["hypothesis_id"] for row in await conn.fetch(_MANUALLY_RESOLVED_SQL, project_id)}
+            to_write = []
+            for prediction in predictions:
+                if prediction.get("hypothesis_id") and prediction["hypothesis_id"] in manual:
+                    skipped_manual.append(prediction["prediction_key"])
+                else:
+                    to_write.append(prediction)
+            valid_keys = [item["prediction_key"] for item in to_write]
             for row in await conn.fetch(_REINSTATE_SQL, project_id, valid_keys):
                 reinstated.append(row["prediction_key"])
-            for prediction in predictions:
+            for prediction in to_write:
                 row = await conn.fetchrow(
                     _INSERT_SQL,
                     project_id,
@@ -848,11 +958,20 @@ async def _pg_sync(
                     build.get("git_sha", ""),
                     build.get("git_sha_status", ""),
                 )
-                if row is not None:
+                if row is None:
+                    continue
+                if row["inserted"]:
                     created.append(prediction["prediction_key"])
-            for row in await conn.fetch(_SUPERSEDE_SQL, project_id, keep_keys):
+                elif prediction["prediction_key"] not in reinstated:
+                    updated.append(prediction["prediction_key"])
+            # A skipped key is not kept: its pending row, if any, is superseded.
+            kept = [key for key in keep_keys if key not in skipped_manual]
+            for row in await conn.fetch(_SUPERSEDE_SQL, project_id, kept):
                 superseded.append(row["prediction_key"])
-    return {"backend": "postgres", "created": created, "reinstated": reinstated, "superseded": superseded}
+    return {
+        "backend": "postgres", "created": created, "reinstated": reinstated, "updated": updated,
+        "superseded": superseded, "skipped_manual": skipped_manual,
+    }
 
 
 class _acquire:

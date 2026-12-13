@@ -1156,6 +1156,8 @@ async def patch_project_input(project_id: str, req: PatchProjectInputRequest):
 
     _log_operator_edit(state, "input", changed_field_paths, invalidated)
     ensure_decision_objects(state, trigger="api.patch_input")
+    if "strategy" in invalidated:
+        await prediction_ledger.withdraw_predictions(state, reason="operator_edit:input")
     await store.save(state)
     return {
         "status": "updated",
@@ -1194,6 +1196,8 @@ async def patch_phase_output(project_id: str, phase: str, payload: Any = Body(..
     ensure_decision_objects(state, trigger=f"api.patch_phase:{phase}")
     if phase == "report":
         await prediction_ledger.sync_predictions(state)
+    elif phase == "strategy" or "strategy" in invalidated:
+        await prediction_ledger.withdraw_predictions(state, reason=f"operator_edit:{phase}")
     await store.save(state)
     return {
         "status": "updated",
@@ -1379,15 +1383,38 @@ class OutcomeRecord(BaseModel):
         return self
 
 
-@app.post("/projects/{project_id}/outcomes", dependencies=[Depends(require_operator_auth)])
-async def record_outcome(project_id: str, outcome: OutcomeRecord):
-    """Record a realized outcome. Feeds jobs/update_priors.py the next time it runs."""
-    if outcome.prediction_id is not None:
-        return await _resolve_ledger_prediction(project_id, outcome)
-    pool = await store._get_pool()
-    if pool is None:
-        raise HTTPException(503, "Outcomes require database persistence (set DATABASE_URL)")
+# asyncpg errors raised when the outcomes table predates sql/v65 (a column, the
+# partial unique index named by ON CONFLICT, or the table itself is missing).
+_LEDGER_SCHEMA_ERRORS = frozenset({"UndefinedColumnError", "UndefinedTableError", "InvalidColumnReferenceError"})
+
+
+def _raise_if_ledger_schema_missing(exc: Exception) -> None:
+    if type(exc).__name__ in _LEDGER_SCHEMA_ERRORS:
+        raise HTTPException(
+            503,
+            "The outcomes schema predates the decision ledger: apply sql/v65_decision_ledger_predictions.sql",
+        ) from exc
+
+
+async def _record_manual_outcome(pool, project_id: str, outcome: "OutcomeRecord") -> None:
     async with pool.acquire() as conn:
+        # A hypothesis tracked by a decision-ledger prediction is resolved
+        # through that prediction; a second, manual row would put the same
+        # expectation into Brier twice.
+        tracked = await conn.fetchval(
+            """
+            SELECT count(*) FROM outcomes
+            WHERE project_id = $1::uuid AND hypothesis_id = $2
+              AND prediction_key IS NOT NULL AND status <> 'superseded'
+            """,
+            project_id, outcome.hypothesis_id,
+        )
+        if tracked:
+            raise HTTPException(
+                409,
+                f"{outcome.hypothesis_id} is tracked by a decision-ledger prediction; "
+                "resolve it from the pending predictions instead",
+            )
         # The partial unique index of sql/v65 covers manual outcomes only
         # (prediction_key IS NULL); a manual outcome is resolved when recorded.
         await conn.execute(
@@ -1407,6 +1434,21 @@ async def record_outcome(project_id: str, outcome: OutcomeRecord):
             outcome.predicted_probability, outcome.realized,
             outcome.realized_value, outcome.notes, outcome.recorded_by,
         )
+
+
+@app.post("/projects/{project_id}/outcomes", dependencies=[Depends(require_operator_auth)])
+async def record_outcome(project_id: str, outcome: OutcomeRecord):
+    """Record a realized outcome. Feeds jobs/update_priors.py the next time it runs."""
+    if outcome.prediction_id is not None:
+        return await _resolve_ledger_prediction(project_id, outcome)
+    pool = await store._get_pool()
+    if pool is None:
+        raise HTTPException(503, "Outcomes require database persistence (set DATABASE_URL)")
+    try:
+        await _record_manual_outcome(pool, project_id, outcome)
+    except Exception as exc:
+        _raise_if_ledger_schema_missing(exc)
+        raise
     try:
         import decision_events
 
@@ -1444,7 +1486,20 @@ async def _resolve_ledger_prediction(project_id: str, outcome: OutcomeRecord) ->
         raise HTTPException(404, "Prediction not found for this project")
     except prediction_ledger.PredictionNotPending as exc:
         raise HTTPException(409, f"Prediction is already {exc.status}; only a pending prediction can be resolved")
+    except Exception as exc:
+        _raise_if_ledger_schema_missing(exc)
+        raise
     return {"status": "resolved", "project_id": project_id, "prediction": row}
+
+
+async def _list_ledger_predictions(project_id: str | None, status: str) -> list[dict]:
+    if status not in _PREDICTION_STATUS_FILTERS:
+        raise HTTPException(400, f"status must be one of {list(_PREDICTION_STATUS_FILTERS)}")
+    try:
+        return await prediction_ledger.list_predictions(project_id, status=status)
+    except Exception as exc:
+        _raise_if_ledger_schema_missing(exc)
+        raise
 
 
 _PREDICTION_STATUS_FILTERS = ("pending", "overdue", "expired", "resolved", "superseded", "all")
@@ -1453,18 +1508,14 @@ _PREDICTION_STATUS_FILTERS = ("pending", "overdue", "expired", "resolved", "supe
 @app.get("/projects/{project_id}/predictions")
 async def project_predictions(project_id: str, status: str = "pending"):
     """Decision-ledger predictions of one project. ``overdue``: pending and past due."""
-    if status not in _PREDICTION_STATUS_FILTERS:
-        raise HTTPException(400, f"status must be one of {list(_PREDICTION_STATUS_FILTERS)}")
-    rows = await prediction_ledger.list_predictions(project_id, status=status)
+    rows = await _list_ledger_predictions(project_id, status)
     return {"project_id": project_id, "status": status, "predictions": rows}
 
 
 @app.get("/predictions")
 async def predictions_for_review(status: str = "pending"):
     """Decision-ledger predictions across projects, for the review queue."""
-    if status not in _PREDICTION_STATUS_FILTERS:
-        raise HTTPException(400, f"status must be one of {list(_PREDICTION_STATUS_FILTERS)}")
-    rows = await prediction_ledger.list_predictions(None, status=status)
+    rows = await _list_ledger_predictions(None, status)
     return {"status": status, "predictions": rows}
 
 
