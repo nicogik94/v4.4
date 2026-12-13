@@ -173,10 +173,11 @@ def test_attribution_check_observes_and_never_rewrites_the_report():
 def test_r3_adds_no_migration():
     """Provenance rides the state snapshot the run already persists.
 
-    v64 belongs to the later W8.1 state-coherence foundation and v65 to the
-    decision ledger; R3 still adds no migration of its own, and v66 remains
-    unused.
+    v64 belongs to the later W8.1 state-coherence foundation, v65 and v66 to
+    the decision ledger (predictions, then the daily job's run record); R3
+    still adds no migration of its own, and v67 remains unused.
     """
     sql = ROOT / "mas/sql"
     assert [p.name for p in sql.glob("v65_*.sql")] == ["v65_decision_ledger_predictions.sql"]
-    assert not list(sql.glob("v66_*.sql"))
+    assert [p.name for p in sql.glob("v66_*.sql")] == ["v66_scheduled_job_runs.sql"]
+    assert not list(sql.glob("v67_*.sql"))

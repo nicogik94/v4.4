@@ -559,6 +559,12 @@ a:hover { text-decoration: underline; }
   min-height: 0;
 }
 .project-list::-webkit-scrollbar { width: 6px; }
+.pred-due-count, .project-pred-due {
+  color: var(--bad);
+  font-size: 11px;
+  font-weight: 600;
+}
+.calib-pred-past-due td:first-child { color: var(--bad); }
 .project-list::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 3px; }
 .project-list::-webkit-scrollbar-track { background: transparent; }
 
@@ -3919,7 +3925,7 @@ a:hover { text-decoration: underline; }
   <aside class="app-sidebar">
     <div class="sidebar-section" style="flex: 1; display: flex; flex-direction: column; min-height: 0;">
       <div class="sidebar-head">
-        <span>Projects <span class="count" id="projects-count">—</span></span>
+        <span>Projects <span class="count" id="projects-count">—</span> <span class="pred-due-count" id="projects-due-count" hidden></span></span>
         <button class="btn btn-accent btn-sm" id="btn-new-project">+ New</button>
       </div>
       <div class="project-filter">
@@ -4299,6 +4305,7 @@ function toast(message, kind = '') {
    ═══════════════════════════════════════════════════════════════════════ */
 const state = {
   selectedProjectId: null,
+  predictionDue: null,          // GET /predictions/due-summary
   activeTab: 'overview',        // overview | workflow | evidence | trace | report
   projects: [],
   portfolioDeltas: [],
@@ -4937,10 +4944,37 @@ function renderPortfolioFilterControl(context = 'portfolio') {
     </div>
   `;
 }
+/* Decision-ledger reminder: predictions past due and unresolved, per project
+   (GET /predictions/due-summary). Optional: an error leaves the counter hidden
+   and never blocks the project list. */
+async function loadPredictionDueSummary() {
+  try {
+    state.predictionDue = await apiGet('/predictions/due-summary');
+  } catch {
+    state.predictionDue = null;
+  }
+}
+
+function predictionDueFor(pid) {
+  const projects = Array.isArray(state.predictionDue?.projects) ? state.predictionDue.projects : [];
+  return projects.find(item => item.project_id === pid) || null;
+}
+
+function renderPredictionDueCount() {
+  const el = $('projects-due-count');
+  if (!el) return;
+  const due = Number(state.predictionDue?.due || 0);
+  el.hidden = due === 0;
+  el.textContent = due ? `${due} prediction${due === 1 ? '' : 's'} past due` : '';
+  el.title = due
+    ? `${Number(state.predictionDue.overdue || 0)} overdue, ${Number(state.predictionDue.expired || 0)} expired; still to resolve in Pending review`
+    : '';
+}
+
 async function loadProjects() {
   try {
     state.portfolioDeltasError = null;
-    const queue = await apiGet('/projects/queue');
+    const [queue] = await Promise.all([apiGet('/projects/queue'), loadPredictionDueSummary()]);
     state.projects = Array.isArray(queue) ? queue : [];
     state.portfolioDeltas = [];
     renderProjects();
@@ -4958,6 +4992,7 @@ function renderProjects() {
   const list = $('project-list');
   const count = state.projects.length;
   $('projects-count').textContent = count ? `(${count})` : '';
+  renderPredictionDueCount();
 
   const filter = state.projectFilter.trim().toLowerCase();
   const portfolioFiltered = filterPortfolioProjects(state.projects, state.portfolioFilter);
@@ -4997,6 +5032,7 @@ function renderProjects() {
     const phase = workflowPhaseLabel(p);
     const statusClass = classToken(status);
     const rowStateClasses = projectRowStateClasses(p);
+    const due = predictionDueFor(pid);
     return `
       <div class="project-row ${escapeHtml(rowStateClasses)}" data-pid="${escapeHtml(pid)}">
         <div class="project-status-dot ${escapeHtml(statusClass)}" title="Project lifecycle state: ${escapeHtml(status)}"></div>
@@ -5005,6 +5041,7 @@ function renderProjects() {
           <div class="project-sub">${escapeHtml(pid.slice(0, 8))}… · lifecycle: ${escapeHtml(status)}</div>
           <div class="project-meta-line">workflow phase: ${escapeHtml(phase)} · ${escapeHtml(formatProjectUpdatedAt(p.updated_at))}</div>
           <div class="project-signals">${renderSignalTags(p)}</div>
+          ${due ? `<div class="project-pred-due" title="Predictions past due since ${escapeHtml(due.oldest_due_date || '')}: resolve them in Pending review">${fmtInt(due.due)} prediction${due.due === 1 ? '' : 's'} past due</div>` : ''}
           <div class="project-next">Next: ${escapeHtml(safeNextActionForProject(p))}</div>
         </div>
         <div class="project-phase">${escapeHtml(phase)}</div>
@@ -7170,7 +7207,12 @@ function renderPendingPredictions(payload, error) {
   const rows = Array.isArray(payload?.predictions) ? payload.predictions : [];
   const pendingOnly = rows.filter(r => r.status === 'pending');
   const expired = rows.filter(r => r.status === 'expired');
-  const pending = pendingOnly.concat(expired);
+  // Past due first (overdue and expired together), then the rest; each group
+  // by due date, oldest first.
+  const byDue = (a, b) => String(a.due_date || '').localeCompare(String(b.due_date || ''));
+  const pastDue = pendingOnly.filter(r => r.overdue).concat(expired).sort(byDue);
+  const upcoming = pendingOnly.filter(r => !r.overdue).sort(byDue);
+  const pending = pastDue.concat(upcoming);
   const overdue = pendingOnly.filter(r => r.overdue).length;
   const meta = `${pendingOnly.length} pending${overdue ? ` · ${overdue} overdue` : ''}${expired.length ? ` · ${expired.length} expired` : ''}`;
   const threshold = r => `${escapeHtml(r.comparator || '')} ${r.threshold_value != null ? escapeHtml(String(r.threshold_value) + (r.threshold_unit || '')) : '—'}`;
@@ -7185,7 +7227,7 @@ function renderPendingPredictions(payload, error) {
                 <thead><tr><th>Due</th><th>Metric</th><th>Threshold</th><th class="num">p</th><th>Source</th><th>Owner</th><th>Outcome</th></tr></thead>
                 <tbody>
                   ${pending.map(r => `
-                    <tr data-prediction-id="${escapeHtml(r.id)}">
+                    <tr data-prediction-id="${escapeHtml(r.id)}"${r.overdue || r.status === 'expired' ? ' class="calib-pred-past-due"' : ''}>
                       <td class="mono">${escapeHtml(r.due_date || '')}${r.overdue ? ' <strong>overdue</strong>' : ''}${r.status === 'expired' ? ' <strong>expired</strong>' : ''}</td>
                       <td>${escapeHtml(String(r.metric || '').slice(0, 140))}</td>
                       <td class="mono">${threshold(r)}</td>
@@ -7222,7 +7264,8 @@ async function onPredictionResolve(event) {
       recorded_by: 'operator-console-v5',
     });
     toast('Prediction resolved.', 'ok');
-    await loadCalibration(pid);
+    await Promise.all([loadCalibration(pid), loadPredictionDueSummary()]);
+    renderProjects();
     renderMain();
   } catch (e) {
     const info = classifyOperatorError(e, 'selected-project-data');

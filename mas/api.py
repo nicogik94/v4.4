@@ -122,6 +122,7 @@ from exporters import (
 )
 from config import APP_VERSION, OPERATOR_AUTH_HEADER, get_operator_auth_config
 import decision_integrity
+import ledger_scheduler
 import prediction_ledger
 from version import get_git_sha
 import store
@@ -149,7 +150,13 @@ async def lifespan(app: FastAPI):
     if observability.enabled():
         logger.info("📊 Langfuse tracing: ON")
     await store._get_pool()  # warm pool
+    # Daily decision-ledger run (expire overdue predictions, refresh priors).
+    # None unless MAS_LEDGER_DAILY_JOB_ENABLED and DATABASE_URL are set.
+    ledger_task = ledger_scheduler.start()
     yield
+    # Wait for the task to end, and release its advisory lock, before the
+    # pool it uses is closed.
+    await ledger_scheduler.stop(ledger_task)
     await store.close()
     observability.flush()
     logger.info("🛑 Shutting down")
@@ -1515,6 +1522,23 @@ async def project_predictions(project_id: str, status: str = "pending"):
     """Decision-ledger predictions of one project. ``overdue``: pending and past due."""
     rows = await _list_ledger_predictions(project_id, status)
     return {"project_id": project_id, "status": status, "predictions": rows}
+
+
+# Declared before /predictions and any future /predictions/{...} route, so a
+# parameterized route can never capture it. Unauthenticated like the other
+# prediction reads (only writes require the operator key).
+@app.get("/predictions/due-summary")
+async def predictions_due_summary():
+    """Predictions past due and unresolved, per project: the console's reminder.
+
+    ``overdue``: pending and past due (the daily job has not expired them yet).
+    ``expired``: expired by the daily job, still resolvable.
+    """
+    try:
+        return await prediction_ledger.due_summary()
+    except Exception as exc:
+        _raise_if_ledger_schema_missing(exc)
+        raise
 
 
 @app.get("/predictions")

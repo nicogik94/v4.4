@@ -17,8 +17,8 @@ def test_v64_is_the_next_used_migration_number():
         for path in (MAS / "sql").glob("v*.sql")
         if (match := re.match(r"v(\d+)_", path.name))
     )
-    # v65 (decision ledger predictions) is the only migration added after v64.
-    assert numbered[-3:] == [63, 64, 65]
+    # After v64: v65 (decision ledger predictions) and v66 (scheduled job runs).
+    assert numbered[-3:] == [64, 65, 66]
 
 
 def test_migration_is_additive_transactional_and_provider_independent():
