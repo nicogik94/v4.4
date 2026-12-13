@@ -10,6 +10,7 @@ is patched in every test that does not deliberately exercise the real one.
 """
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -26,6 +27,14 @@ from state import ClassifyOutput, PhaseStatus, ProjectState  # noqa: E402
 
 EXACT_SHA = "4a9cc77592b0b14a18f065a7c45920c9282fe528"
 OTHER_SHA = "0eb246f9c0de4b1a9f5f7f7a1c2d3e4f5a6b7c8d"
+
+
+def _without_sha_env():
+    """Hide the SHA overrides a CI runner sets (GITHUB_SHA) from a test that
+    reads the real environment, so only the patched checkout is seen."""
+    names = (*version._ENV_OVERRIDE_NAMES, "GITHUB_SHA")
+    kept = {k: v for k, v in os.environ.items() if k not in names}
+    return patch.dict(os.environ, kept, clear=True)
 
 
 def _state() -> ProjectState:
@@ -192,7 +201,7 @@ class TestPropagationIntoExportEvidence(unittest.TestCase):
     def test_an_unrecorded_run_is_not_exact_even_from_an_exact_checkout(self):
         """The exporting checkout's SHA is shown, but it is not the run's build."""
         state = _state()  # persisted before this fix: nothing recorded
-        with patch.object(version, "_git_head_sha", return_value=EXACT_SHA):
+        with _without_sha_env(), patch.object(version, "_git_head_sha", return_value=EXACT_SHA):
             manifest = exporters.build_export_manifest(state, "machine_archive", "zip")
         self.assertEqual(manifest["git_sha"], EXACT_SHA)
         self.assertEqual(manifest["git_sha_origin"], version.ORIGIN_AMBIENT)
