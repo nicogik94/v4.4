@@ -63,7 +63,8 @@ from technology_readiness_workbook import (
     technology_readiness_workbook_xlsx_bytes,
 )
 from workflow_templates import TECHNOLOGY_READINESS_PHASE_LABELS, TECHNOLOGY_READINESS_PHASE_SEQUENCE
-from version import get_git_sha
+import version
+from decision_quality import dq_display_text, dq_export_projection
 
 
 class ExportProfileConflict(ValueError):
@@ -650,28 +651,33 @@ def build_operator_dossier_markdown(
             lines.append(warning)
     lines.extend(_evidence_maturity_badge_markdown(state, quality, client=False))
     lines.extend(_quality_warning_blocks(state, quality, client=False))
+    # Every section reads one read-only projection. The workspace and overview
+    # sections refresh decision objects on their own copies; the risk,
+    # hypothesis and approval sections must see the same derived objects, which
+    # the original state does not carry when they were never built.
+    view = _decision_objects_projection(state, refresh=True)
     section_bodies = {
-        "Cover / project metadata": operator_project_metadata(state),
-        "Executive summary": operator_executive_summary(state),
-        "Current recommendation": operator_current_recommendation(state),
-        "Decision snapshot": operator_decision_snapshot(state),
-        "Phase completion status": summarize_phase_outputs(state),
-        "Dashboard overview": operator_dashboard_overview(state),
-        "Original input": operator_original_input(state),
-        "Classification summary": operator_classification_summary(state),
-        "Hypotheses table": operator_hypotheses_table(state),
-        "Gauntlet / stress-test summary": operator_gauntlet_summary(state),
-        "Audit findings": operator_audit_summary(state),
-        "Evidence and source summary": operator_evidence_summary(state),
-        "Strategy plan": operator_strategy_summary(state),
-        "SQI / quality review": operator_sqi_summary(state),
-        "Monitoring plan": operator_monitoring_summary(state),
-        "Workspace summary": operator_workspace_summary(state),
-        "Risks and open questions": operator_risks_and_questions(state),
-        "Decision trace / explainability": operator_trace_summary(state),
-        "Clarifications / assumptions": operator_clarifications_summary(state),
-        "Report appendix": operator_report_appendix(state),
-        "Technical appendix": operator_technical_appendix(state),
+        "Cover / project metadata": operator_project_metadata(view),
+        "Executive summary": operator_executive_summary(view),
+        "Current recommendation": operator_current_recommendation(view),
+        "Decision snapshot": operator_decision_snapshot(view),
+        "Phase completion status": summarize_phase_outputs(view),
+        "Dashboard overview": operator_dashboard_overview(view),
+        "Original input": operator_original_input(view),
+        "Classification summary": operator_classification_summary(view),
+        "Hypotheses table": operator_hypotheses_table(view),
+        "Gauntlet / stress-test summary": operator_gauntlet_summary(view),
+        "Audit findings": operator_audit_summary(view),
+        "Evidence and source summary": operator_evidence_summary(view),
+        "Strategy plan": operator_strategy_summary(view),
+        "SQI / quality review": operator_sqi_summary(view),
+        "Monitoring plan": operator_monitoring_summary(view),
+        "Workspace summary": operator_workspace_summary(view),
+        "Risks and open questions": operator_risks_and_questions(view),
+        "Decision trace / explainability": operator_trace_summary(view),
+        "Clarifications / assumptions": operator_clarifications_summary(view),
+        "Report appendix": operator_report_appendix(view),
+        "Technical appendix": operator_technical_appendix(view),
     }
     for heading in OPERATOR_DOSSIER_HEADINGS:
         lines.extend([
@@ -2524,7 +2530,7 @@ def operator_classification_summary(state: ProjectState) -> str:
         ["Justification", c.justification],
         ["Structural BF estimate (operator trace, not measured posterior)", _fmt_value(c.bf)],
         ["Reference class", c.reference_class],
-        ["DQ diagnostic score", ", ".join(_fmt_value(value) for value in c.dq)],
+        ["DQ diagnostic score", dq_display_text(state)],
         ["Variety gaps", c.variety_gaps],
         ["RPD pattern", c.rpd_pattern],
         ["Sensemaking anchors", c.sensemaking_anchors],
@@ -2796,30 +2802,35 @@ def _project_status_value(state: ProjectState) -> str:
 
 
 def build_machine_archive_payload(state: ProjectState) -> dict[str, Any]:
-    decision_objects = _decision_objects_payload(state)
+    # One read-only projection feeds every file that reads decision objects,
+    # hypothesis evidence links or evidence, so the archive agrees with its own
+    # decision_objects.json. project_state.json and phase_outputs.json stay the
+    # state as persisted.
+    projection = _decision_objects_projection(state)
+    decision_objects = _decision_objects_payload(projection)
     report_markdown = (
         _technology_readiness_report_markdown(state)
         if _is_technology_readiness_state(state)
         else _redact_unsafe_string(state.report or "No report available.")
     )
     files: dict[str, Any] = {
-        "project_state.json": sanitize_for_export(state, "machine_archive", mode="redact"),
+        "project_state.json": _project_state_payload(state),
         "report.md": report_markdown,
         "phase_outputs.json": sanitize_for_export(_phase_outputs_payload(state), "machine_archive", mode="redact"),
         "decision_objects.json": sanitize_for_export(decision_objects, "machine_archive", mode="redact"),
         "clarifications.json": sanitize_for_export(_clarifications_payload(state), "machine_archive", mode="redact"),
-        "evidence_locator_register.json": sanitize_for_export(_evidence_locator_payload(state), "machine_archive", mode="redact"),
+        "evidence_locator_register.json": sanitize_for_export(_evidence_locator_payload(projection), "machine_archive", mode="redact"),
         "uploaded_file_manifest.json": sanitize_for_export(_uploaded_file_manifest_payload(state), "machine_archive", mode="redact"),
         "policy_summary.json": sanitize_for_export(_policy_summary_payload(state), "machine_archive", mode="redact"),
     }
 
-    calibration = _calibration_predictions_payload(state)
+    calibration = _calibration_predictions_payload(state, decision_objects)
     if calibration:
         files["calibration_predictions.json"] = sanitize_for_export(calibration, "machine_archive", mode="redact")
-    approvals = _approvals_payload(state)
+    approvals = _approvals_payload(projection)
     if approvals:
         files["approvals_summary.json"] = sanitize_for_export(approvals, "machine_archive", mode="redact")
-    risks = _risk_summary_payload(state)
+    risks = _risk_summary_payload(projection)
     if risks:
         files["risk_summary.json"] = sanitize_for_export(risks, "machine_archive", mode="redact")
 
@@ -2833,6 +2844,21 @@ def build_machine_archive_payload(state: ProjectState) -> dict[str, Any]:
     return files
 
 
+def _project_state_payload(state: ProjectState) -> Any:
+    """Exported state copy, with the authoritative DQ substituted.
+
+    P0-4: the substitution happens on the *sanitized copy*, never on
+    ``ProjectState`` — exporters stay observational. ``state.dq`` is the legacy
+    six-link container this workflow never assigns, and publishing its zeros
+    next to a measured classify DQ is what produced the observed 40-vs-0 split.
+    """
+    payload = sanitize_for_export(state, "machine_archive", mode="redact")
+    if isinstance(payload, dict):
+        payload = dict(payload)
+        payload["dq"] = sanitize_for_export(dq_export_projection(state), "machine_archive", mode="redact")
+    return payload
+
+
 def build_export_manifest(
     state: ProjectState,
     profile: str,
@@ -2841,6 +2867,10 @@ def build_export_manifest(
     included_files: list[str] | None = None,
 ) -> dict[str, Any]:
     current_version = report_freshness.current_code_version()
+    # P0-5: the run's recorded build wins over whatever the exporting
+    # environment can see, so an archive built in a checkout-less container no
+    # longer stamps "unknown" over a run that was produced from a known commit.
+    provenance = version.export_provenance_payload(state)
     return sanitize_for_export(
         {
             "export_schema_version": "1.0",
@@ -2850,7 +2880,7 @@ def build_export_manifest(
             "export_format": format,
             "generated_at": _utc_now(),
             "code_version": current_version,
-            "git_sha": get_git_sha(),
+            **provenance,
             "report_freshness": report_freshness.report_freshness_manifest(
                 state,
                 current_version=current_version,
@@ -3131,7 +3161,7 @@ def _build_dossier_blocks(state: ProjectState) -> list[dict]:
             f"Sensemaking anchors: {c.sensemaking_anchors}",
             f"Expectancy violations: {c.expectancy_violations}",
             f"Reference class: {c.reference_class}",
-            f"DQ: {', '.join(str(v) for v in c.dq)}",
+            f"DQ: {dq_display_text(state)}",
             f"Maturity assessment: {c.maturity_assessment}",
             f"Spiral depth: {c.spiral_depth}",
         ])
@@ -3925,7 +3955,9 @@ def _operator_overview_markdown(state: ProjectState) -> str:
     try:
         from overview import build_operator_overview
 
-        overview = build_operator_overview(state)
+        # ``build_operator_overview`` builds a workspace summary, which refreshes
+        # decision objects on the state it is given. Exports read a private copy.
+        overview = build_operator_overview(state.model_copy(deep=True))
         rows = [
             ["Field", "Value"],
             ["Project status", overview.project_status],
@@ -3943,7 +3975,11 @@ def _workspace_summary_markdown(state: ProjectState) -> str:
     try:
         from workspace import build_workspace_summary
 
-        workspace = build_workspace_summary(state)
+        # ``build_workspace_summary`` refreshes decision objects on the state it
+        # is given, which is right for the workspace endpoint and wrong for an
+        # exporter. Exports read a private copy so the caller's state is
+        # unchanged by having been exported.
+        workspace = build_workspace_summary(state.model_copy(deep=True))
         rows = [
             ["Field", "Value"],
             ["Project status", workspace.project_status],
@@ -4046,7 +4082,7 @@ def _approvals_summary_markdown(state: ProjectState) -> str:
 
 
 def _calibration_prediction_summary_markdown(state: ProjectState) -> str:
-    payload = _calibration_predictions_payload(state)
+    payload = _calibration_predictions_payload(state, _decision_objects_payload(state))
     if not payload:
         return "No calibration or prediction records saved."
     rows = [["Type", "ID/Phase", "Probability/Score", "Outcome/Notes"]]
@@ -4085,15 +4121,36 @@ def _phase_outputs_payload(state: ProjectState) -> dict[str, Any]:
     }
 
 
-def _decision_objects_payload(state: ProjectState) -> dict[str, Any]:
-    if state.decision_objects is None:
-        try:
-            from decision_objects import ensure_decision_objects
+def _decision_objects_projection(state: ProjectState, *, refresh: bool = False) -> ProjectState:
+    """The state an export reads decision objects, hypotheses and evidence from. Read-only.
 
-            return _model_dump(ensure_decision_objects(state, trigger="export_profile"))
-        except Exception:
-            return {}
-    return _model_dump(state.decision_objects)
+    Exporters are observational: rebuilding decision objects assigns
+    ``state.decision_objects`` and back-fills ``hypothesis.evidence_ids``, so
+    when state carries none the rebuild runs against a private copy and the
+    caller's state is left exactly as it was found. Every export file that
+    reads those objects must read this same projection; one computed from the
+    original state would miss what the rebuild derived and contradict
+    ``decision_objects.json``. When state already carries decision objects it
+    is returned as is, so callers must not write to the result.
+
+    ``refresh=True`` also rebuilds a stale snapshot, as the workspace summary
+    does, so a dossier's sections agree with the workspace summary beside them.
+    """
+    if state.decision_objects is not None and not refresh:
+        return state
+    try:
+        from decision_objects import ensure_decision_objects
+
+        projection = state.model_copy(deep=True)
+        ensure_decision_objects(projection, trigger="export_profile")
+        return projection
+    except Exception:
+        return state
+
+
+def _decision_objects_payload(state: ProjectState) -> dict[str, Any]:
+    objects = _decision_objects_projection(state).decision_objects
+    return _model_dump(objects) if objects is not None else {}
 
 
 def _clarifications_payload(state: ProjectState) -> dict[str, Any]:
@@ -4156,14 +4213,27 @@ def _policy_summary_payload(state: ProjectState) -> dict[str, Any]:
     }
 
 
-def _calibration_predictions_payload(state: ProjectState) -> dict[str, Any]:
+def _calibration_predictions_payload(
+    state: ProjectState,
+    decision_objects: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Calibration evidence for an export.
+
+    ``decision_objects`` is the observational projection built by the caller.
+    Reading the snapshots from it — rather than from ``state.decision_objects``
+    — is what lets the archive stay pure: the projection is rebuilt on a private
+    copy when state carries none, so nothing here depends on an exporter having
+    written to ``ProjectState`` first.
+    """
+    snapshots = list((decision_objects or {}).get("calibration_snapshots") or [])
+    if not snapshots:
+        snapshots = _model_dump(
+            getattr(getattr(state, "decision_objects", None), "calibration_snapshots", []) or []
+        )
     payload = {
         "brier_score": state.brier_score,
         "predictions": _model_dump(state.predictions),
-        "calibration_snapshots": _model_dump(
-            getattr(getattr(state, "decision_objects", None), "calibration_snapshots", [])
-            or []
-        ),
+        "calibration_snapshots": snapshots,
     }
     return {key: value for key, value in payload.items() if value not in (None, [], {})}
 
