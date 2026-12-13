@@ -1101,7 +1101,7 @@ GENERATION COMPACTNESS TARGETS (prompt guidance; preserve substance and traceabi
 - strategies: at most 5 actions, or fewer when operator constraints require fewer. Every action retains all schema fields; keep each explanatory string to one sentence and 40 words.
 - implementation_sequence: at most 6 numbered/dependency steps and 120 words total.
 - success_metrics: 3-6 concise, measurable entries; maximum 25 words each.
-- measurable_criteria: one entry per success metric that states a count. required_successes is how many successes the criterion demands; population is the sample it is drawn from; eligible_observations is how many times the measurement is actually taken under the plan; observations_by_deadline is how many of those fall on or before any stated deadline. Leave a count null when the plan does not state it — never estimate one. Set hard_gate true only when the criterion is used as a proceed/stop control.
+- measurable_criteria: one entry per success metric that states a count. required_successes is how many successes the criterion demands; population is the sample it is drawn from; eligible_observations is how many times the measurement is actually taken under the plan; observations_by_deadline is how many of those fall on or before any stated deadline. Leave a count null when the plan does not state it — never estimate one. Set hard_gate true only when the criterion is used as a proceed/stop control. When a criterion's threshold is a single fixed number but not a count (a cost, a rate, a score), leave required_successes null and state comparator (exactly one of >=, <=, >, <, =), threshold_value (a plain number, no unit or currency sign) and threshold_unit ("%" for a percentage, otherwise empty; name any other unit, such as USD or ms, in statement). When required_successes is set, leave comparator and threshold_value null. Leave comparator and threshold_value null when the condition is compound (AND/OR), a range, or relative to a baseline whose number is not stated. due is when this criterion can be checked: one date as YYYY-MM-DD, or one horizon counted from today such as "6 weeks" or "Day 30"; null when the plan gives no single date for this criterion. Never put two dates or a description in due.
 - top-level monitoring_plan: at most 100 words. review_date, confidence, and reentry_check must be terse contractual values.
 - Do not repeat upstream analysis, restate the brief, add appendices, or add fields outside the schema.
 These are generation targets, not structural cardinality validators. The hard acceptance boundary is the provider token budget plus required-key and typed/schema validation.
@@ -1112,7 +1112,7 @@ Return JSON:
 "strategies":[{{"priority":"CRITICAL","action":"","justification":"WHY this works","evidence_chain":"H_+FMEA+audit→action","expected_impact":"","effort":"High","timeline":"2 weeks","risk_if_ignored":"","framework_source":""}}],
 "implementation_sequence":"",
 "success_metrics":[""],
-"measurable_criteria":[{{"criterion_id":"C1","statement":"","required_successes":null,"population":null,"eligible_observations":null,"observations_by_deadline":null,"hard_gate":false}}],
+"measurable_criteria":[{{"criterion_id":"C1","statement":"","required_successes":null,"population":null,"eligible_observations":null,"observations_by_deadline":null,"hard_gate":false,"comparator":null,"threshold_value":null,"threshold_unit":"","due":null}}],
 "monitoring_plan":"",
 "review_date":"",
 "confidence":"High|Medium|Low",

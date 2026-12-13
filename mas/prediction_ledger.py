@@ -8,7 +8,11 @@ lookup, or one of three whole-field patterns (an ISO date, a relative horizon
 such as ``Day 30``, a bare ``>70%`` comparison).
 
 Sources (in priority order)
-    ``strategy.measurable_criteria``   threshold = required_successes, ``>=``.
+    ``strategy.measurable_criteria``   threshold = required_successes, ``>=``;
+                                       without it, the criterion's own
+                                       comparator + threshold_value, with a
+                                       unit of "%" or none (another unit is
+                                       rejected, not dropped).
     ``strategy.success_metrics``       only when there are no measurable
                                        criteria; a count ratio read by
                                        decision_integrity's ratio reader.
@@ -34,6 +38,8 @@ Probability
     priors.get_prior_hint() injects into a prompt.
 
 Due date
+    A measurable criterion's own ``due`` first; one that is set but cannot be
+    read rejects the criterion and never falls back. Otherwise
     ``strategy.review_date`` (a canary's ``window`` first). A relative horizon
     is anchored to the time the strategy phase completed, never to the report,
     so finalizing again on another day gives the same date. The due date is not
@@ -109,6 +115,12 @@ REASON_UNRESOLVED_HYPOTHESIS = "hypothesis_reference_unresolved"
 REASON_CRITERION_IMPOSSIBLE = "criterion_impossible"
 REASON_OVER_LIMIT = "over_prediction_limit"
 REASON_DUPLICATE = "duplicate_prediction"
+# The outcomes table (sql/v65) stores only these threshold units.
+REASON_UNSUPPORTED_THRESHOLD_UNIT = "unsupported_threshold_unit"
+THRESHOLD_UNITS = ("", "%")
+# Diagnostics only: added beside the rejection they explain, never on their own.
+REASON_AMBIGUOUS_DUE_DATE = "ambiguous_due_date"
+REASON_AMBIGUOUS_THRESHOLD = "ambiguous_threshold"
 
 WARNING_NO_VALID = "no_valid_predictions"
 WARNING_NO_PRIMARY = "no_primary_decision_prediction"
@@ -146,6 +158,17 @@ _COMPARISON_RX = re.compile(
     r"^\s*(?P<op>>=|<=|≥|≤|>|<|=)\s*(?P<num>[+-]?\d+(?:\.\d+)?)\s*(?P<unit>%)?\s*$"
 )
 _HYPOTHESIS_ID_RX = re.compile(r"\bH\d+\b")
+# Diagnostics only, never read for a value: a date or horizon mentioned
+# anywhere in a due-date text, and a comparison sign anywhere in a threshold
+# text. Two or more of either explain why the whole field could not be read.
+_DATE_MENTION_RX = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}\b"
+    r"|\b(?:day|d[ií]a|week|semana|month|mes|quarter|q)\s*\d{1,4}\b"
+    r"|\b\d{1,4}\s*(?:d|days?|d[ií]as?|w|wks?|weeks?|semanas?|mo|months?|mes|meses)\b",
+    re.IGNORECASE,
+)
+_COMPARISON_MENTION_RX = re.compile(r"(?<![-=])(?:>=|<=|≥|≤|>|<)")
+_CANONICAL_COMPARATOR = {">=": ">=", "<=": "<=", ">": ">", "<": "<", "=": "=", "≥": ">=", "≤": "<="}
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -267,6 +290,23 @@ def parse_due_date(text: Any, anchor: Optional[datetime]) -> tuple[Optional[date
     return anchor.date() + timedelta(days=days), ""
 
 
+def _read_due(text: Any, anchor: Optional[datetime]) -> tuple[Optional[date], list[str]]:
+    """parse_due_date, plus ambiguous_due_date beside an unreadable text naming several dates."""
+    due, reason = parse_due_date(text, anchor)
+    if not reason:
+        return due, []
+    reasons = [reason]
+    if reason == REASON_UNREADABLE_DUE_DATE and isinstance(text, str) and len(_DATE_MENTION_RX.findall(text)) >= 2:
+        reasons.append(REASON_AMBIGUOUS_DUE_DATE)
+    return None, reasons
+
+
+def _explain_missing_threshold(candidate: "_Candidate", text: str) -> None:
+    """ambiguous_threshold beside a missing threshold whose text holds several comparisons."""
+    if candidate.threshold_value is None and len(_COMPARISON_MENTION_RX.findall(text)) >= 2:
+        candidate.reasons.append(REASON_AMBIGUOUS_THRESHOLD)
+
+
 def _text(value: Any) -> str:
     if value is None:
         return ""
@@ -357,7 +397,7 @@ def _criterion_candidates(state: Any, anchor: Optional[datetime]) -> list[_Candi
         return []
     hypotheses = {_text(_get(h, "id")): h for h in (getattr(state, "hypotheses", None) or []) if _text(_get(h, "id"))}
     statuses = {item.source: item.status for item in di.assess_measurable_criteria(state)}
-    due, due_reason = parse_due_date(_get(strategy, "review_date"), anchor)
+    due, due_reasons = _read_due(_get(strategy, "review_date"), anchor)
     due_basis = f"strategy.review_date: {_text(_get(strategy, 'review_date'))}"
     candidates: list[_Candidate] = []
 
@@ -366,21 +406,31 @@ def _criterion_candidates(state: Any, anchor: Optional[datetime]) -> list[_Candi
     for index, criterion in enumerate(criteria):
         source_ref = refs[index]
         statement = _text(_get(criterion, "statement"))
-        required = _finite(_get(criterion, "required_successes"))
+        comparator, threshold, unit = _criterion_threshold(criterion)
+        own_due = _get(criterion, "due")
+        if isinstance(own_due, str) and own_due.strip():
+            # The criterion's own date, or a rejection: never review_date instead.
+            criterion_due, criterion_due_reasons = _read_due(own_due, anchor)
+            criterion_due_basis = f"{source_ref}.due: {own_due.strip()}"
+        else:
+            criterion_due, criterion_due_reasons, criterion_due_basis = due, due_reasons, due_basis
         candidate = _Candidate(
             source=SOURCE_MEASURABLE_CRITERION,
             source_ref=source_ref,
             metric=statement[:500],
-            comparator=">=" if required is not None else "",
-            threshold_value=required,
-            due_date=due,
-            due_date_basis=due_basis,
+            comparator=comparator,
+            threshold_value=threshold,
+            threshold_unit=unit,
+            due_date=criterion_due,
+            due_date_basis=criterion_due_basis,
             criterion_id=_text(_get(criterion, "criterion_id")),
             hard_gate=bool(_get(criterion, "hard_gate")),
             order=index,
         )
-        if due_reason:
-            candidate.reasons.append(due_reason)
+        candidate.reasons.extend(criterion_due_reasons)
+        _explain_missing_threshold(candidate, statement)
+        if candidate.threshold_unit not in THRESHOLD_UNITS:
+            candidate.reasons.append(REASON_UNSUPPORTED_THRESHOLD_UNIT)
         if statuses.get(f"strategy.measurable_criteria[{index}]") == di.STATUS_IMPOSSIBLE:
             candidate.reasons.append(REASON_CRITERION_IMPOSSIBLE)
         _criterion_probability(candidate, statement, hypotheses, strategy)
@@ -407,13 +457,29 @@ def _criterion_candidates(state: Any, anchor: Optional[datetime]) -> list[_Candi
             due_date_basis=due_basis,
             order=index,
         )
-        if due_reason:
-            candidate.reasons.append(due_reason)
+        candidate.reasons.extend(due_reasons)
+        _explain_missing_threshold(candidate, statement)
         if statuses.get(source_ref) == di.STATUS_IMPOSSIBLE:
             candidate.reasons.append(REASON_CRITERION_IMPOSSIBLE)
         _criterion_probability(candidate, statement, hypotheses, strategy)
         candidates.append(candidate)
     return candidates
+
+
+def _criterion_threshold(criterion: Any) -> tuple[str, Optional[float], str]:
+    """(comparator, threshold, unit): required_successes first, else the stated threshold.
+
+    required_successes keeps the ``>=`` count reading it always had, so the
+    prediction key of a count criterion does not change. The prompt asks for
+    one form or the other, never both.
+    """
+    required = _finite(_get(criterion, "required_successes"))
+    if required is not None:
+        return ">=", required, ""
+    comparator = _CANONICAL_COMPARATOR.get(_text(_get(criterion, "comparator")), "")
+    threshold = _finite(_get(criterion, "threshold_value"))
+    unit = _text(_get(criterion, "threshold_unit")) if threshold is not None else ""
+    return comparator, threshold, unit
 
 
 _EVOI_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -424,7 +490,7 @@ def _hypothesis_candidates(state: Any, anchor: Optional[datetime]) -> list[_Cand
     if strategy is None:
         return []
     hypotheses = {_text(_get(h, "id")): h for h in (getattr(state, "hypotheses", None) or []) if _text(_get(h, "id"))}
-    due, due_reason = parse_due_date(_get(strategy, "review_date"), anchor)
+    due, due_reasons = _read_due(_get(strategy, "review_date"), anchor)
     candidates: list[_Candidate] = []
     verdicts = list(_get(strategy, "preliminary_verdicts") or [])
     refs = _stable_refs("strategy.preliminary_verdicts", [_text(_get(v, "id")) for v in verdicts])
@@ -443,16 +509,17 @@ def _hypothesis_candidates(state: Any, anchor: Optional[datetime]) -> list[_Cand
             evoi_rank=_EVOI_RANK.get(_text(_get(hypothesis, "evoi")).casefold(), 1),
             order=index,
         )
-        if due_reason:
-            candidate.reasons.append(due_reason)
+        candidate.reasons.extend(due_reasons)
         if hypothesis is None:
             candidate.reasons.append(REASON_UNRESOLVED_HYPOTHESIS)
         else:
-            comparison = _COMPARISON_RX.match(_text(_get(hypothesis, "confirm")))
+            confirm = _text(_get(hypothesis, "confirm"))
+            comparison = _COMPARISON_RX.match(confirm)
             if comparison:
                 candidate.comparator = {"≥": ">=", "≤": "<="}.get(comparison.group("op"), comparison.group("op"))
                 candidate.threshold_value = float(comparison.group("num"))
                 candidate.threshold_unit = comparison.group("unit") or ""
+            _explain_missing_threshold(candidate, confirm)
             posterior = _posterior(hypothesis)
             if posterior is not None:
                 candidate.probability = posterior
@@ -479,10 +546,10 @@ def _canary_candidates(state: Any, anchor: Optional[datetime]) -> list[_Candidat
             if threshold is None:
                 threshold = _finite(_get(_get(record, "derivation"), "result"))
         window = _text(_get(canary, "window"))
-        due, due_reason = parse_due_date(window, anchor)
+        due, due_reasons = _read_due(window, anchor)
         basis = f"monitor.canaries[{index}].window: {window}"
         if due is None and strategy is not None:
-            due, due_reason = parse_due_date(_get(strategy, "review_date"), anchor)
+            due, due_reasons = _read_due(_get(strategy, "review_date"), anchor)
             basis = f"strategy.review_date: {_text(_get(strategy, 'review_date'))}"
         candidate = _Candidate(
             source=SOURCE_CANARY,
@@ -494,8 +561,7 @@ def _canary_candidates(state: Any, anchor: Optional[datetime]) -> list[_Candidat
             due_date_basis=basis,
             order=index,
         )
-        if due_reason:
-            candidate.reasons.append(due_reason)
+        candidate.reasons.extend(due_reasons)
         candidates.append(candidate)
     return candidates
 

@@ -7,7 +7,9 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Optional, Any, get_args, get_origin
 from datetime import datetime
 from enum import Enum
+import json
 import math
+import re
 
 from clarifications import ClarificationAnswer, ClarificationCycle
 from ingestion_contract import DEFAULT_INGESTION_SOURCE, LEGACY_CONTRACT_VERSION
@@ -513,6 +515,10 @@ class StrategyAction(BaseModel):
 # unsupported. Nothing is coerced into a value the model did not write.
 _LENIENT_TRUE = frozenset({"true", "yes", "1", "on", "si", "sí"})
 _LENIENT_FALSE = frozenset({"false", "no", "0", "off", ""})
+# A measurable criterion's comparator, as the ledger records it.
+_CRITERION_COMPARATORS = {">=": ">=", "<=": "<=", ">": ">", "<": "<", "=": "=", "≥": ">=", "≤": "<="}
+_PLAIN_NUMBER_RX = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
+_MAX_THRESHOLD_UNIT_CHARS = 32
 
 
 def _lenient_text(value: Any) -> str:
@@ -545,6 +551,16 @@ class MeasurableCriterion(BaseModel):
 
     Additive and optional. Any count left ``None`` simply makes the criterion
     ``not_machine_checkable`` in mas/decision_integrity.py — never guessed at.
+
+    ``comparator``, ``threshold_value`` and ``threshold_unit`` state a
+    threshold that is not a count (``< 4.31``, ``<= 1 %``);
+    mas/prediction_ledger.py reads them only when ``required_successes`` is
+    unset, and records only a unit of ``%`` or none. A malformed
+    comparator or value is read as ``None``, and a malformed unit voids the
+    value, so a threshold is never half-read. ``due`` is when this criterion
+    can be checked; it is kept as written, and the ledger accepts only an
+    ISO date or one relative horizon from it (a criterion whose own due date
+    cannot be read is rejected, never moved to ``strategy.review_date``).
     """
 
     criterion_id: str = ""
@@ -554,11 +570,66 @@ class MeasurableCriterion(BaseModel):
     eligible_observations: Optional[int] = None
     observations_by_deadline: Optional[int] = None
     hard_gate: bool = False
+    comparator: Optional[str] = None
+    threshold_value: Optional[float] = None
+    threshold_unit: str = ""
+    due: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _void_threshold_with_unreadable_unit(cls, data: Any) -> Any:
+        # Dropping an unreadable unit would turn "4.31 <unit>" into a bare 4.31,
+        # a different condition; the value goes with it instead.
+        if isinstance(data, dict) and "threshold_unit" in data:
+            unit = data.get("threshold_unit")
+            if unit is not None and (
+                not isinstance(unit, str) or len(unit.strip()) > _MAX_THRESHOLD_UNIT_CHARS
+            ):
+                data = {**data, "threshold_value": None, "threshold_unit": ""}
+        return data
 
     @field_validator("criterion_id", "statement", mode="before")
     @classmethod
     def _read_text(cls, value: Any) -> str:
         return _lenient_text(value)
+
+    @field_validator("comparator", mode="before")
+    @classmethod
+    def _read_comparator(cls, value: Any) -> Optional[str]:
+        if not isinstance(value, str):
+            return None
+        return _CRITERION_COMPARATORS.get(value.strip())
+
+    @field_validator("threshold_value", mode="before")
+    @classmethod
+    def _read_threshold_value(cls, value: Any) -> Optional[float]:
+        # A plain number only: "$4.31" or "4.x" is not read as 4.31 or 4.
+        if isinstance(value, str):
+            value = value.strip()
+            if not _PLAIN_NUMBER_RX.match(value):
+                return None
+        return _lenient_optional_float(value)
+
+    @field_validator("threshold_unit", mode="before")
+    @classmethod
+    def _read_threshold_unit(cls, value: Any) -> str:
+        return value.strip() if isinstance(value, str) else ""
+
+    @field_validator("due", mode="before")
+    @classmethod
+    def _read_due(cls, value: Any) -> Optional[str]:
+        # Absent or blank means "no own due date" (strategy.review_date
+        # applies). Anything else is kept so an unreadable value is rejected
+        # by the ledger rather than silently replaced by review_date.
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return value.strip() or None
+        try:
+            text = json.dumps(value, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            text = str(value)
+        return text[:200]
 
     @field_validator(
         "required_successes", "population", "eligible_observations", "observations_by_deadline", mode="before"
