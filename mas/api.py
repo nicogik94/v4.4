@@ -1362,17 +1362,20 @@ async def record_outcome(project_id: str, outcome: OutcomeRecord):
     if pool is None:
         raise HTTPException(503, "Outcomes require database persistence (set DATABASE_URL)")
     async with pool.acquire() as conn:
+        # The partial unique index of sql/v65 covers manual outcomes only
+        # (prediction_key IS NULL); a manual outcome is resolved when recorded.
         await conn.execute(
             """
             INSERT INTO outcomes (
                 project_id, hypothesis_id, phase, predicted_probability,
-                realized, realized_value, notes, recorded_by, resolution_date
-            ) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, NOW())
-            ON CONFLICT (project_id, hypothesis_id) DO UPDATE
+                realized, realized_value, notes, recorded_by, resolution_date, status
+            ) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, NOW(), 'resolved')
+            ON CONFLICT (project_id, hypothesis_id) WHERE prediction_key IS NULL DO UPDATE
             SET realized = EXCLUDED.realized,
                 realized_value = EXCLUDED.realized_value,
                 notes = EXCLUDED.notes,
-                resolution_date = NOW()
+                resolution_date = NOW(),
+                status = 'resolved'
             """,
             project_id, outcome.hypothesis_id, outcome.phase,
             outcome.predicted_probability, outcome.realized,
