@@ -2,7 +2,7 @@
 
 Runs when TEST_EVIDENCE_PG_DSN names a disposable database (CI sets it), each
 test in its own schema: init.sql -> outcomes.sql -> legacy rows -> v65 (the v66
-tests apply v66 themselves).
+and daily-job tests apply v66 themselves).
 """
 from __future__ import annotations
 
@@ -466,4 +466,105 @@ class TestV66ScheduledJobRunsMigration(_V66Mixin, LedgerPgTestCase):
         self.admin.execute("ROLLBACK")
         self.assertIn("owner/ACL drift", str(raised.exception))
         self.assertIsNone(self.admin.execute("SELECT to_regclass('scheduled_job_runs')").fetchone()[0])
+
+
+class TestScheduledJobRunsSql(_V66Mixin, LedgerPgTestCase):
+    """The daily job's lock, run record and real job on Postgres."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        import asyncpg
+
+        self.pool = await asyncpg.create_pool(
+            self.dsn, min_size=1, max_size=2, server_settings={"search_path": self.schema}
+        )
+
+    async def asyncTearDown(self):
+        await self.pool.close()
+        await super().asyncTearDown()
+
+    async def _lock_is_free(self) -> bool:
+        import ledger_scheduler as ls
+
+        free = await self.conn.fetchval("SELECT pg_try_advisory_lock($1)", ls.LOCK_KEY)
+        if free:
+            await self.conn.fetchval("SELECT pg_advisory_unlock($1)", ls.LOCK_KEY)
+        return free
+
+    def _get_pool(self):
+        return AsyncMock(return_value=self.pool)
+
+    async def test_the_daily_run_expires_records_and_does_not_repeat(self):
+        import ledger_scheduler as ls
+
+        self._apply_v66()
+        await self._finalize(self._ledger_state())
+        later = date(2027, 12, 1)
+
+        first = await ls.run_once(today=later, get_pool=self._get_pool())
+        again = await ls.run_once(today=later, get_pool=self._get_pool())
+        self.assertEqual(first["status"], ls.STATUS_SUCCEEDED)
+        self.assertEqual(first["result"]["expired"], 3)
+        self.assertEqual(again["status"], ls.STATUS_ALREADY_RAN)
+        self.assertEqual(set((await self._statuses()).values()), {"expired"})
+        expired_events = [e for e in decision_events._mem_events.get(self.project_id, [])
+                          if e["event_type"] == "prediction.expired"]
+        self.assertEqual(len(expired_events), 3)
+        row = await self.conn.fetchrow("SELECT * FROM scheduled_job_runs WHERE job_name = $1", ls.JOB_NAME)
+        self.assertEqual((row["last_status"], row["last_succeeded_on"], row["run_count"], row["failure_count"]),
+                         ("succeeded", later, 1, 0))
+        self.assertTrue(await self._lock_is_free())
+
+    async def test_a_new_day_catches_up(self):
+        import ledger_scheduler as ls
+
+        self._apply_v66()
+        await self.conn.execute(
+            "INSERT INTO scheduled_job_runs (job_name, last_status, last_succeeded_at, last_succeeded_on, run_count) "
+            "VALUES ($1, 'succeeded', NOW() - INTERVAL '2 days', $2, 4)",
+            ls.JOB_NAME, TODAY - timedelta(days=2),
+        )
+        result = await ls.run_once(today=TODAY, get_pool=self._get_pool())
+        self.assertEqual(result["status"], ls.STATUS_SUCCEEDED)
+        row = await self.conn.fetchrow("SELECT run_count, last_succeeded_on FROM scheduled_job_runs")
+        self.assertEqual((row["run_count"], row["last_succeeded_on"]), (5, TODAY))
+
+    async def test_a_held_lock_makes_the_run_skip(self):
+        import asyncpg
+        import ledger_scheduler as ls
+
+        self._apply_v66()
+        other = await asyncpg.connect(self.dsn, server_settings={"search_path": self.schema})
+        try:
+            self.assertTrue(await other.fetchval("SELECT pg_try_advisory_lock($1)", ls.LOCK_KEY))
+            skipped = await ls.run_once(today=TODAY, get_pool=self._get_pool())
+            self.assertEqual(skipped["status"], ls.STATUS_LOCKED)
+            self.assertEqual(await self.conn.fetchval("SELECT count(*) FROM scheduled_job_runs"), 0)
+            await other.fetchval("SELECT pg_advisory_unlock($1)", ls.LOCK_KEY)
+            self.assertEqual((await ls.run_once(today=TODAY, get_pool=self._get_pool()))["status"],
+                             ls.STATUS_SUCCEEDED)
+        finally:
+            await other.close()
+
+    async def test_after_a_failing_job_the_pooled_connection_holds_no_lock(self):
+        import ledger_scheduler as ls
+
+        self._apply_v66()
+
+        async def failing_job(conn, today):
+            raise RuntimeError("boom")
+
+        result = await ls.run_once(today=TODAY, get_pool=self._get_pool(), job=failing_job)
+        self.assertEqual(result["status"], ls.STATUS_FAILED)
+        row = await self.conn.fetchrow("SELECT last_status, last_error, failure_count, last_succeeded_on "
+                                       "FROM scheduled_job_runs")
+        self.assertEqual((row["last_status"], row["failure_count"], row["last_succeeded_on"]), ("failed", 1, None))
+        self.assertIn("boom", row["last_error"])
+        # Every connection now in the pool, and every other session, sees the lock free.
+        async with self.pool.acquire() as pooled:
+            held = await pooled.fetchval(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+            )
+            self.assertEqual(held, 0)
+        self.assertTrue(await self._lock_is_free())
 

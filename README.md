@@ -211,6 +211,8 @@ psql $DATABASE_URL -f sql/v66_scheduled_job_runs.sql
 uvicorn api:app --reload
 ```
 
+Daily decision-ledger run: with `MAS_LEDGER_DAILY_JOB_ENABLED=true` and `DATABASE_URL` set, the API runs `jobs/update_priors.py` itself once a day (checked hourly and at startup, one process at a time; needs `sql/v66`), marking overdue predictions expired. It is off unless set (docker-compose sets it to `true`); turn it off with `MAS_LEDGER_DAILY_JOB_ENABLED=false`. `python -m jobs.update_priors` still runs it by hand.
+
 ### 5. Run a project end-to-end
 
 ```bash

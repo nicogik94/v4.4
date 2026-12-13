@@ -48,6 +48,8 @@ services:
       SEMANTIC_CACHE_TTL_SECONDS: ${SEMANTIC_CACHE_TTL_SECONDS:-300}
       PHASE_MODEL_OVERRIDES: ${PHASE_MODEL_OVERRIDES:-}
       COMPLEXITY_MODEL_OVERRIDES: ${COMPLEXITY_MODEL_OVERRIDES:-}
+      # Daily decision-ledger run inside the API (mas/ledger_scheduler.py).
+      MAS_LEDGER_DAILY_JOB_ENABLED: ${MAS_LEDGER_DAILY_JOB_ENABLED:-true}
     ports:
       - "8000:8000"
     depends_on:

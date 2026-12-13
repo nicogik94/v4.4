@@ -15,6 +15,10 @@ has passed without a resolution as expired (sql/v65, mas/prediction_ledger.py).
 An expired prediction keeps realized NULL, so it enters no Brier score unless an
 operator resolves it later.
 
+Scheduling: with MAS_LEDGER_DAILY_JOB_ENABLED the API runs `run_daily` once a
+day itself (mas/ledger_scheduler.py: advisory lock, scheduled_job_runs). The
+command below stays available for a manual or external run.
+
 Usage:
     python -m jobs.update_priors                   # run against $DATABASE_URL
     python -m jobs.update_priors --dry-run         # compute, don't write
@@ -37,16 +41,19 @@ from tools.calibration import (
     recommend_prior,
 )
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+# Logging is configured in main(): the API imports this module for its daily
+# run and keeps its own logging configuration.
 logger = logging.getLogger("update_priors")
 
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 DEFAULT_WINDOW_DAYS = 90
 
 
-async def fetch_resolved_by_phase(pool, window_days: int) -> dict[str, list[Prediction]]:
+async def fetch_resolved_by_phase(
+    pool, window_days: int, today: date | None = None
+) -> dict[str, list[Prediction]]:
     """Return {phase: [Prediction, ...]} for all resolved outcomes in the window."""
-    cutoff = date.today() - timedelta(days=window_days)
+    cutoff = (today or date.today()) - timedelta(days=window_days)
     rows = await pool.fetch(
         """
         SELECT phase, predicted_probability, realized
@@ -199,7 +206,54 @@ async def compute_framework_performance(pool, window_days: int, dry_run: bool):
     logger.info(f"Framework performance: wrote {written} stub rows over {window_days}d window")
 
 
+async def run_daily(
+    db, *, window_days: int = DEFAULT_WINDOW_DAYS, dry_run: bool = False, today: date | None = None
+) -> dict:
+    """One full run: expire overdue predictions, then priors and framework stats.
+
+    ``db`` is an asyncpg pool or a single connection; the API scheduler passes
+    the connection that holds its advisory lock. Returns counters for the run
+    record.
+    """
+    expired = await expire_overdue_predictions(db, dry_run, today=today)
+    by_phase = await fetch_resolved_by_phase(db, window_days, today=today)
+    logger.info(f"Found resolved outcomes for {len(by_phase)} phases "
+                f"over {window_days}-day window")
+
+    snapshots = 0
+    for phase, preds in by_phase.items():
+        if len(preds) < 5:
+            logger.info(f"  {phase}: only {len(preds)} resolved — skipping (need ≥5)")
+            continue
+        brier = brier_score(preds)
+        ece = expected_calibration_error(preds)
+        alpha, beta, direction = recommend_prior(preds)
+        notes = (
+            f"mean_pred={sum(p.predicted_probability for p in preds)/len(preds):.3f} "
+            f"mean_real={sum(1 for p in preds if p.realized)/len(preds):.3f}"
+        )
+        await upsert_snapshot(
+            db,
+            phase,
+            {
+                "n_outcomes": len(preds),
+                "brier": brier,
+                "ece": ece,
+                "recommended_alpha": alpha,
+                "recommended_beta": beta,
+                "direction": direction,
+                "notes": notes,
+            },
+            dry_run,
+        )
+        snapshots += 1
+
+    await compute_framework_performance(db, window_days, dry_run)
+    return {"expired": expired, "phases": len(by_phase), "snapshots": snapshots, "dry_run": dry_run}
+
+
 async def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--window-days", type=int, default=DEFAULT_WINDOW_DAYS)
@@ -217,38 +271,7 @@ async def main():
 
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=4)
     try:
-        await expire_overdue_predictions(pool, args.dry_run)
-        by_phase = await fetch_resolved_by_phase(pool, args.window_days)
-        logger.info(f"Found resolved outcomes for {len(by_phase)} phases "
-                    f"over {args.window_days}-day window")
-
-        for phase, preds in by_phase.items():
-            if len(preds) < 5:
-                logger.info(f"  {phase}: only {len(preds)} resolved — skipping (need ≥5)")
-                continue
-            brier = brier_score(preds)
-            ece = expected_calibration_error(preds)
-            alpha, beta, direction = recommend_prior(preds)
-            notes = (
-                f"mean_pred={sum(p.predicted_probability for p in preds)/len(preds):.3f} "
-                f"mean_real={sum(1 for p in preds if p.realized)/len(preds):.3f}"
-            )
-            await upsert_snapshot(
-                pool,
-                phase,
-                {
-                    "n_outcomes": len(preds),
-                    "brier": brier,
-                    "ece": ece,
-                    "recommended_alpha": alpha,
-                    "recommended_beta": beta,
-                    "direction": direction,
-                    "notes": notes,
-                },
-                args.dry_run,
-            )
-
-        await compute_framework_performance(pool, args.window_days, args.dry_run)
+        await run_daily(pool, window_days=args.window_days, dry_run=args.dry_run)
     finally:
         await pool.close()
 
