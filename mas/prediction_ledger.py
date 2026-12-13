@@ -136,7 +136,7 @@ _RELATIVE_RX = re.compile(
 _UNIT_DAYS = {"d": 1, "w": 7, "s": 7, "m": 30}
 # A confirm value that is nothing but a comparison: ">70%", "<= 0.3", "≥ 12".
 _COMPARISON_RX = re.compile(
-    r"^\s*(?P<op>>=|<=|≥|≤|>|<|=)\s*(?P<num>[+-]?\d+(?:\.\d+)?)\s*%?\s*$"
+    r"^\s*(?P<op>>=|<=|≥|≤|>|<|=)\s*(?P<num>[+-]?\d+(?:\.\d+)?)\s*(?P<unit>%)?\s*$"
 )
 _HYPOTHESIS_ID_RX = re.compile(r"\bH\d+\b")
 
@@ -153,6 +153,7 @@ class _Candidate:
     metric: str
     comparator: str = ""
     threshold_value: Optional[float] = None
+    threshold_unit: str = ""
     due_date: Optional[date] = None
     due_date_basis: str = ""
     probability: Optional[float] = None
@@ -178,10 +179,22 @@ class _Candidate:
 
 
 def prediction_key(
-    project_id: str, source: str, source_ref: str, metric: str, comparator: str, threshold_value: Any
+    project_id: str,
+    source: str,
+    source_ref: str,
+    metric: str,
+    comparator: str,
+    threshold_value: Any,
+    threshold_unit: str = "",
 ) -> str:
-    """Identity of a prediction across finalizations; the due date is not part of it."""
+    """Identity of a prediction across finalizations; the due date is not part of it.
+
+    The unit belongs to the threshold: "> 40%" and "> 40" are different
+    conditions, so they get different keys. A unitless threshold keeps the
+    key it always had.
+    """
     threshold = format(float(threshold_value), ".12g") if threshold_value is not None else ""
+    threshold += threshold_unit or ""
     material = "|".join([project_id or "", source, source_ref, metric, comparator, threshold])
     return hashlib.sha1(material.encode("utf-8")).hexdigest()
 
@@ -432,6 +445,7 @@ def _hypothesis_candidates(state: Any, anchor: Optional[datetime]) -> list[_Cand
             if comparison:
                 candidate.comparator = {"≥": ">=", "≤": "<="}.get(comparison.group("op"), comparison.group("op"))
                 candidate.threshold_value = float(comparison.group("num"))
+                candidate.threshold_unit = comparison.group("unit") or ""
             posterior = _posterior(hypothesis)
             if posterior is not None:
                 candidate.probability = posterior
@@ -549,6 +563,7 @@ def derive_predictions(state: Any, *, today: Optional[date] = None, now: Optiona
             candidate.metric,
             candidate.comparator,
             candidate.threshold_value,
+            candidate.threshold_unit,
         )
         reasons = _validate(candidate, today)
         if not reasons and key in seen:
@@ -562,6 +577,7 @@ def derive_predictions(state: Any, *, today: Optional[date] = None, now: Optiona
             "metric": candidate.metric,
             "comparator": candidate.comparator,
             "threshold_value": candidate.threshold_value,
+            "threshold_unit": candidate.threshold_unit,
             "due_date": candidate.due_date.isoformat() if candidate.due_date else None,
             "due_date_basis": candidate.due_date_basis,
             "predicted_probability": candidate.probability,
@@ -660,7 +676,7 @@ _memory_rows: dict[str, dict[str, dict[str, Any]]] = {}
 _ROW_COLUMNS = (
     "id, project_id, hypothesis_id, phase, predicted_probability, realized, realized_value, "
     "resolution_date, notes, recorded_by, created_at, prediction_key, status, due_date, metric, "
-    "threshold_value, comparator, source, source_ref, owner, decision_id, criterion_id, "
+    "threshold_value, threshold_unit, comparator, source, source_ref, owner, decision_id, criterion_id, "
     "primary_decision, probability_source, code_version, git_sha, git_sha_status, expired_at, superseded_at"
 )
 
@@ -675,12 +691,12 @@ INSERT INTO outcomes (
     project_id, hypothesis_id, phase, predicted_probability, realized, notes, recorded_by,
     prediction_key, status, due_date, metric, threshold_value, comparator, source, source_ref,
     owner, decision_id, criterion_id, primary_decision, probability_source,
-    code_version, git_sha, git_sha_status
+    code_version, git_sha, git_sha_status, threshold_unit
 ) VALUES (
     $1::uuid, $2, $3, $4, NULL, $5, 'auto',
     $6, 'pending', $7, $8, $9, $10, $11, $12,
     $13, $14, $15, $16, $17,
-    $18, $19, $20
+    $18, $19, $20, $21
 )
 ON CONFLICT (project_id, prediction_key) WHERE prediction_key IS NOT NULL DO UPDATE
 SET due_date = EXCLUDED.due_date,
@@ -903,7 +919,7 @@ def _event_payload(prediction: dict[str, Any]) -> dict[str, Any]:
         key: prediction.get(key)
         for key in (
             "prediction_key", "source", "source_ref", "metric", "comparator", "threshold_value",
-            "due_date", "predicted_probability", "probability_source", "phase", "hypothesis_id",
+            "threshold_unit", "due_date", "predicted_probability", "probability_source", "phase", "hypothesis_id",
             "criterion_id", "decision_id", "primary_decision", "owner",
         )
     }
@@ -937,6 +953,7 @@ def _memory_sync(
                 "due_date": date.fromisoformat(prediction["due_date"]),
                 "metric": prediction["metric"],
                 "threshold_value": prediction["threshold_value"],
+                "threshold_unit": prediction.get("threshold_unit", ""),
                 "comparator": prediction["comparator"],
                 "source": prediction["source"],
                 "source_ref": prediction["source_ref"],
@@ -1037,6 +1054,7 @@ async def _pg_sync(
                     build.get("code_version", ""),
                     build.get("git_sha", ""),
                     build.get("git_sha_status", ""),
+                    prediction.get("threshold_unit", ""),
                 )
                 if row is None:
                     continue

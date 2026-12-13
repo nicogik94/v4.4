@@ -231,6 +231,23 @@ class TestLedgerSql(LedgerPgTestCase):
         self.assertEqual(len(rows), 3)
 
 
+class TestThresholdUnitSql(LedgerPgTestCase):
+    async def test_the_percentage_unit_is_stored_and_constrained(self):
+        await self._finalize(self._ledger_state())
+        units = dict(await self.conn.fetch(
+            "SELECT source_ref, threshold_unit FROM outcomes WHERE prediction_key IS NOT NULL"
+        ))
+        self.assertEqual(units["strategy.preliminary_verdicts[id=H2]"], "%")
+        self.assertEqual(units["strategy.measurable_criteria[id=C1]"], "")
+        psycopg = pg.psycopg_module()
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.admin.execute("UPDATE outcomes SET threshold_unit = 'pts' WHERE prediction_key IS NOT NULL")
+
+    def test_legacy_rows_get_an_empty_unit(self):
+        units = {row[0] for row in self.admin.execute("SELECT threshold_unit FROM outcomes WHERE prediction_key IS NULL")}
+        self.assertEqual(units, {""})
+
+
 class TestReviewFindingsSql(LedgerPgTestCase):
     async def test_a_changed_review_date_refreshes_pending_rows_only_once(self):
         state = self._ledger_state()

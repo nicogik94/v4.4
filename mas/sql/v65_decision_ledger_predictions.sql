@@ -32,6 +32,8 @@ ALTER TABLE outcomes ADD COLUMN IF NOT EXISTS prediction_key TEXT;
 ALTER TABLE outcomes ADD COLUMN IF NOT EXISTS due_date DATE;
 ALTER TABLE outcomes ADD COLUMN IF NOT EXISTS metric TEXT;
 ALTER TABLE outcomes ADD COLUMN IF NOT EXISTS threshold_value DOUBLE PRECISION;
+-- The threshold's unit ('%' or none): "> 40%" and "> 40" are different conditions.
+ALTER TABLE outcomes ADD COLUMN IF NOT EXISTS threshold_unit VARCHAR(8) NOT NULL DEFAULT '';
 ALTER TABLE outcomes ADD COLUMN IF NOT EXISTS comparator VARCHAR(2);
 ALTER TABLE outcomes ADD COLUMN IF NOT EXISTS source VARCHAR(40);
 ALTER TABLE outcomes ADD COLUMN IF NOT EXISTS source_ref TEXT;
@@ -59,6 +61,10 @@ ALTER TABLE outcomes ADD CONSTRAINT outcomes_status_realized_coherent
 ALTER TABLE outcomes DROP CONSTRAINT IF EXISTS outcomes_comparator_valid;
 ALTER TABLE outcomes ADD CONSTRAINT outcomes_comparator_valid
     CHECK (comparator IS NULL OR comparator IN ('>=', '<=', '>', '<', '='));
+
+ALTER TABLE outcomes DROP CONSTRAINT IF EXISTS outcomes_threshold_unit_valid;
+ALTER TABLE outcomes ADD CONSTRAINT outcomes_threshold_unit_valid
+    CHECK (threshold_unit IN ('', '%'));
 
 ALTER TABLE outcomes DROP CONSTRAINT IF EXISTS outcomes_probability_source_valid;
 ALTER TABLE outcomes ADD CONSTRAINT outcomes_probability_source_valid

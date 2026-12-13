@@ -705,6 +705,44 @@ class TestOutcomesEndpoint(_LedgerStoreTestCase):
         api.OutcomeRecord(hypothesis_id="H1", phase="classify", predicted_probability=0.5, realized=True)
 
 
+class TestThresholdUnits(_LedgerStoreTestCase):
+    """Codex P2: "> 40%" must not become "> 40", in storage, display or identity."""
+
+    H2 = "strategy.preliminary_verdicts[id=H2]"
+
+    def test_a_percentage_confirm_keeps_its_unit(self):
+        ledger = _derive(_state())
+        h2 = _by_ref(ledger, self.H2)
+        self.assertEqual((h2["comparator"], h2["threshold_value"], h2["threshold_unit"]), (">", 40.0, "%"))
+        self.assertEqual(_by_ref(ledger, "strategy.measurable_criteria[id=C1]")["threshold_unit"], "")
+
+    def test_percentage_and_count_thresholds_get_different_keys(self):
+        percent = _derive(_state())
+        count_state = _state()
+        count_state.hypotheses[1].confirm = ">40"
+        count = _derive(count_state)
+        self.assertEqual(_by_ref(count, self.H2)["threshold_unit"], "")
+        self.assertNotEqual(_by_ref(percent, self.H2)["prediction_key"], _by_ref(count, self.H2)["prediction_key"])
+
+    def test_a_unitless_threshold_keeps_its_key(self):
+        args = ("p", pl.SOURCE_MEASURABLE_CRITERION, "r", "m", ">=", 3)
+        self.assertEqual(pl.prediction_key(*args), pl.prediction_key(*args, ""))
+        self.assertNotEqual(pl.prediction_key(*args), pl.prediction_key(*args, "%"))
+
+    async def test_the_unit_is_stored_and_carried_by_the_created_event(self):
+        state = _state()
+        await self._finalize(state)
+        row = next(r for r in await self._rows(state) if r["source_ref"] == self.H2)
+        self.assertEqual(row["threshold_unit"], "%")
+        event = next(e for e in self._events(state, "prediction.created")
+                     if e["payload"]["source_ref"] == self.H2)
+        self.assertEqual(event["payload"]["threshold_unit"], "%")
+
+    def test_the_dashboard_shows_the_unit(self):
+        html = (Path(__file__).resolve().parents[2] / "dashboards" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("String(r.threshold_value) + (r.threshold_unit || '')", html)
+
+
 class TestPromptIsolation(unittest.TestCase):
     """The ledger is an operator record: no prompt builder may read it (cf. #135)."""
 

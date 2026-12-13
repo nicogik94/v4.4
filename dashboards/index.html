@@ -7173,7 +7173,7 @@ function renderPendingPredictions(payload, error) {
   const pending = pendingOnly.concat(expired);
   const overdue = pendingOnly.filter(r => r.overdue).length;
   const meta = `${pendingOnly.length} pending${overdue ? ` · ${overdue} overdue` : ''}${expired.length ? ` · ${expired.length} expired` : ''}`;
-  const threshold = r => `${escapeHtml(r.comparator || '')} ${r.threshold_value != null ? escapeHtml(String(r.threshold_value)) : '—'}`;
+  const threshold = r => `${escapeHtml(r.comparator || '')} ${r.threshold_value != null ? escapeHtml(String(r.threshold_value) + (r.threshold_unit || '')) : '—'}`;
   return `
     <section class="calib-section" id="calib-pending-section">
       <header class="calib-section-head"><h3>Pending review</h3><span class="meta">${escapeHtml(meta)}</span></header>
