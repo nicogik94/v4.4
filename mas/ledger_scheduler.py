@@ -35,6 +35,11 @@ JOB_NAME = "ledger_daily"
 # process of every version competes for the same lock.
 LOCK_KEY = -1358765113950136608
 CHECK_INTERVAL_SECONDS = 3600
+# On shutdown, a check in progress gets this long to finish before it is
+# cancelled: expiring a prediction commits first and emits prediction.expired
+# afterwards, so cutting in between would lose events for good. A run takes
+# well under a second; this stays inside docker stop's 10 s before SIGKILL.
+STOP_GRACE_SECONDS = 5.0
 _ERROR_LIMIT = 500
 
 STATUS_NO_POOL = "no_pool"
@@ -58,7 +63,8 @@ def should_start() -> bool:
 async def _default_job(conn: Any, today: date) -> dict:
     from jobs import update_priors
 
-    return await update_priors.run_daily(conn, today=today)
+    # A failed expiry must fail the run, so the next check retries it.
+    return await update_priors.run_daily(conn, today=today, raise_on_expiry_error=True)
 
 
 _LAST_RUN_SQL = "SELECT last_succeeded_on FROM scheduled_job_runs WHERE job_name = $1"
@@ -192,10 +198,28 @@ async def run_forever(
     check: Callable[[], Awaitable[dict]] = run_once,
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
 ) -> None:
-    """Check now (startup catch-up), then every ``interval`` seconds, until cancelled."""
+    """Check now (startup catch-up), then every ``interval`` seconds, until cancelled.
+
+    Cancelling while a check runs lets that check finish (up to
+    STOP_GRACE_SECONDS) before the cancellation goes on; cancelling during the
+    sleep ends at once.
+    """
     while True:
+        in_flight = asyncio.ensure_future(check())
         try:
-            await check()
+            await asyncio.shield(in_flight)
+        except asyncio.CancelledError:
+            if not in_flight.done():
+                logger.info("Ledger daily job: stopping; letting the current check finish")
+                try:
+                    await asyncio.wait_for(in_flight, STOP_GRACE_SECONDS)
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "Ledger daily job: check still running after %ss; cancelled", STOP_GRACE_SECONDS
+                    )
+                except Exception:
+                    logger.exception("Ledger daily job: the last check failed while stopping")
+            raise
         except Exception:
             logger.exception("Ledger daily job: unexpected error; next check retries")
         await sleep(interval)

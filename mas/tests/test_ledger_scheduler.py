@@ -59,8 +59,19 @@ class _FakeConn:
             return row["last_succeeded_on"] if row else None
         raise AssertionError(f"unexpected fetchval: {sql}")
 
+    # The rest of update_priors.run_daily (priors and framework stats) on an
+    # empty database: no resolved outcomes, no phase outputs.
+    async def fetch(self, sql: str, *args):
+        return []
+
+    async def fetchrow(self, sql: str, *args):
+        return {"n_uses": 0}
+
     async def execute(self, sql: str, *args):
-        assert self.db.lock_holder is self, "scheduled_job_runs written outside the lock"
+        assert self.db.lock_holder is self, "written outside the lock"
+        if "framework_performance" in sql:
+            self.db.framework_writes = getattr(self.db, "framework_writes", 0) + 1
+            return "OK"
         name = args[0]
         if sql == ls._MARK_STARTED_SQL:
             row = self.db.runs.setdefault(
@@ -387,6 +398,100 @@ class TestRunForever(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await ls.run_forever(interval=1, check=exploding_check, sleep=fake_sleep)
         self.assertEqual(len(calls), 2)
+
+
+class TestReviewFindings(unittest.IsolatedAsyncioTestCase):
+    """Regressions for the /code-review findings on this branch."""
+
+    async def test_the_real_job_succeeds_on_an_empty_database(self):
+        import prediction_ledger
+
+        pool = _FakePool()
+        with patch.object(prediction_ledger, "expire_overdue_predictions", AsyncMock(return_value=[])):
+            result = await ls.run_once(today=TODAY, get_pool=_pool_getter(pool))
+        self.assertEqual(result["status"], ls.STATUS_SUCCEEDED)
+        self.assertEqual(result["result"]["expired"], 0)
+        self.assertGreater(pool.db.framework_writes, 0)
+
+    async def test_a_failed_expiry_fails_the_run_and_the_next_check_retries(self):
+        import prediction_ledger
+
+        pool = _FakePool()
+        failing = AsyncMock(side_effect=ConnectionError("lock timeout on outcomes"))
+        with patch.object(prediction_ledger, "expire_overdue_predictions", failing):
+            result = await ls.run_once(today=TODAY, get_pool=_pool_getter(pool))
+        self.assertEqual(result["status"], ls.STATUS_FAILED)
+        self.assertIn("lock timeout", result["error"])
+        row = pool.db.runs[ls.JOB_NAME]
+        self.assertEqual((row["last_status"], row["last_succeeded_on"]), ("failed", None))
+
+        self.assertEqual(getattr(pool.db, "framework_writes", 0), 0)  # the run stopped at the expiry
+
+        job = _CountingJob()
+        retried = await ls.run_once(today=TODAY, get_pool=_pool_getter(pool), job=job)
+        self.assertEqual(retried["status"], ls.STATUS_SUCCEEDED)  # not "already_ran"
+        self.assertEqual(job.calls, [TODAY])
+
+    async def test_a_manual_run_stays_fail_soft_on_expiry(self):
+        from jobs import update_priors
+        import prediction_ledger
+
+        failing = AsyncMock(side_effect=ConnectionError("down"))
+        with patch.object(prediction_ledger, "expire_overdue_predictions", failing):
+            self.assertEqual(await update_priors.expire_overdue_predictions(object(), False, today=TODAY), 0)
+            with self.assertRaises(ConnectionError):
+                await update_priors.expire_overdue_predictions(object(), False, today=TODAY, raise_on_error=True)
+
+    async def test_stopping_lets_a_check_in_progress_finish(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        emitted = []
+
+        async def check():
+            started.set()
+            await release.wait()
+            emitted.extend(["prediction.expired"] * 3)  # the events after the commit
+            return {"status": ls.STATUS_SUCCEEDED}
+
+        task = asyncio.create_task(ls.run_forever(interval=3600, check=check))
+        await started.wait()
+        stopping = asyncio.create_task(ls.stop(task))
+        await asyncio.sleep(0)
+        self.assertFalse(stopping.done())  # waits for the check, does not cut it
+        release.set()
+        await stopping
+        self.assertEqual(emitted, ["prediction.expired"] * 3)
+        self.assertTrue(task.done())
+
+    async def test_a_check_stuck_past_the_grace_period_is_cancelled(self):
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def stuck_check():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        with patch.object(ls, "STOP_GRACE_SECONDS", 0.05):
+            task = asyncio.create_task(ls.run_forever(interval=3600, check=stuck_check))
+            await started.wait()
+            await asyncio.wait_for(ls.stop(task), 2)
+        self.assertTrue(cancelled.is_set())
+        self.assertTrue(task.done())
+
+    async def test_stopping_during_the_sleep_is_immediate(self):
+        checked = asyncio.Event()
+
+        async def check():
+            checked.set()
+            return {"status": ls.STATUS_ALREADY_RAN}
+
+        task = asyncio.create_task(ls.run_forever(interval=3600, check=check))
+        await checked.wait()
+        await asyncio.sleep(0)
+        await asyncio.wait_for(ls.stop(task), 1)
+        self.assertTrue(task.done())
 
 
 class TestStartAndStop(unittest.IsolatedAsyncioTestCase):

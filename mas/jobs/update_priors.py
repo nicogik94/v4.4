@@ -71,13 +71,22 @@ async def fetch_resolved_by_phase(
     return by_phase
 
 
-async def expire_overdue_predictions(pool, dry_run: bool, today: date | None = None) -> int:
-    """Pending predictions past their due date become expired. Fail-soft."""
+async def expire_overdue_predictions(
+    pool, dry_run: bool, today: date | None = None, *, raise_on_error: bool = False
+) -> int:
+    """Pending predictions past their due date become expired.
+
+    Fail-soft for a manual run (the priors still get computed). The API's daily
+    run passes raise_on_error, so a failed expiry fails the run and the next
+    hourly check retries it, instead of the day being recorded as done.
+    """
     try:
         import prediction_ledger
 
         expired = await prediction_ledger.expire_overdue_predictions(pool=pool, dry_run=dry_run, today=today)
     except Exception as e:
+        if raise_on_error:
+            raise
         logger.warning(f"Expiring overdue predictions failed (is sql/v65 applied?): {type(e).__name__}: {e}")
         return 0
     verb = "would expire" if dry_run else "expired"
@@ -207,15 +216,20 @@ async def compute_framework_performance(pool, window_days: int, dry_run: bool):
 
 
 async def run_daily(
-    db, *, window_days: int = DEFAULT_WINDOW_DAYS, dry_run: bool = False, today: date | None = None
+    db,
+    *,
+    window_days: int = DEFAULT_WINDOW_DAYS,
+    dry_run: bool = False,
+    today: date | None = None,
+    raise_on_expiry_error: bool = False,
 ) -> dict:
     """One full run: expire overdue predictions, then priors and framework stats.
 
     ``db`` is an asyncpg pool or a single connection; the API scheduler passes
-    the connection that holds its advisory lock. Returns counters for the run
-    record.
+    the connection that holds its advisory lock, and raise_on_expiry_error so
+    that a failed expiry fails the run. Returns counters for the run record.
     """
-    expired = await expire_overdue_predictions(db, dry_run, today=today)
+    expired = await expire_overdue_predictions(db, dry_run, today=today, raise_on_error=raise_on_expiry_error)
     by_phase = await fetch_resolved_by_phase(db, window_days, today=today)
     logger.info(f"Found resolved outcomes for {len(by_phase)} phases "
                 f"over {window_days}-day window")
