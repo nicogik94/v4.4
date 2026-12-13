@@ -1272,5 +1272,58 @@ async def expire_overdue_predictions(
     return expired
 
 
+_DUE_SUMMARY_SQL = """
+SELECT project_id::text AS project_id,
+       count(*) FILTER (WHERE status = 'pending') AS overdue,
+       count(*) FILTER (WHERE status = 'expired') AS expired,
+       min(due_date) AS oldest_due_date
+FROM outcomes
+WHERE prediction_key IS NOT NULL
+  AND (status = 'expired' OR (status = 'pending' AND due_date < $1))
+GROUP BY project_id
+"""
+
+
+async def due_summary(*, today: Optional[date] = None, pool: Any = None) -> dict[str, Any]:
+    """Counts of predictions past due and unresolved, per project.
+
+    ``overdue``: pending and past due, not yet expired by the daily job.
+    ``expired``: expired by the daily job and still unresolved (still resolvable).
+    Projects with neither are left out.
+    """
+    today = today or date.today()
+    pool = pool if pool is not None else await _pool()
+    projects: list[dict[str, Any]] = []
+    if pool is None:
+        for project_id, rows in _memory_rows.items():
+            due = [
+                row for row in rows.values()
+                if row["status"] == STATUS_EXPIRED or (row["status"] == STATUS_PENDING and row["due_date"] < today)
+            ]
+            if due:
+                projects.append({
+                    "project_id": project_id,
+                    "overdue": sum(1 for row in due if row["status"] == STATUS_PENDING),
+                    "expired": sum(1 for row in due if row["status"] == STATUS_EXPIRED),
+                    "oldest_due_date": min(row["due_date"] for row in due),
+                })
+    else:
+        async with _acquire(pool) as conn:
+            projects = [dict(r) for r in await conn.fetch(_DUE_SUMMARY_SQL, today)]
+    for item in projects:
+        item["overdue"] = int(item["overdue"])
+        item["expired"] = int(item["expired"])
+        item["due"] = item["overdue"] + item["expired"]
+        item["oldest_due_date"] = _iso(item["oldest_due_date"])
+    projects.sort(key=lambda item: (item["oldest_due_date"] or "", item["project_id"]))
+    return {
+        "today": today.isoformat(),
+        "overdue": sum(item["overdue"] for item in projects),
+        "expired": sum(item["expired"] for item in projects),
+        "due": sum(item["due"] for item in projects),
+        "projects": projects,
+    }
+
+
 def _reset_memory_for_tests() -> None:
     _memory_rows.clear()

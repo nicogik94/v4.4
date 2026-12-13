@@ -275,6 +275,67 @@ class TestTheRunExpiresOverduePredictions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(events), 3)
 
 
+class TestDueSummary(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        pl._reset_memory_for_tests()
+        decision_events._reset_memory_for_tests()
+        self._patches = [
+            patch("store._get_pool", new=AsyncMock(return_value=None)),
+            patch("decision_events._get_pool", new=AsyncMock(return_value=None)),
+        ]
+        for item in self._patches:
+            item.start()
+
+    async def asyncTearDown(self):
+        for item in self._patches:
+            item.stop()
+        pl._reset_memory_for_tests()
+        decision_events._reset_memory_for_tests()
+
+    async def test_counts_overdue_and_expired_per_project(self):
+        state = _state()
+        pl.apply_prediction_ledger(state, today=date(2026, 12, 12))
+        await pl.sync_predictions(state)
+        rows = await pl.list_predictions(state.project_id, status="all")
+
+        self.assertEqual((await pl.due_summary(today=date(2026, 12, 12)))["due"], 0)  # nothing past due yet
+        await pl.expire_overdue_predictions(today=TODAY)  # all three expire
+        await pl.resolve_prediction(state.project_id, rows[0]["id"], realized=True)  # one resolved late
+
+        other = _state()
+        other.project_id = "other-project"
+        pl.apply_prediction_ledger(other, today=date(2026, 12, 12))
+        await pl.sync_predictions(other)  # pending, past due on TODAY: overdue
+
+        summary = await pl.due_summary(today=TODAY)
+        by_project = {item["project_id"]: item for item in summary["projects"]}
+        self.assertEqual((by_project[state.project_id]["overdue"], by_project[state.project_id]["expired"]), (0, 2))
+        self.assertEqual((by_project["other-project"]["overdue"], by_project["other-project"]["expired"]), (3, 0))
+        self.assertEqual((summary["overdue"], summary["expired"], summary["due"]), (3, 2, 5))
+        self.assertEqual(by_project["other-project"]["oldest_due_date"], "2027-03-01")
+
+    def test_the_route_is_declared_before_the_other_prediction_routes(self):
+        import api
+
+        paths = [getattr(route, "path", "") for route in api.app.routes]
+        self.assertLess(paths.index("/predictions/due-summary"), paths.index("/predictions"))
+
+    async def test_without_credentials_it_answers_like_the_other_prediction_reads(self):
+        import api
+        from fastapi.testclient import TestClient
+
+        env = {"MAS_REQUIRE_OPERATOR_AUTH": "true", "MAS_OPERATOR_API_KEY": "valid-operator-key"}
+        with patch.dict(os.environ, env):
+            client = TestClient(api.app)
+            summary = client.get("/predictions/due-summary")
+            listing = client.get("/predictions?status=overdue")
+            write = client.post("/projects/p/outcomes", json={"prediction_id": "x", "realized": True})
+            client.close()
+        self.assertEqual((summary.status_code, listing.status_code), (200, 200))
+        self.assertEqual(summary.json()["due"], 0)
+        self.assertEqual(write.status_code, 401)  # writes stay protected
+
+
 class TestRunForever(unittest.IsolatedAsyncioTestCase):
     async def _loop(self, checks: int, check) -> list:
         results, sleeps = [], []

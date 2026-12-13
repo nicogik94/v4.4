@@ -1524,6 +1524,23 @@ async def project_predictions(project_id: str, status: str = "pending"):
     return {"project_id": project_id, "status": status, "predictions": rows}
 
 
+# Declared before /predictions and any future /predictions/{...} route, so a
+# parameterized route can never capture it. Unauthenticated like the other
+# prediction reads (only writes require the operator key).
+@app.get("/predictions/due-summary")
+async def predictions_due_summary():
+    """Predictions past due and unresolved, per project: the console's reminder.
+
+    ``overdue``: pending and past due (the daily job has not expired them yet).
+    ``expired``: expired by the daily job, still resolvable.
+    """
+    try:
+        return await prediction_ledger.due_summary()
+    except Exception as exc:
+        _raise_if_ledger_schema_missing(exc)
+        raise
+
+
 @app.get("/predictions")
 async def predictions_for_review(status: str = "pending"):
     """Decision-ledger predictions across projects, for the review queue."""

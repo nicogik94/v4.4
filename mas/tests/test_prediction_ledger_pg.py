@@ -1,8 +1,8 @@
 """Decision ledger against PostgreSQL: the v65 migration, the real SQL, and Brier.
 
 Runs when TEST_EVIDENCE_PG_DSN names a disposable database (CI sets it), each
-test in its own schema: init.sql -> outcomes.sql -> legacy rows -> v65 (the v66
-and daily-job tests apply v66 themselves).
+test in its own schema: init.sql -> outcomes.sql -> legacy rows -> v65 (and v66
+for the daily job, which TestScheduledJobRunsSql applies itself).
 """
 from __future__ import annotations
 
@@ -568,3 +568,14 @@ class TestScheduledJobRunsSql(_V66Mixin, LedgerPgTestCase):
             self.assertEqual(held, 0)
         self.assertTrue(await self._lock_is_free())
 
+
+class TestDueSummarySql(LedgerPgTestCase):
+
+    async def test_due_summary_counts_on_the_real_schema(self):
+        await self._finalize(self._ledger_state())
+        later = date(2027, 12, 1)
+        self.assertEqual((await pl.due_summary(today=later, pool=self.conn))["overdue"], 3)
+        await pl.expire_overdue_predictions(today=later, pool=self.conn)
+        summary = await pl.due_summary(today=later, pool=self.conn)
+        self.assertEqual((summary["overdue"], summary["expired"], summary["due"]), (0, 3, 3))
+        self.assertEqual(summary["projects"][0]["project_id"], self.project_id)
