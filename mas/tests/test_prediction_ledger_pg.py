@@ -1,14 +1,15 @@
 """Decision ledger against PostgreSQL: the v65 migration, the real SQL, and Brier.
 
 Runs when TEST_EVIDENCE_PG_DSN names a disposable database (CI sets it), each
-test in its own schema: init.sql -> outcomes.sql -> legacy rows -> v65.
+test in its own schema: init.sql -> outcomes.sql -> legacy rows -> v65 (the v66
+tests apply v66 themselves).
 """
 from __future__ import annotations
 
 import sys
 import unittest
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -20,6 +21,7 @@ from tests import evidence_snapshot_pg as pg  # noqa: E402
 from tests.test_prediction_ledger import TODAY, _state  # noqa: E402
 
 V65_SQL = pg.SQL_DIR / "v65_decision_ledger_predictions.sql"
+V66_SQL = pg.SQL_DIR / "v66_scheduled_job_runs.sql"
 
 
 class _ConnPool:
@@ -386,3 +388,82 @@ class TestBrier(LedgerPgTestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class _V66Mixin:
+    def _apply_v66(self):
+        pg._run_script(self.admin, V66_SQL)
+
+
+class TestV66ScheduledJobRunsMigration(_V66Mixin, LedgerPgTestCase):
+    """v66: the daily job's run record table, its constraints and ownership."""
+
+    def test_v66_is_rerunnable_and_rejects_a_different_table(self):
+        self._apply_v66()
+        self._apply_v66()
+        self.admin.execute("DROP TABLE scheduled_job_runs")
+        self.admin.execute("CREATE TABLE scheduled_job_runs (job_name TEXT PRIMARY KEY)")
+        with self.assertRaises(Exception) as raised:
+            self._apply_v66()
+        self.admin.execute("ROLLBACK")  # the script's own transaction is left aborted
+        self.assertIn("v66 postflight", str(raised.exception))
+
+    def test_v66_constraints_hold(self):
+        psycopg = pg.psycopg_module()
+        self._apply_v66()
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.admin.execute("INSERT INTO scheduled_job_runs (job_name, last_status) VALUES ('j', 'done')")
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.admin.execute(
+                "INSERT INTO scheduled_job_runs (job_name, last_status, last_succeeded_at) VALUES ('j', 'succeeded', NOW())"
+            )
+
+    def test_v66_ownership_follows_v64_and_the_runtime_owner_reads_and_writes(self):
+        """Production ownership: projects and the schema belong to the migration
+        owner, which core MAS also uses at runtime; v66 run as that role gives
+        it the table with no ACL, and no other role gets access."""
+        psycopg = pg.psycopg_module()
+        harness = pg.ensure_external_role_prerequisites(self.admin)
+        harness.bind_schema(self.schema)
+        self.admin.execute(
+            psycopg.sql.SQL("ALTER SCHEMA {} OWNER TO {}").format(
+                psycopg.sql.Identifier(self.schema), psycopg.sql.Identifier(pg.MIGRATION_OWNER))
+        )
+        self.admin.execute(
+            psycopg.sql.SQL("ALTER TABLE {}.projects OWNER TO {}").format(
+                psycopg.sql.Identifier(self.schema), psycopg.sql.Identifier(pg.MIGRATION_OWNER))
+        )
+        with harness.migration_connection(self.schema) as owner:
+            pg._run_script(owner, V66_SQL)
+            owner.execute("INSERT INTO scheduled_job_runs (job_name, last_status, run_count) VALUES ('j', 'running', 1)")
+            owner.execute("UPDATE scheduled_job_runs SET last_status = 'failed', failure_count = 1 WHERE job_name = 'j'")
+            self.assertEqual(owner.execute("SELECT last_status FROM scheduled_job_runs").fetchone()[0], "failed")
+        owner_name, acl = self.admin.execute(
+            "SELECT pg_get_userbyid(relowner), relacl FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = %s AND c.relname = 'scheduled_job_runs'", (self.schema,)
+        ).fetchone()
+        self.assertEqual((owner_name, acl), (pg.MIGRATION_OWNER, None))
+        # Even with USAGE on the schema, another login role reaches nothing:
+        # the table itself grants no one but its owner.
+        self.admin.execute(
+            psycopg.sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
+                psycopg.sql.Identifier(self.schema), psycopg.sql.Identifier(pg.RUNTIME_ROLE))
+        )
+        with harness.runtime_connection(self.schema) as other_role:
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                other_role.execute("SELECT * FROM scheduled_job_runs")
+
+    def test_v66_run_by_a_role_that_does_not_own_projects_fails(self):
+        psycopg = pg.psycopg_module()
+        harness = pg.ensure_external_role_prerequisites(self.admin)
+        harness.bind_schema(self.schema)
+        self.admin.execute(
+            psycopg.sql.SQL("ALTER TABLE {}.projects OWNER TO {}").format(
+                psycopg.sql.Identifier(self.schema), psycopg.sql.Identifier(pg.MIGRATION_OWNER))
+        )
+        with self.assertRaises(Exception) as raised:
+            self._apply_v66()  # as the superuser: the table would not belong to projects' owner
+        self.admin.execute("ROLLBACK")
+        self.assertIn("owner/ACL drift", str(raised.exception))
+        self.assertIsNone(self.admin.execute("SELECT to_regclass('scheduled_job_runs')").fetchone()[0])
+

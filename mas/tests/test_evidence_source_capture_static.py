@@ -48,6 +48,7 @@ def test_no_new_sql_migration_was_added():
         "v63_provider_attempt_telemetry_foundation.sql",
         "v64_decision_state_coherence_foundation.sql",
         "v65_decision_ledger_predictions.sql",
+        "v66_scheduled_job_runs.sql",
     ]
 
 
