@@ -912,6 +912,11 @@ class TestStructuredCriterionThreshold(unittest.TestCase):
             self.assertEqual((millis["threshold_value"], millis["threshold_unit"]), (4.31, ""))
             self.assertEqual(millis["diagnostics"], [f"{pl.DIAGNOSTIC_UNIT_MOVED_TO_METRIC}: ms"])
 
+    def test_a_criterion_without_a_statement_is_still_rejected_for_its_missing_metric(self):
+        bare = self._unit_case("USD", "")
+        self.assertIn(pl.REASON_MISSING_METRIC, bare["reasons"])
+        self.assertEqual(bare["metric"], "")
+
     def test_a_unit_inside_another_word_is_not_taken_as_named(self):
         millis = self._unit_case("ms", "Failed items stay under the ceiling")
         self.assertEqual(millis["metric"], "Failed items stay under the ceiling (unit: ms)")

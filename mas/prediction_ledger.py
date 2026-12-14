@@ -523,7 +523,9 @@ def _normalize_criterion_unit(candidate: _Candidate) -> None:
     if _PERCENT_LIKE_UNIT_RX.search(unit):
         candidate.reasons.append(REASON_UNSUPPORTED_THRESHOLD_UNIT)
         return
-    if not _mentions_unit(candidate.metric, unit):
+    # An empty metric stays empty, so missing_metric still rejects it: a
+    # bare " (unit: USD)" would pass validation while naming nothing.
+    if candidate.metric and not _mentions_unit(candidate.metric, unit):
         candidate.metric_as_written = candidate.metric
         suffix = f" (unit: {unit[:40]})"
         candidate.metric = candidate.metric[: 500 - len(suffix)] + suffix
