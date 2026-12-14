@@ -1,0 +1,416 @@
+{
+ "_note": "Saved Strategy and hypotheses of pilot run 2 (project f4e39f47-5c7d-477b-bdf3-e75c11b18992, build 082a36d), read from GET /projects/{id}/state on 2026-12-13. The model wrote every absolute date in 2025; the ledger rejected all 17 candidates.",
+ "project_id": "f4e39f47-5c7d-477b-bdf3-e75c11b18992",
+ "strategy_completed_at": "2026-12-13T22:02:05.488641",
+ "finalized_on": "2026-12-13",
+ "strategy": {
+  "preliminary_verdicts": [
+   {
+    "id": "H1",
+    "verdict": "LIKELY_CONFIRMED",
+    "evidence": "json.dumps(output)[:8000] structurally excludes audit and strategy sections; Gate A's 200K-char view scores 10/12 ≥91 while nightly sees only classification + partial hypotheses.",
+    "monitoring_plan": "3-case paired experiment will measure score delta between 8K and full context on identical cases."
+   },
+   {
+    "id": "H2",
+    "verdict": "LIKELY_CONFIRMED",
+    "evidence": "Anthropic Batch API confirmed at 50% discount; 12 cases × ~15K tokens input at Sonnet 4.6 batch pricing ≈ $0.40/night, well under $5/night constraint.",
+    "monitoring_plan": "Record actual batch cost per night during first 7 runs; alert if >$3.50."
+   },
+   {
+    "id": "H3",
+    "verdict": "NEEDS_MONITORING",
+    "evidence": "Last 10 runs failed on 429 quota exhaustion but root cause (provider-side cap vs. org-level limit vs. batch concurrency) is unconfirmed per crux.",
+    "monitoring_plan": "Inspect last 10 failure logs for first 429 timing before reactivation; resolve crux."
+   },
+   {
+    "id": "H4",
+    "verdict": "LIKELY_CONFIRMED",
+    "evidence": "GitHub disables workflows after 60 days of repo inactivity; re-enable is a single UI click, standard behavior.",
+    "monitoring_plan": "Verify workflow dispatch fires within 1 hour of re-enable commit."
+   },
+   {
+    "id": "H5",
+    "verdict": "NEEDS_MONITORING",
+    "evidence": "Crux unresolved: no data yet on whether any Gate A failure in last 3 months stemmed from audit/strategy defects invisible to 8K truncation.",
+    "monitoring_plan": "Review Gate A failure logs for strategy/audit root causes during paired experiment analysis."
+   },
+   {
+    "id": "H6",
+    "verdict": "NEEDS_MONITORING",
+    "evidence": "No empirical data on intermediate truncation points; hypothesis is testable within the 3-case paired experiment at ~$4 marginal cost.",
+    "monitoring_plan": "Include 20K-50K truncation tier in paired experiment; compare Brier scores across tiers."
+   },
+   {
+    "id": "H7",
+    "verdict": "NEEDS_MONITORING",
+    "evidence": "Gap #3 confirms zero baseline correlation data between nightly and Gate A on same cases; paired experiment is prerequisite.",
+    "monitoring_plan": "Compute Pearson r and score delta on 3 paired cases; target |delta| ≤ 10 per operator constraint."
+   },
+   {
+    "id": "H8",
+    "verdict": "LIKELY_CONFIRMED",
+    "evidence": "Audit estimates $6-$12 for 3-case paired baseline + $8-$15 for intermediate test = $14-$27 total, well within $50 budget and feasible before Jan 3.",
+    "monitoring_plan": "Track cumulative spend after each experiment step; hard stop at $40 to preserve $10 buffer."
+   },
+   {
+    "id": "H9",
+    "verdict": "NEEDS_MONITORING",
+    "evidence": "Logically follows H1 but requires empirical validation; full-context nightly judge may replicate Gate A's poor discrimination (10/12 ≥91).",
+    "monitoring_plan": "Measure score variance and discrimination ratio in full-context tier of paired experiment."
+   },
+   {
+    "id": "H10",
+    "verdict": "NEEDS_MONITORING",
+    "evidence": "Gap #2 flags Gate A score inflation (10/12 ≥91); if Gate A itself lacks discrimination, aligning nightly to it may not improve signal quality.",
+    "monitoring_plan": "Compute Gate A score entropy on paired cases; flag if H_norm < 0.15 indicating ceiling effect."
+   }
+  ],
+  "executive_strategy": "Execute one atomic deployment (reactivate evals-nightly-batch workflow + Batch API quota pre-verification) as the focused initiative, then run a single 3-case paired experiment (8K vs. ~30K vs. full context) as the small experiment to resolve 7 of 10 hypotheses within $27 and before Jan 3. Deploy the winning truncation tier to production only if paired scores satisfy the ≤10-point delta and no-false-pass operator constraints.",
+  "strategies": [
+   {
+    "priority": "CRITICAL",
+    "action": "Atomic reactivation: re-enable evals-nightly-batch GitHub Actions workflow + configure Anthropic Message Batch API + pre-verify quota with a zero-cost dry-run API call, all in a single commit.",
+    "justification": "Audit Finding #1 (Swiss Cheese L1+L2) proves reactivating workflow without quota fix reproduces 100% failure; atomic deployment is the minimum viable fix.",
+    "evidence_chain": "H3 crux (429 timing) + H4 (workflow disabled) + FMEA RPN=324 (quota) + FMEA RPN=270 (workflow) + Audit Finding #1 → atomic deployment",
+    "expected_impact": "Nightly workflow resumes successful runs; unblocks all downstream experiments and production signal.",
+    "effort": "Low",
+    "timeline": "1-2 days",
+    "risk_if_ignored": "100% failure recurrence on every nightly run; zero evaluation signal indefinitely.",
+    "framework_source": "FMEA RPN prioritization (RPN=324, RPN=270), PREMORTEM Swiss Cheese model (Audit Finding #1), SISTÉMICO double-failure interaction"
+   },
+   {
+    "priority": "HIGH",
+    "action": "Run 3-case paired baseline experiment via Batch API: submit each case at 3 truncation tiers (8K, ~30K rubric-priority extraction, full output) and score all 9 judgments; compare to Gate A scores on same cases.",
+    "justification": "Audit Finding #2 identifies this as highest-EVSI action ($6-$12) resolving H1, H5, H6, H7, H9 simultaneously; gauntlet ρ=0.62 means shared evidence updates 7/10 hypotheses.",
+    "evidence_chain": "H1 (truncation bias) + H6 (intermediate tier) + H7 (correlation) + FMEA RPN=160 (truncation logic) + Audit Finding #2 + EVOI framework → paired experiment",
+    "expected_impact": "Establishes first-ever nightly-vs-Gate-A correlation baseline; identifies truncation tier meeting ≤10-point delta constraint.",
+    "effort": "Medium",
+    "timeline": "3-4 days after reactivation",
+    "risk_if_ignored": "Deploy blind to production with structurally incomparable scores; violates operator constraint 'notas no difieren en más de 10 puntos'.",
+    "framework_source": "EVOI (highest expected value of information), LADDER (rungs: data→pattern→inference→action), Prospect Theory (loss aversion on wasted $5/night signal)"
+   },
+   {
+    "priority": "MEDIUM",
+    "action": "Deploy winning truncation tier to evals-nightly-batch production if paired experiment shows (a) |nightly − Gate A| ≤ 10 on all 3 cases AND (b) nightly judge does not pass any case Gate A fails on strategy/audit grounds. Kill gate: revert to 8K if either condition fails.",
+    "justification": "Operator constraints require comparable scores and no false passes; deployment is conditional on empirical validation, preserving reversibility.",
+    "evidence_chain": "H9 (full-context fix) + H6 (intermediate alternative) + FMEA RPN=245 (Gate A rubric) + Audit Finding #2 + operator constraints (≤10-point delta, no false pass) → conditional deploy",
+    "expected_impact": "Nightly judge produces actionable, comparable signal at ≤$5/night; eliminates current 'paying for signal nobody looks at' waste.",
+    "effort": "Low",
+    "timeline": "1 day after experiment analysis",
+    "risk_if_ignored": "Nightly runs resume with 8K truncation producing non-comparable, non-actionable scores.",
+    "framework_source": "STEELMAN (strongest version of each truncation tier tested), Prospect Theory (reference-point framing on ≤$5/night), PREMORTEM kill gate"
+   },
+   {
+    "priority": "MEDIUM",
+    "action": "If no truncation tier passes both constraints, open eval-regression GitHub issue documenting failing cases, score deltas, and root cause (Gate A inflation per H10 or truncation bias per H1). DO NOT deploy changed truncation to production.",
+    "justification": "Operator explicitly requires 'abre un issue eval-regression con los casos que fallaron'; this action satisfies that constraint and prevents shipping a known-bad configuration.",
+    "evidence_chain": "H10 (Gate A inflation) + H1 (truncation bias) + FMEA RPN=245 (rubric) + operator constraint (eval-regression issue) → issue creation",
+    "expected_impact": "Preserves institutional memory; prevents silent deployment of incomparable scoring; triggers rubric revision workstream.",
+    "effort": "Low",
+    "timeline": "Same day as experiment analysis",
+    "risk_if_ignored": "Failure evidence lost; team repeats same experiment; operator constraint violated.",
+    "framework_source": "SISTÉMICO (feedback loop closure), PREMORTEM (failure documentation), operator hard constraint adherence"
+   },
+   {
+    "priority": "LOW",
+    "action": "DEFERRED — Full-context nightly deployment: only pursue if intermediate tier (~30K) Brier improvement over 8K is < 10 points AND budget remains ≥ $15 after paired experiment. Run secondary 12-case batch at full context to confirm cost ≤ $5/night.",
+    "justification": "Audit Finding #3 mandates strict ordering; full-context is last resort given Gate A inflation risk (H10) and higher cost (~$0.65/night vs ~$0.40 intermediate).",
+    "evidence_chain": "H9 (full output) + H10 (Gate A inflation) + H8 (budget) + Audit Finding #3 (strict ordering) → deferred",
+    "expected_impact": "Provides ceiling estimate of nightly judge quality; only valuable if intermediate tier proves insufficient.",
+    "effort": "Medium",
+    "timeline": "Only if budget and time remain after primary experiment",
+    "risk_if_ignored": "Low — intermediate tier is expected to capture most discriminative information per H6.",
+    "framework_source": "EVOI (diminishing returns), Prospect Theory (sunk cost avoidance on remaining budget), real-options (preserve optionality)"
+   }
+  ],
+  "implementation_sequence": "Step 1 (Day 0): Inspect last 10 evals-nightly-batch failure logs for first 429 error timing to resolve H3 crux. Cost: $0. Dependency: none.\nStep 2 (Day 0-1): Atomic commit — re-enable GitHub Actions workflow + configure Anthropic Batch API endpoint + add quota pre-check script that aborts before batch submission if 429 detected. Cost: $0. Dependency: Step 1 confirms quota fix path.\nStep 3 (Day 1-2): Select 3 golden cases with highest Gate A score variance. Submit 9 Batch API requests (3 cases × 3 tiers: 8K, ~30K rubric-priority extraction, full). Cost: $6-$12. Dependency: Step 2 succeeds.\nStep 4 (Day 3-4): Score analysis — compute |nightly − Gate A| per case per tier, Brier score per tier, check no-false-pass constraint. Dependency: Step 3 results.\nStep 5 (Day 4-5): Decision gate — if a tier passes both operator constraints (≤10-point delta, no false pass, ≤$5/night), deploy to production via PR. If none passes, open eval-regression issue. Dependency: Step 4.\nStep 6 (Day 5-7): Monitor first 3 production nightly runs for cost, score comparability, and workflow stability. Hard stop at $40 cumulative spend. Dependency: Step 5 deploy.",
+  "success_metrics": [
+   "Nightly workflow completes ≥ 3 of first 3 runs without 429 or workflow failure after atomic reactivation",
+   "Paired experiment |nightly − Gate A| ≤ 10 points on all 3 cases for at least one truncation tier",
+   "Nightly judge produces zero false passes (no case passed that Gate A failed on strategy/audit)",
+   "Nightly Batch API cost ≤ $5 per run at deployed truncation tier",
+   "Total experiment spend ≤ $27 (preserving ≥ $23 buffer from $50 budget)",
+   "All experiment steps completed on or before Jan 3 2025"
+  ],
+  "monitoring_plan": "Track cumulative Anthropic API spend after each batch submission; hard stop at $40. After atomic reactivation (Step 2), verify next scheduled 06:00 UTC run succeeds within 24h. After paired experiment (Step 4), compute score deltas and Brier scores same day. If any nightly run after production deploy shows |delta| > 10 or a false pass, immediately revert truncation to 8K and open eval-regression issue. Review all results by Jan 2 to allow 1-day buffer for reentry decision.",
+  "review_date": "2025-01-02",
+  "confidence": "Medium",
+  "reentry_check": "R3 (assumption violation): If H3 crux reveals quota is org-level cap (not batch-specific), reenter Phase 1 to evaluate provider alternatives. R5 (futility): If paired experiment shows all tiers produce |delta| > 10 on ≥2 of 3 cases, reenter Phase 2 to investigate Gate A rubric calibration (H10) before any nightly deployment. R7 (scope): If cumulative spend exceeds $35 before Step 4 completes, halt and reenter Phase 3 with reduced experiment scope.",
+  "measurable_criteria": [
+   {
+    "criterion_id": "C1",
+    "statement": "Nightly workflow completes ≥ 3 of first 3 runs without 429 or workflow failure",
+    "required_successes": 3,
+    "population": 3,
+    "eligible_observations": 3,
+    "observations_by_deadline": 3,
+    "hard_gate": true,
+    "comparator": null,
+    "threshold_value": null,
+    "threshold_unit": "",
+    "due": "2025-01-03"
+   },
+   {
+    "criterion_id": "C2",
+    "statement": "Paired experiment |nightly − Gate A| ≤ 10 points on all 3 cases for at least one truncation tier",
+    "required_successes": 3,
+    "population": 3,
+    "eligible_observations": 9,
+    "observations_by_deadline": 9,
+    "hard_gate": true,
+    "comparator": null,
+    "threshold_value": null,
+    "threshold_unit": "",
+    "due": "2025-01-01"
+   },
+   {
+    "criterion_id": "C3",
+    "statement": "Nightly judge produces zero false passes on cases Gate A failed on strategy or audit grounds",
+    "required_successes": null,
+    "population": null,
+    "eligible_observations": 3,
+    "observations_by_deadline": 3,
+    "hard_gate": true,
+    "comparator": "=",
+    "threshold_value": 0.0,
+    "threshold_unit": "",
+    "due": "2025-01-01"
+   },
+   {
+    "criterion_id": "C4",
+    "statement": "Nightly Batch API cost per run at deployed truncation tier ≤ $5",
+    "required_successes": null,
+    "population": null,
+    "eligible_observations": null,
+    "observations_by_deadline": null,
+    "hard_gate": true,
+    "comparator": "<=",
+    "threshold_value": 5.0,
+    "threshold_unit": "USD",
+    "due": null
+   },
+   {
+    "criterion_id": "C5",
+    "statement": "Total cumulative experiment spend ≤ $27",
+    "required_successes": null,
+    "population": null,
+    "eligible_observations": null,
+    "observations_by_deadline": null,
+    "hard_gate": false,
+    "comparator": "<=",
+    "threshold_value": 27.0,
+    "threshold_unit": "USD",
+    "due": "2025-01-03"
+   },
+   {
+    "criterion_id": "C6",
+    "statement": "All experiment steps (Steps 1-5) completed on or before Jan 3",
+    "required_successes": 5,
+    "population": 5,
+    "eligible_observations": 5,
+    "observations_by_deadline": null,
+    "hard_gate": true,
+    "comparator": null,
+    "threshold_value": null,
+    "threshold_unit": "",
+    "due": "2025-01-03"
+   }
+  ]
+ },
+ "hypotheses": [
+  {
+   "id": "H1",
+   "text": "We believe the nightly judge's truncation to 8000 chars systematically removes decision-critical sections (audit, strategy, portfolio) that Gate A uses, causing score divergence ≥15 points on the same cases. We will know by running 3-5 golden cases through both judges on identical outputs and measuring mean absolute score difference.",
+   "justification": "Gate A sees up to 200K chars and scores 10/12 cases ≥91. Nightly sees only classification + partial hypotheses (~13-20% of output). The missing 80%+ of content includes audit, strategy, and convergence sections that carry most of the rubric weight. Score incomparability is a confirmed gap.",
+   "signal": "Mean absolute score difference between truncated-judge and full-context-judge on same 5 golden outputs",
+   "alpha": 8.0,
+   "beta": 2.0,
+   "confirm": "Mean |Δscore| ≥ 15 points across 5 paired cases",
+   "reject": "Mean |Δscore| < 5 points across 5 paired cases",
+   "evoi": "high",
+   "portfolio_cluster": "quality_discrimination",
+   "status": "OPEN",
+   "evidence_ids": [
+    "evidence_10b8cd5a2c2c",
+    "evidence_12bd9a8f43e8",
+    "evidence_16775badf519",
+    "evidence_1d472fc44824",
+    "evidence_24edd6d65855",
+    "evidence_3fe0163057e6",
+    "evidence_6ac4a574d5bf",
+    "evidence_9a3173465d66",
+    "evidence_c1d62069ce50",
+    "evidence_c526c26e9e45",
+    "evidence_eb69e6e15bff",
+    "evidence_ebeab17dc756"
+   ]
+  },
+  {
+   "id": "H2",
+   "text": "We believe the Anthropic Message Batch API at half-price makes full-output judging (12 cases × ~50K chars input each) affordable within the $50/month eval budget. We will know by calculating token costs for 12 full-output judge calls at batch pricing.",
+   "justification": "Current truncated input ≈8K chars/case × 12 = ~96K input tokens. Full output ≈50K chars/case × 12 = ~600K input tokens (~150K tokens). At batch sonnet pricing (~$1.50/M input), this is ~$0.23/run input. Even at 30 runs/month, input cost ≈$7. Output tokens for scoring are small. Budget is likely sufficient but must be verified against actual batch rates and output token costs.",
+   "signal": "Estimated monthly cost in USD for 30 nightly runs with full-output context at batch API pricing",
+   "alpha": 7.0,
+   "beta": 3.0,
+   "confirm": "Monthly cost ≤ $35 (70% of $50 budget, leaving margin)",
+   "reject": "Monthly cost > $50",
+   "evoi": "high",
+   "portfolio_cluster": "economics",
+   "status": "OPEN",
+   "evidence_ids": [
+    "evidence_6b9342d0df24"
+   ]
+  },
+  {
+   "id": "H3",
+   "text": "We believe the quota exhaustion failures (last 10 runs) are caused by the classification step consuming the rate limit before judging begins, not by the judging step itself, and can be resolved by adding retry/backoff logic or requesting a quota increase. We will know by inspecting the last 10 failure logs and identifying the exact API call that triggers 429/quota errors.",
+   "justification": "Gap #4 states quota risk is unresolved. The brief says runs failed 'en la clasificación por cuota.' If the bottleneck is classification (the system-under-test), not judging, then expanding judge context does not worsen the problem. Conversely, if judging also hits quota, full-output judging could make reactivation harder.",
+   "signal": "Which API call (classification vs. judging) triggers quota exhaustion in failure logs; whether retry/backoff or quota increase resolves it",
+   "alpha": 6.0,
+   "beta": 4.0,
+   "confirm": "≥8 of 10 failures trace to classification step, not judge step; fix is retry logic or quota bump",
+   "reject": "≥5 of 10 failures trace to judge step token volume; full-output would worsen this",
+   "evoi": "high",
+   "portfolio_cluster": "feasibility_quota",
+   "status": "OPEN",
+   "evidence_ids": [
+    "evidence_1152e7a08a7f",
+    "evidence_11afdef20924",
+    "evidence_242ddf4ba8cb",
+    "evidence_510035881df6",
+    "evidence_7cc44ed76acc",
+    "evidence_7e5a5af7fc9f",
+    "evidence_8204dc7b388f",
+    "evidence_8a601957c55a",
+    "evidence_a05c697e9947",
+    "evidence_b14ae5ba9c92",
+    "evidence_b1d7cfde04a1",
+    "evidence_f22721e8546f"
+   ]
+  },
+  {
+   "id": "H4",
+   "text": "We believe the disabled GitHub Actions workflow can be reactivated and run successfully within 2 working days once quota is resolved. We will know by re-enabling the workflow, triggering a manual run, and observing pass/fail.",
+   "justification": "GitHub disables workflows after 60 days of repo inactivity. Re-enabling is a single click in the Actions tab. The real blocker is the upstream quota issue (H3). If H3 is confirmed, reactivation is trivial. Owner/approval dependency: requires repo admin access.",
+   "signal": "Workflow executes end-to-end (12 cases scored) without failure after re-enable + quota fix",
+   "alpha": 7.0,
+   "beta": 3.0,
+   "confirm": "Successful end-to-end run within 48h of quota fix",
+   "reject": "Additional architectural blockers discovered beyond quota (e.g., dependency rot, API schema change)",
+   "evoi": "medium",
+   "portfolio_cluster": "feasibility_infra",
+   "status": "OPEN",
+   "evidence_ids": [
+    "evidence_dc3b288ec829"
+   ]
+  },
+  {
+   "id": "H5",
+   "text": "We believe the truncated nightly judge fails to detect real quality regressions that Gate A catches, meaning the nightly eval currently provides near-zero regression-detection value. We will know by reviewing the last 3 months of Gate A failures and checking whether the truncated judge would have flagged the same cases.",
+   "justification": "If the judge only sees classification + partial hypotheses, regressions in audit quality, strategy coherence, or convergence checks are invisible. The RPD pattern confirms: truncated context → poor discrimination. A judge that cannot detect regressions defeats the purpose of nightly evaluation.",
+   "signal": "Proportion of Gate A failures (score <85) that the truncated judge also scores <85 on the same output",
+   "alpha": 3.0,
+   "beta": 7.0,
+   "confirm": "Truncated judge catches <30% of Gate A failures (sensitivity <0.30)",
+   "reject": "Truncated judge catches ≥70% of Gate A failures (sensitivity ≥0.70)",
+   "evoi": "high",
+   "portfolio_cluster": "quality_regression",
+   "status": "OPEN",
+   "evidence_ids": [
+    "evidence_0bfc08caccc0",
+    "evidence_34521418cd2c",
+    "evidence_3ae1fa718dda",
+    "evidence_7423f3dcd6ae",
+    "evidence_90af25ba4b69",
+    "evidence_93d72e041384",
+    "evidence_b22d2b778598",
+    "evidence_bef22bef889a",
+    "evidence_d1b54b0f2fdf",
+    "evidence_debf241a6451",
+    "evidence_df7e62092386",
+    "evidence_f9e5ad97d726"
+   ]
+  },
+  {
+   "id": "H6",
+   "text": "We believe an intermediate truncation point (~20K-25K chars) could capture classification + full hypotheses + partial audit, achieving ≥80% of the discrimination gain of full output at ≤40% of the token cost increase. We will know by testing 5 golden cases at 8K, 20K, and full output and comparing score variance and rank-order correlation.",
+   "justification": "Full output may not be necessary if most discriminative rubric content falls in the first 20-25K chars. This is the key design alternative to the binary 8K-vs-full decision. If confirmed, it offers a cost-quality Pareto improvement. If rejected, the decision simplifies to binary.",
+   "signal": "Spearman rank correlation of scores at 20K vs. full output across 5 cases; token cost ratio",
+   "alpha": 4.0,
+   "beta": 6.0,
+   "confirm": "Spearman ρ ≥ 0.85 between 20K and full-output scores AND cost ≤ 40% of full-output cost",
+   "reject": "Spearman ρ < 0.60 OR key rubric sections (audit, strategy) still truncated at 20K",
+   "evoi": "medium",
+   "portfolio_cluster": "design_alternative",
+   "status": "OPEN",
+   "evidence_ids": [
+    "evidence_6a61bb001a34"
+   ]
+  },
+  {
+   "id": "H7",
+   "text": "We believe aligning the nightly judge's context window with Gate A's will produce score correlation ≥0.85 (Spearman) between the two judges on the same 12 golden cases, enabling a single calibrated quality metric. We will know by running the 12 golden cases through both judges with identical full-output context and computing rank-order correlation.",
+   "justification": "Gap #3 confirms no baseline correlation exists. If alignment is achieved, nightly becomes a valid continuous monitor that predicts Gate A outcomes. If correlation remains low even with identical context, the rubrics or system prompts differ and must also be aligned—a different fix entirely.",
+   "signal": "Spearman rank correlation between nightly-full and Gate A scores on 12 golden cases",
+   "alpha": 5.0,
+   "beta": 5.0,
+   "confirm": "Spearman ρ ≥ 0.85 and mean |Δscore| < 5",
+   "reject": "Spearman ρ < 0.60 even with identical context, indicating rubric/prompt divergence",
+   "evoi": "high",
+   "portfolio_cluster": "quality_alignment",
+   "status": "OPEN",
+   "evidence_ids": [
+    "evidence_d5a6f7a2de4b"
+   ]
+  },
+  {
+   "id": "H8",
+   "text": "We believe the total experiment to validate this decision (reactivate workflow, run paired comparisons at 8K/20K/full on 5-12 cases) can be executed for ≤$15 USD and within 3 calendar days, well within the $50 budget and Jan 3 deadline. We will know by estimating token costs for the validation runs and scheduling the work.",
+   "justification": "Budget is $50 and deadline is Jan 3. The validation requires: re-enable workflow (free), 12 cases × 3 truncation levels × ~150K tokens input = ~5.4M tokens. At batch pricing ~$1.50/M input, cost ≈ $8-12. If the experiment itself is cheap, the EVOI of running it before deciding is very high relative to deciding without data.",
+   "signal": "Actual USD spent and calendar days elapsed to complete paired comparison experiment",
+   "alpha": 7.0,
+   "beta": 3.0,
+   "confirm": "Total cost ≤ $15 AND completed by Jan 2",
+   "reject": "Cost > $30 OR requires > 5 calendar days (threatening Jan 3 deadline)",
+   "evoi": "medium",
+   "portfolio_cluster": "feasibility_experiment",
+   "status": "OPEN",
+   "evidence_ids": [
+    "evidence_1d363e6586eb"
+   ]
+  },
+  {
+   "id": "H9",
+   "text": "We believe switching the nightly judge to full output is a ≤10-line code change (modify the truncation parameter in the eval script) with no downstream schema or pipeline dependencies. We will know by inspecting the eval script and identifying all references to the 8000-char slice.",
+   "justification": "The brief describes json.dumps(output)[:8000] as the truncation mechanism. Changing this to the compact view (matching Gate A) should be a parameter change. However, downstream consumers (issue templates, batch payload size limits, logging) may depend on the current size. Implementation risk must be verified.",
+   "signal": "Number of files/functions that reference the 8000-char truncation; number of downstream dependencies affected",
+   "alpha": 7.0,
+   "beta": 3.0,
+   "confirm": "≤3 code locations to change, no downstream schema breaks in test",
+   "reject": ">5 code locations OR batch payload exceeds Anthropic API limits (≤200K per message)",
+   "evoi": "low",
+   "portfolio_cluster": "implementation",
+   "status": "OPEN",
+   "evidence_ids": [
+    "evidence_f2082d4357d3"
+   ]
+  },
+  {
+   "id": "H10",
+   "text": "We believe Gate A's current score distribution (10/12 ≥91) reflects genuine output quality rather than judge leniency from seeing full context, and that nightly-full scores will show similar high-pass rates on the same golden cases. We will know by comparing nightly-full score distribution against Gate A's and checking for systematic inflation patterns.",
+   "justification": "Gap #2 flags Gate A scores as potentially inflated. If high scores are an artifact of full-context exposure (more content = more rubric items checkable = higher score), then aligning context may not improve discrimination—it may just inflate nightly scores to match. This is the key counter-hypothesis to H1.",
+   "signal": "Score variance (SD) of nightly-full judge across 12 cases; comparison to Gate A variance",
+   "alpha": 4.0,
+   "beta": 6.0,
+   "confirm": "Nightly-full SD ≥ 8 points AND score distribution distinguishes strong vs. weak cases (range ≥ 20)",
+   "reject": "Nightly-full SD < 4 points AND 10+ cases score ≥ 90 (ceiling effect, no discrimination)",
+   "evoi": "high",
+   "portfolio_cluster": "quality_discrimination",
+   "status": "OPEN",
+   "evidence_ids": [
+    "evidence_547f7451cbd8"
+   ]
+  }
+ ]
+}

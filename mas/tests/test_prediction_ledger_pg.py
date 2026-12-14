@@ -245,7 +245,7 @@ class TestThresholdUnitSql(LedgerPgTestCase):
         with self.assertRaises(psycopg.errors.CheckViolation):
             self.admin.execute("UPDATE outcomes SET threshold_unit = 'pts' WHERE prediction_key IS NOT NULL")
 
-    async def test_a_structured_criterion_is_stored_and_another_unit_never_reaches_the_table(self):
+    async def _finalize_with_cost_unit(self, unit: str) -> tuple[dict, dict]:
         from state import MeasurableCriterion
 
         state = self._ledger_state()
@@ -253,18 +253,35 @@ class TestThresholdUnitSql(LedgerPgTestCase):
             MeasurableCriterion(criterion_id="C3", statement="Parse-failure rate stays low", comparator="<=",
                                 threshold_value=1, threshold_unit="%", due="2027-01-15"),
             MeasurableCriterion(criterion_id="C4", statement="Mean run cost stays under the ceiling", comparator="<",
-                                threshold_value=4.31, threshold_unit="USD", due="2027-01-15"),
+                                threshold_value=4.31, threshold_unit=unit, due="2027-01-15"),
         ]
         result = await self._finalize(state)
-
-        self.assertEqual(result["status"], "persisted")
         rows = {row["source_ref"]: row for row in await self.conn.fetch(
-            "SELECT source_ref, comparator, threshold_value, threshold_unit, due_date "
+            "SELECT source_ref, metric, comparator, threshold_value, threshold_unit, due_date "
             "FROM outcomes WHERE prediction_key IS NOT NULL"
         )}
+        return result, rows
+
+    async def test_a_structured_criterion_is_stored_and_a_non_percent_unit_moves_to_the_metric(self):
+        # Until pilot run 2 a "USD" criterion never reached the table. The
+        # table still stores only "" and "%", so the unit now travels in the
+        # metric text and the value is stored as written.
+        result, rows = await self._finalize_with_cost_unit("USD")
+
+        self.assertEqual(result["status"], "persisted")
         c3 = rows["strategy.measurable_criteria[id=C3]"]
         self.assertEqual((c3["comparator"], float(c3["threshold_value"]), c3["threshold_unit"], c3["due_date"]),
                          ("<=", 1.0, "%", date(2027, 1, 15)))
+        c4 = rows["strategy.measurable_criteria[id=C4]"]
+        self.assertEqual((c4["comparator"], float(c4["threshold_value"]), c4["threshold_unit"], c4["due_date"]),
+                         ("<", 4.31, "", date(2027, 1, 15)))
+        self.assertEqual(c4["metric"], "Mean run cost stays under the ceiling (unit: USD)")
+
+    async def test_a_percent_like_unit_never_reaches_the_table(self):
+        result, rows = await self._finalize_with_cost_unit("percent")
+
+        self.assertEqual(result["status"], "persisted")
+        self.assertIn("strategy.measurable_criteria[id=C3]", rows)
         self.assertNotIn("strategy.measurable_criteria[id=C4]", rows)
 
     def test_legacy_rows_get_an_empty_unit(self):

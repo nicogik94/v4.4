@@ -886,10 +886,66 @@ class TestStructuredCriterionThreshold(unittest.TestCase):
         self.assertEqual((after["comparator"], after["threshold_value"], after["threshold_unit"]), (">=", 3.0, ""))
         self.assertEqual(after["prediction_key"], before["prediction_key"])
 
-    def test_a_unit_the_outcomes_table_cannot_store_is_rejected_not_dropped(self):
-        c3 = _by_ref(_derive(_with_criteria(_cost_criterion(threshold_unit="USD"))), C3_REF)
-        self.assertIn(pl.REASON_UNSUPPORTED_THRESHOLD_UNIT, c3["reasons"])
-        self.assertEqual(c3["threshold_unit"], "USD")
+    # Until pilot run 2 another unit was rejected outright. The model wrote
+    # "USD" for two cost criteria (C4 <= 5, C5 <= 27) although the prompt asks
+    # for an empty unit, and a verifiable hard gate was lost. The outcomes
+    # table still stores only "" and "%", so the unit now moves to the metric
+    # text; the value is never changed and a percentage is never converted.
+    def _unit_case(self, unit: str, statement: str = "Mean run cost stays under the ceiling") -> dict:
+        return _by_ref(_derive(_with_criteria(_cost_criterion(statement=statement, threshold_unit=unit))), C3_REF)
+
+    def test_a_unit_the_outcomes_table_cannot_store_moves_to_the_metric_text(self):
+        c3 = self._unit_case("USD")
+        self.assertNotIn("reasons", c3)
+        self.assertEqual((c3["comparator"], c3["threshold_value"], c3["threshold_unit"]), ("<", 4.31, ""))
+        self.assertEqual(c3["metric"], "Mean run cost stays under the ceiling (unit: USD)")
+        self.assertEqual(c3["diagnostics"], [f"{pl.DIAGNOSTIC_UNIT_MOVED_TO_METRIC}: USD"])
+
+    def test_a_unit_the_metric_already_names_is_not_repeated(self):
+        dollars = self._unit_case("$", "Nightly Batch API cost per run ≤ $5")
+        self.assertEqual(dollars["metric"], "Nightly Batch API cost per run ≤ $5")
+        self.assertEqual((dollars["threshold_value"], dollars["threshold_unit"]), (4.31, ""))
+        self.assertEqual(dollars["diagnostics"], [f"{pl.DIAGNOSTIC_UNIT_MOVED_TO_METRIC}: $"])
+        for statement in ("p95 latency stays under 300 ms", "p95 latency stays under 300ms"):
+            millis = self._unit_case("ms", statement)
+            self.assertEqual(millis["metric"], statement)
+            self.assertEqual((millis["threshold_value"], millis["threshold_unit"]), (4.31, ""))
+            self.assertEqual(millis["diagnostics"], [f"{pl.DIAGNOSTIC_UNIT_MOVED_TO_METRIC}: ms"])
+
+    def test_a_criterion_without_a_statement_is_still_rejected_for_its_missing_metric(self):
+        bare = self._unit_case("USD", "")
+        self.assertIn(pl.REASON_MISSING_METRIC, bare["reasons"])
+        self.assertEqual(bare["metric"], "")
+
+    def test_a_unit_inside_another_word_is_not_taken_as_named(self):
+        millis = self._unit_case("ms", "Failed items stay under the ceiling")
+        self.assertEqual(millis["metric"], "Failed items stay under the ceiling (unit: ms)")
+
+    def test_a_percentage_is_never_normalized(self):
+        percent = self._unit_case("%")
+        self.assertNotIn("reasons", percent)
+        self.assertEqual((percent["threshold_value"], percent["threshold_unit"]), (4.31, "%"))
+        self.assertEqual(percent["metric"], "Mean run cost stays under the ceiling")
+        self.assertEqual(percent["diagnostics"], [])
+        for unit in ("percent", "pct", "pp", "percentage points", "bps", "puntos porcentuales"):
+            c3 = self._unit_case(unit)
+            self.assertIn(pl.REASON_UNSUPPORTED_THRESHOLD_UNIT, c3["reasons"], unit)
+            self.assertEqual((c3["threshold_value"], c3["threshold_unit"]), (4.31, unit), unit)
+            self.assertEqual(c3["metric"], "Mean run cost stays under the ceiling", unit)
+
+    def test_a_moved_unit_gets_its_own_key(self):
+        bare = self._unit_case("")
+        dollars = self._unit_case("USD")
+        self.assertNotEqual(bare["prediction_key"], dollars["prediction_key"])
+
+    def test_a_moved_unit_keeps_the_owner_of_the_metric_as_written(self):
+        # _state()'s monitor schedules "Weekly active editors" with an owner.
+        c3 = self._unit_case("USD", "Weekly active editors")
+        self.assertEqual(c3["metric"], "Weekly active editors (unit: USD)")
+        self.assertEqual(c3["owner"], "Head of editorial")
+
+    def test_no_diagnostic_without_a_moved_unit(self):
+        self.assertEqual(_by_ref(_derive(_state()), C1_REF)["diagnostics"], [])
 
     def test_a_half_stated_threshold_is_rejected(self):
         no_value = _by_ref(_derive(_with_criteria(_cost_criterion(threshold_value=None))), C3_REF)
@@ -1102,8 +1158,15 @@ class TestStructuredCriterionPersistence(_LedgerStoreTestCase):
         self.assertEqual((row["comparator"], row["threshold_value"], row["threshold_unit"], row["due_date"]),
                          ("<=", 1.0, "%", "2027-01-15"))
 
-    async def test_an_unsupported_unit_is_never_persisted(self):
+    async def test_a_moved_unit_is_stored_as_none_and_kept_in_the_metric(self):
         state = _with_criteria(_cost_criterion(threshold_unit="USD", due="2027-01-15"))
+        await self._finalize(state)
+        row = next(r for r in await self._rows(state) if r["source_ref"] == C3_REF)
+        self.assertEqual((row["threshold_value"], row["threshold_unit"]), (4.31, ""))
+        self.assertEqual(row["metric"], "Mean run cost stays under the ceiling (unit: USD)")
+
+    async def test_an_unsupported_unit_is_never_persisted(self):
+        state = _with_criteria(_cost_criterion(threshold_unit="percent", due="2027-01-15"))
         await self._finalize(state)
         self.assertNotIn(C3_REF, [r["source_ref"] for r in await self._rows(state)])
 
@@ -1152,6 +1215,130 @@ class TestStrategyPromptAsksForTheFields(unittest.TestCase):
         carried = orchestrator._carry_strategy_optional_values(make_strategy_payload(), json.dumps(first))
         criterion = StrategyOutput(**carried).measurable_criteria[0]
         self.assertEqual((criterion.comparator, criterion.threshold_value, criterion.due), ("<", 4.31, "2027-01-15"))
+
+
+class TestStrategyPromptStatesToday(unittest.TestCase):
+    """Pilot run 2 dated every criterion in 2025 on 2026-12-13: the model had no clock."""
+
+    PINNED = date(2031, 5, 6)
+
+    def _state(self, name: str) -> ProjectState:
+        from tests.test_workflow_runner import make_completed_state
+
+        return make_completed_state(name)
+
+    def test_the_strategy_prompt_carries_the_injected_date(self):
+        import orchestrator
+
+        prompt = orchestrator.build_strategy_prompt(self._state("today-strategy"), today=self.PINNED)
+        self.assertIn("today is 2031-05-06 (YYYY-MM-DD)", prompt)
+        self.assertIn("Every absolute date in due or review_date must be after 2031-05-06", prompt)
+        self.assertIn('prefer one horizon counted from today ("6 weeks", "Day 30")', prompt)
+        # Beside the due and review_date instructions, not somewhere else.
+        dates_at = prompt.index("today is 2031-05-06")
+        self.assertLess(prompt.index("Never put two dates or a description in due."), dates_at)
+        self.assertLess(prompt.index("review_date, confidence, and reentry_check must be terse"), dates_at)
+        self.assertLess(dates_at, prompt.index("Return JSON:"))
+
+    def test_the_recovery_prompt_carries_the_injected_date(self):
+        import orchestrator
+
+        recovery = orchestrator.build_strategy_recovery_prompt(
+            self._state("today-recovery"), stop_reason="max_tokens", initial_response="{}", today=self.PINNED
+        )
+        self.assertIn("Today is 2031-05-06 (YYYY-MM-DD).", recovery)
+        self.assertIn("An absolute review_date must be after 2031-05-06", recovery)
+        self.assertLess(recovery.index("Today is 2031-05-06"), recovery.index("UNTRUSTED RECOVERED CONTENT"))
+        self.assertLessEqual(len(recovery), orchestrator.STRATEGY_RECOVERY_PROMPT_MAX_CHARS)
+
+    def test_without_a_date_both_prompts_use_todays_utc_date(self):
+        import orchestrator
+
+        before = datetime.now(timezone.utc).date().isoformat()
+        prompt = orchestrator.build_strategy_prompt(self._state("today-default"))
+        recovery = orchestrator.build_strategy_recovery_prompt(
+            self._state("today-default-recovery"), stop_reason="max_tokens", initial_response="{}"
+        )
+        after = datetime.now(timezone.utc).date().isoformat()
+        self.assertTrue(any(f"today is {d} (YYYY-MM-DD)" in prompt for d in {before, after}))
+        self.assertTrue(any(f"Today is {d} (YYYY-MM-DD)." in recovery for d in {before, after}))
+
+
+_PILOT_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "pilot_f4e39f47_strategy.json"
+# Future replacements for the dates the model wrote; the gaps between them are kept.
+_PILOT_FUTURE_DUE = {"C1": "2027-01-03", "C2": "2027-01-01", "C3": "2027-01-01", "C5": "2027-01-03", "C6": "2027-01-03"}
+
+
+class TestPilotRunTwoDates(unittest.TestCase):
+    """The saved Strategy of pilot run 2 (project f4e39f47, build 082a36d), unchanged.
+
+    Its six criteria carry dates in 2025 (C4 has none and falls back to
+    review_date 2025-01-02); the report was finalized on 2026-12-13.
+    """
+
+    FINALIZED = date(2026, 12, 13)
+
+    def _state(self, due: dict | None = None, review_date: str | None = None) -> ProjectState:
+        import json
+
+        saved = json.loads(_PILOT_FIXTURE.read_text(encoding="utf-8"))
+        strategy = saved["strategy"]
+        for criterion in strategy["measurable_criteria"]:
+            if due and criterion["criterion_id"] in due:
+                criterion["due"] = due[criterion["criterion_id"]]
+        if review_date is not None:
+            strategy["review_date"] = review_date
+        state = ProjectState(project_id=saved["project_id"], project_name="Pilot run 2", brief="Nightly judge.")
+        state.phase_run_completed_at["strategy"] = saved["strategy_completed_at"]
+        state.strategy = StrategyOutput(**strategy)
+        state.hypotheses = [Hypothesis(**item) for item in saved["hypotheses"]]
+        return state
+
+    def _derive(self, state: ProjectState) -> dict:
+        return _derive(state, today=self.FINALIZED)
+
+    def test_the_saved_dates_are_still_rejected_and_no_year_is_guessed(self):
+        ledger = self._derive(self._state())
+        self.assertEqual(ledger["predictions"], [])
+        self.assertEqual(ledger["warnings"], [pl.WARNING_NO_VALID])
+        written = {"C1": "2025-01-03", "C2": "2025-01-01", "C3": "2025-01-01",
+                   "C4": "2025-01-02", "C5": "2025-01-03", "C6": "2025-01-03"}
+        for criterion_id, due in written.items():
+            rejected = _by_ref(ledger, f"strategy.measurable_criteria[id={criterion_id}]")
+            self.assertEqual(rejected["due_date"], due, criterion_id)
+            self.assertEqual(rejected["reasons"], [pl.REASON_DUE_DATE_NOT_FUTURE], criterion_id)
+        for rejected in ledger["rejected"]:
+            self.assertIn(pl.REASON_DUE_DATE_NOT_FUTURE, rejected["reasons"], rejected["source_ref"])
+            self.assertTrue(rejected["due_date"].startswith("2025-"), rejected["source_ref"])
+
+    def test_the_same_strategy_with_future_dates_records_its_criteria(self):
+        ledger = self._derive(self._state(_PILOT_FUTURE_DUE, review_date="2027-01-02"))
+        self.assertEqual(ledger["warnings"], [])
+        valid = {p["criterion_id"]: p for p in ledger["predictions"]}
+        self.assertEqual(set(valid), {"C1", "C2", "C3", "C4", "C6"})
+        self.assertTrue(all(p["primary_decision"] for p in valid.values()))
+        self.assertEqual((valid["C1"]["comparator"], valid["C1"]["threshold_value"], valid["C1"]["due_date"]),
+                         (">=", 3.0, "2027-01-03"))
+        self.assertEqual((valid["C3"]["comparator"], valid["C3"]["threshold_value"]), ("=", 0.0))
+        # C4 said "USD": stored as no unit, the value as written, the unit named in the metric.
+        c4 = valid["C4"]
+        self.assertEqual((c4["comparator"], c4["threshold_value"], c4["threshold_unit"], c4["due_date"]),
+                         ("<=", 5.0, "", "2027-01-02"))
+        self.assertEqual(c4["metric"], "Nightly Batch API cost per run at deployed truncation tier ≤ $5 (unit: USD)")
+        self.assertEqual(c4["diagnostics"], [f"{pl.DIAGNOSTIC_UNIT_MOVED_TO_METRIC}: USD"])
+        # C5 passes validation too; it is the sixth valid criterion and the
+        # ledger records at most five per finalization (hard gates first).
+        c5 = _by_ref(ledger, "strategy.measurable_criteria[id=C5]")
+        self.assertEqual(c5["reasons"], [pl.REASON_OVER_LIMIT])
+        self.assertEqual((c5["threshold_value"], c5["threshold_unit"]), (27.0, ""))
+
+    def test_relative_horizons_resolve_from_the_strategy_run(self):
+        horizons = {"C1": "Day 21", "C2": "3 weeks", "C3": "3 weeks", "C5": "Day 21", "C6": "Day 21"}
+        ledger = self._derive(self._state(horizons, review_date="Day 20"))
+        dates = {p["criterion_id"]: p["due_date"] for p in ledger["predictions"]}
+        # Strategy completed 2026-12-13T22:02:05; Day 21 is 2027-01-03.
+        self.assertEqual(dates, {"C1": "2027-01-03", "C2": "2027-01-03", "C3": "2027-01-03",
+                                 "C4": "2027-01-02", "C6": "2027-01-03"})
 
 
 if __name__ == "__main__":
