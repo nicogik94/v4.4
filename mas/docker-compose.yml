@@ -46,6 +46,10 @@ services:
       ROUTING_STRATEGY: ${ROUTING_STRATEGY:-phase}
       SEMANTIC_CACHE_ENABLED: ${SEMANTIC_CACHE_ENABLED:-false}
       SEMANTIC_CACHE_TTL_SECONDS: ${SEMANTIC_CACHE_TTL_SECONDS:-300}
+      # One line per model call (cache key hash, time, cost), cache on or off,
+      # written into mas/cache_shadow/ on the host. Set to empty to turn off.
+      # Read it with: docker compose exec app python tools/cache_shadow_report.py cache_shadow/cache_shadow.jsonl
+      CACHE_SHADOW_LOG_PATH: ${CACHE_SHADOW_LOG_PATH-/app/cache_shadow/cache_shadow.jsonl}
       PHASE_MODEL_OVERRIDES: ${PHASE_MODEL_OVERRIDES:-}
       COMPLEXITY_MODEL_OVERRIDES: ${COMPLEXITY_MODEL_OVERRIDES:-}
       # Daily decision-ledger run inside the API (mas/ledger_scheduler.py).

@@ -285,7 +285,10 @@ def runtime_routing_config() -> RoutingConfig:
 
 
 def build_cache_key(request: GatewayRequest, selection: ProviderSelection) -> str:
+    # The project is part of the key: a cached response is never served to
+    # another project, even one that sends the identical prompt.
     payload = {
+        "project_id": request.project_id,
         "phase": request.phase,
         "provider": selection.provider,
         "model": selection.model,
@@ -558,6 +561,7 @@ class DefaultProviderGateway:
         retry_delays: list[float] | tuple[float, ...] = RETRY_DELAYS,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
         telemetry: Any | None = None,
+        shadow_log: Any | None = None,
     ):
         self._anthropic_executor = anthropic_executor
         self._openai_executor = openai_executor
@@ -574,6 +578,10 @@ class DefaultProviderGateway:
         # extra clock read, breaker read, context-variable set or statement is
         # issued anywhere in this module.
         self._telemetry = telemetry
+        # Optional runtime.cache.CacheShadowLog: one line per logical call, so
+        # the hit rate an exact-match cache would have can be measured while
+        # the cache stays off. None = nothing is written.
+        self._shadow_log = shadow_log
 
     async def call(
         self,
@@ -617,19 +625,49 @@ class DefaultProviderGateway:
                 cached = lookup.response
                 cached.cache_hit = True
                 cached.cache_status = "hit"
+                # A hit calls no provider, so it reports no usage. The stored
+                # response still carries the usage of the call that produced
+                # it; passing that on would charge the budget a second time
+                # for spend that was billed once.
+                cached.input_tokens = 0
+                cached.output_tokens = 0
+                cached.cache_read_tokens = 0
+                cached.cost_usd = 0.0
                 self._apply_selection_metadata(cached, selection, config)
                 self._log_runtime_event(request, selection, cached)
+                self._record_shadow(request, cache_key, cached)
                 return cached
 
         response = await self._call_with_fallbacks(candidates, request, before_attempt)
         response.cache_status = cache_status
         if response.error:
             self._log_runtime_event(request, selection, response)
+            self._record_shadow(request, cache_key, response)
             return response
         if cache_allowed:
             self._cache.put(cache_key, response, ttl_seconds=self._routing_config.cache_ttl_seconds)
         self._log_runtime_event(request, selection, response)
+        self._record_shadow(request, cache_key, response)
         return response
+
+    def _record_shadow(
+        self,
+        request: GatewayRequest,
+        cache_key: str,
+        response: GatewayResponse,
+    ) -> None:
+        if self._shadow_log is None:
+            return
+        try:
+            self._shadow_log.record(
+                key=cache_key,
+                phase=request.phase,
+                cache_status=response.cache_status,
+                ok=not bool(response.error),
+                cost_usd=response.cost_usd,
+            )
+        except Exception as exc:  # noqa: BLE001 - shadow logging is best-effort
+            logger.debug("cache shadow log failed (%s)", type(exc).__name__)
 
     async def _call_with_fallbacks(
         self,

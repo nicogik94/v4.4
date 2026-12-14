@@ -244,6 +244,24 @@ class TestRuntimeRouting(unittest.TestCase):
 
         self.assertEqual(first, second)
 
+    def test_build_cache_key_is_scoped_to_the_project(self):
+        selection = ProviderSelection(provider="anthropic", model="claude-sonnet-4-6", reason="phase_routing")
+
+        def key(project_id: str) -> str:
+            return build_cache_key(
+                GatewayRequest(
+                    phase="audit",
+                    system_prompt="system",
+                    user_prompt="identical prompt",
+                    routing_context=RoutingContext(phase="audit"),
+                    project_id=project_id,
+                ),
+                selection,
+            )
+
+        self.assertNotEqual(key("project-a"), key("project-b"))
+        self.assertEqual(key("project-a"), key("project-a"))
+
 
 class TestSemanticCache(unittest.TestCase):
     def test_noop_cache_misses_cleanly(self):
@@ -489,6 +507,159 @@ class TestProviderGateway(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime_events[0]["task_profile"], "fast_classification")
         self.assertFalse(runtime_events[0]["fallback_used"])
         self.assertFalse(runtime_events[1]["fallback_used"])
+
+    def _cache_gateway(self, calls: list[str], *, shadow_log=None, cache_enabled=True):
+        async def fake_anthropic(model, system, prompt, max_tokens, temperature, thinking_budget):
+            calls.append(prompt)
+            return SimpleNamespace(
+                text="answer",
+                model_used=model,
+                input_tokens=7,
+                output_tokens=4,
+                cache_read_tokens=0,
+                cost_usd=0.01,
+                latency_ms=3,
+                error="",
+                error_type="",
+            )
+
+        return DefaultProviderGateway(
+            anthropic_executor=fake_anthropic,
+            openai_executor=AsyncMock(),
+            cache=InMemorySemanticCache() if cache_enabled else NoOpSemanticCache(),
+            breaker=_BreakerStub(),
+            routing_config=RoutingConfig(cache_enabled=cache_enabled, cache_ttl_seconds=60),
+            max_retries=1,
+            shadow_log=shadow_log,
+        )
+
+    @staticmethod
+    def _request(project_id: str, *, allow_cache: bool = True) -> GatewayRequest:
+        return GatewayRequest(
+            phase="classify",
+            system_prompt="system",
+            user_prompt="identical prompt",
+            routing_context=RoutingContext(phase="classify"),
+            allow_cache=allow_cache,
+            project_id=project_id,
+        )
+
+    async def test_a_cached_response_is_never_served_to_another_project(self):
+        calls: list[str] = []
+        gateway = self._cache_gateway(calls)
+
+        first = await gateway.call(self._request("project-a"))
+        other_project = await gateway.call(self._request("project-b"))
+        same_project = await gateway.call(self._request("project-a"))
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(first.cache_status, "miss")
+        self.assertEqual(other_project.cache_status, "miss")
+        self.assertFalse(other_project.cache_hit)
+        self.assertEqual(same_project.cache_status, "hit")
+
+    async def test_a_cache_hit_reports_no_usage_so_the_budget_is_charged_once(self):
+        from policy import record_consumption_to_state
+
+        calls: list[str] = []
+        gateway = self._cache_gateway(calls)
+        state = SimpleNamespace(budget_consumed={})
+
+        for _ in range(2):
+            response = await gateway.call(self._request("project-a"))
+            record_consumption_to_state(
+                state,
+                int(response.input_tokens or 0) + int(response.output_tokens or 0),
+                response.cost_usd,
+                success=not response.error,
+            )
+
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(response.cache_hit)
+        self.assertEqual(response.text, "answer")
+        self.assertEqual(response.cost_usd, 0.0)
+        self.assertEqual(response.input_tokens, 0)
+        self.assertEqual(response.output_tokens, 0)
+        self.assertAlmostEqual(state.budget_consumed["total_cost_usd"], 0.01)
+        self.assertEqual(state.budget_consumed["total_tokens"], 11)
+
+    async def test_a_cache_hit_leaves_the_stored_response_usage_intact(self):
+        calls: list[str] = []
+        cache = InMemorySemanticCache()
+        gateway = self._cache_gateway(calls)
+        gateway._cache = cache
+
+        await gateway.call(self._request("project-a"))
+        await gateway.call(self._request("project-a"))
+        key = next(iter(cache._entries))
+
+        self.assertEqual(cache._entries[key][1].cost_usd, 0.01)
+
+    async def test_the_shadow_log_records_every_call_while_the_cache_is_off(self):
+        import json
+        import tempfile
+
+        from runtime.cache import CacheShadowLog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "shadow" / "log.jsonl")
+            calls: list[str] = []
+            gateway = self._cache_gateway(
+                calls,
+                shadow_log=CacheShadowLog(path),
+                cache_enabled=False,
+            )
+
+            await gateway.call(self._request("project-a", allow_cache=False))
+            await gateway.call(self._request("project-a", allow_cache=False))
+            await gateway.call(self._request("project-b", allow_cache=False))
+
+            text = Path(path).read_text(encoding="utf-8")
+            lines = [json.loads(line) for line in text.splitlines()]
+
+        self.assertEqual(len(calls), 3)
+        self.assertNotIn("identical prompt", text)
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0]["key"], lines[1]["key"])
+        self.assertNotEqual(lines[0]["key"], lines[2]["key"])
+        self.assertEqual({line["cache_status"] for line in lines}, {"disabled"})
+        self.assertTrue(all(line["ok"] for line in lines))
+        self.assertEqual(lines[0]["cost_usd"], 0.01)
+        self.assertEqual(lines[0]["phase"], "classify")
+        for line in lines:
+            self.assertEqual(set(line), {"ts", "key", "phase", "cache_status", "ok", "cost_usd"})
+
+    async def test_the_shadow_log_records_a_hit_at_zero_cost(self):
+        import json
+        import tempfile
+
+        from runtime.cache import CacheShadowLog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "log.jsonl")
+            gateway = self._cache_gateway([], shadow_log=CacheShadowLog(path))
+
+            await gateway.call(self._request("project-a"))
+            await gateway.call(self._request("project-a"))
+
+            lines = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()]
+
+        self.assertEqual([line["cache_status"] for line in lines], ["miss", "hit"])
+        self.assertEqual([line["cost_usd"] for line in lines], [0.01, 0.0])
+
+    async def test_a_shadow_log_that_cannot_be_written_does_not_affect_the_call(self):
+        import tempfile
+
+        from runtime.cache import CacheShadowLog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # The path is a directory, so every append fails.
+            gateway = self._cache_gateway([], shadow_log=CacheShadowLog(tmp), cache_enabled=False)
+
+            response = await gateway.call(self._request("project-a", allow_cache=False))
+
+        self.assertEqual(response.text, "answer")
+        self.assertFalse(response.error)
 
     async def test_gateway_logs_when_fallback_is_used(self):
         async def fake_anthropic(model, system, prompt, max_tokens, temperature, thinking_budget):
