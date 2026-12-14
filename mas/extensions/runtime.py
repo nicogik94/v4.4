@@ -30,11 +30,13 @@ class GatewayRequest:
     routing_context: RoutingContext = field(default_factory=lambda: RoutingContext(phase="audit"))
     cache_key: str = ""
     allow_cache: bool = False
-    # Telemetry attribution only: identifies the project a provider attempt
-    # belongs to. Never read by routing, caching or retry logic, and never part
-    # of the cache key (see runtime.provider_gateway.build_cache_key). A value
-    # that is not a UUID is preserved as an external project identity rather
-    # than cast — see provider_telemetry.identity.as_project_uuid.
+    # Identifies the project a provider attempt belongs to, for telemetry
+    # attribution and as the scope of the response cache: it is part of the
+    # cache key (see runtime.provider_gateway.build_cache_key), so one
+    # project's cached response is never served to another. Never read by
+    # routing or retry logic. A value that is not a UUID is preserved as an
+    # external project identity rather than cast — see
+    # provider_telemetry.identity.as_project_uuid.
     project_id: str = ""
 
 

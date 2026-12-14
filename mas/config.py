@@ -80,6 +80,10 @@ class RuntimeLayerConfig:
     routing_strategy: str = "phase"
     cache_enabled: bool = False
     cache_ttl_seconds: int = 300
+    # JSONL file that records one line per gateway call (cache key hash,
+    # timestamp, cache status, cost), whether or not the cache is enabled.
+    # Empty = off. Read by tools/cache_shadow_report.py.
+    cache_shadow_log_path: str = ""
     phase_model_overrides: dict[str, str] = field(default_factory=dict)
     complexity_model_overrides: dict[str, str] = field(default_factory=dict)
     task_profile_model_candidates: dict[str, list[str]] = field(default_factory=dict)
@@ -621,6 +625,7 @@ RUNTIME_LAYER = RuntimeLayerConfig(
     routing_strategy=os.getenv("ROUTING_STRATEGY", "phase"),
     cache_enabled=_env_flag("SEMANTIC_CACHE_ENABLED", default=False),
     cache_ttl_seconds=int(os.getenv("SEMANTIC_CACHE_TTL_SECONDS", "300")),
+    cache_shadow_log_path=os.getenv("CACHE_SHADOW_LOG_PATH", "").strip(),
     phase_model_overrides=_env_json_map("PHASE_MODEL_OVERRIDES"),
     complexity_model_overrides=_env_json_map("COMPLEXITY_MODEL_OVERRIDES"),
     task_profile_model_candidates=_env_json_candidate_map("TASK_PROFILE_MODEL_CANDIDATES"),

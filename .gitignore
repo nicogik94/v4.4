@@ -38,6 +38,10 @@ tmp_*.json
 # repository content.
 mas/evidence_source_store/
 
+# Cache shadow log (CACHE_SHADOW_LOG_PATH): local measurement of how often an
+# exact-match response cache would hit. Runtime data, never repository content.
+mas/cache_shadow/
+
 # OS/editor noise
 .DS_Store
 Thumbs.db
