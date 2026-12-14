@@ -44,8 +44,9 @@ class CacheShadowLog:
     """Append one JSON line per gateway call, cache enabled or not.
 
     Each line holds the call's cache key (already a SHA-256 hex digest, so no
-    prompt text), its UTC timestamp, phase, cache status, whether it succeeded
-    and the cost it reported. That is enough to measure, from real runs, how
+    prompt text), when its cache lookup happened (``lookup_ts``) and when it
+    completed (``ts``, also when a response would be stored), in UTC, its
+    phase, cache status, whether it succeeded and the cost it reported. That is enough to measure, from real runs, how
     often an exact-match cache would hit and what it would save, without
     turning the cache on (tools/cache_shadow_report.py).
 
@@ -64,12 +65,15 @@ class CacheShadowLog:
         cache_status: str,
         ok: bool,
         cost_usd: float,
+        lookup_at: float | None = None,
         now: float | None = None,
     ) -> None:
+        completed_at = time.time() if now is None else now
         line = json.dumps(
             {
-                "ts": datetime.fromtimestamp(
-                    time.time() if now is None else now, tz=timezone.utc
+                "ts": datetime.fromtimestamp(completed_at, tz=timezone.utc).isoformat(),
+                "lookup_ts": datetime.fromtimestamp(
+                    completed_at if lookup_at is None else lookup_at, tz=timezone.utc
                 ).isoformat(),
                 "key": key,
                 "phase": phase,

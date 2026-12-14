@@ -627,7 +627,8 @@ class TestProviderGateway(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lines[0]["cost_usd"], 0.01)
         self.assertEqual(lines[0]["phase"], "classify")
         for line in lines:
-            self.assertEqual(set(line), {"ts", "key", "phase", "cache_status", "ok", "cost_usd"})
+            self.assertEqual(set(line), {"ts", "lookup_ts", "key", "phase", "cache_status", "ok", "cost_usd"})
+            self.assertLessEqual(line["lookup_ts"], line["ts"])
 
     async def test_the_shadow_log_records_a_hit_at_zero_cost(self):
         import json

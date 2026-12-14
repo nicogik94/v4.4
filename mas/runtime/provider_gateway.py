@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import re
+import time
 from typing import Any, Awaitable, Callable
 
 from config import (
@@ -598,6 +599,9 @@ class DefaultProviderGateway:
         # same invariant independently, which is what covers a path that never
         # came through this method at all.
         telemetry_posture.enforce_provider_call("provider_gateway.call")
+        # When the cache lookup happens, for the shadow log: a replay has to
+        # decide a hit at lookup time, not when the response came back.
+        lookup_started_at = time.time()
         candidates = select_model_candidates(
             request.phase,
             config_override=config_override,
@@ -635,19 +639,19 @@ class DefaultProviderGateway:
                 cached.cost_usd = 0.0
                 self._apply_selection_metadata(cached, selection, config)
                 self._log_runtime_event(request, selection, cached)
-                self._record_shadow(request, cache_key, cached)
+                self._record_shadow(request, cache_key, cached, lookup_started_at)
                 return cached
 
         response = await self._call_with_fallbacks(candidates, request, before_attempt)
         response.cache_status = cache_status
         if response.error:
             self._log_runtime_event(request, selection, response)
-            self._record_shadow(request, cache_key, response)
+            self._record_shadow(request, cache_key, response, lookup_started_at)
             return response
         if cache_allowed:
             self._cache.put(cache_key, response, ttl_seconds=self._routing_config.cache_ttl_seconds)
         self._log_runtime_event(request, selection, response)
-        self._record_shadow(request, cache_key, response)
+        self._record_shadow(request, cache_key, response, lookup_started_at)
         return response
 
     def _record_shadow(
@@ -655,12 +659,14 @@ class DefaultProviderGateway:
         request: GatewayRequest,
         cache_key: str,
         response: GatewayResponse,
+        lookup_started_at: float,
     ) -> None:
         if self._shadow_log is None:
             return
         try:
             self._shadow_log.record(
                 key=cache_key,
+                lookup_at=lookup_started_at,
                 phase=request.phase,
                 cache_status=response.cache_status,
                 ok=not bool(response.error),
