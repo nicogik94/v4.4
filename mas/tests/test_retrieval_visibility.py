@@ -105,7 +105,8 @@ class TestRetrievalVisibility(unittest.TestCase):
 
         workspace = build_workspace_summary(state)
 
-        self.assertEqual(len(workspace.retrieval_visibility), 2)
+        self.assertEqual([item.phase for item in workspace.retrieval_visibility], ["audit", "strategy", "report"])
+        self.assertFalse(workspace.retrieval_visibility[2].retrieval_used)
         audit_summary = next(item for item in workspace.retrieval_visibility if item.phase == "audit")
         strategy_summary = next(item for item in workspace.retrieval_visibility if item.phase == "strategy")
         self.assertTrue(audit_summary.retrieval_used)

@@ -201,13 +201,13 @@ class TestRuntimeRouting(unittest.TestCase):
             strategy.max_tokens,
         )
 
-    def test_strategy_reserve_does_not_change_unrelated_phase_thinking_budgets(self):
+    def test_phase_thinking_budgets_and_response_reservations(self):
         expected = {
             "hypotheses": 15000,
             "gauntlet": 2000,
-            "audit": 5000,
+            "audit": 3000,
             "sqi": 5000,
-            "report": 10000,
+            "report": 2000,
             "scope": 5000,
             "scientific_inventory": 5000,
             "trl_diagnosis": 5000,
@@ -223,7 +223,8 @@ class TestRuntimeRouting(unittest.TestCase):
         for phase, thinking_budget in expected.items():
             with self.subTest(phase=phase):
                 self.assertEqual(MODEL_ROUTING[phase].thinking_budget, thinking_budget)
-                self.assertIsNone(MODEL_ROUTING[phase].min_response_tokens)
+                reservation = {"audit": 9000, "report": 10000}.get(phase)
+                self.assertEqual(MODEL_ROUTING[phase].min_response_tokens, reservation)
 
     def test_llm_response_stop_reason_rejects_raw_provider_metadata(self):
         response = llm_client.LLMResponse(stop_reason="raw-sensitive-provider-detail")
@@ -2461,16 +2462,15 @@ class TestProviderResponseReservationTruthfulness(unittest.IsolatedAsyncioTestCa
         ]
         self.assertEqual(actual, expected)
 
-        # Strategy is the only phase that reserves anything, so no other phase's
-        # candidate set could have moved: every candidate everywhere else already
-        # carried None before this change and must still.
+        # Only Anthropic candidates can enforce a response reservation.
+        reservations = {"audit": 9000, "strategy": 4000, "report": 10000}
         for phase in MODEL_ROUTING:
-            if phase == "strategy":
-                continue
             with self.subTest(phase=phase):
-                self.assertIsNone(MODEL_ROUTING[phase].min_response_tokens)
+                reserved = reservations.get(phase)
+                self.assertEqual(MODEL_ROUTING[phase].min_response_tokens, reserved)
                 for config, _selection in select_model_candidates(phase):
-                    self.assertIsNone(config.min_response_tokens)
+                    expected_reserve = reserved if config.provider == Provider.ANTHROPIC else None
+                    self.assertEqual(config.min_response_tokens, expected_reserve)
 
     # ─── T8 ───────────────────────────────────────────────────────────────
     @patch(

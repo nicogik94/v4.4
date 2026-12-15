@@ -1639,7 +1639,8 @@ class TestWorkflowHelpers(unittest.TestCase):
         self.assertIn("PROJECT OUTPUT LANGUAGE: es-MX", prompt)
         self.assertIn("Hecho proporcionado por el operador", prompt)
         self.assertIn("Afirmación respaldada por fuente", prompt)
-        self.assertIn("Umbral propuesto por el operador", prompt)
+        self.assertIn("Umbral propuesto por el sistema, pendiente de validación", prompt)
+        self.assertNotIn("Umbral propuesto por el operador", prompt)
         self.assertIn("Locator resolvability provides traceability only", prompt)
         self.assertIn("Technical methods, framework names, FMEA, SQI, BF, DQ, RPN, rho, H_norm", prompt)
         self.assertNotIn("# Executive Summary", prompt)
@@ -2107,7 +2108,7 @@ class TestWorkflowHelpers(unittest.TestCase):
         self.assertIn('"ooda_schedule"', prompt)
         self.assertIn('"circuit_breakers"', prompt)
         self.assertIn("Return ONE JSON object", prompt)
-        self.assertIn("Include at least 3 canaries", prompt)
+        self.assertIn("Include exactly 3 concise canaries", prompt)
 
     def test_first_unfinished_phase_detects_missing_monitor_output(self):
         state = make_completed_state("missing-monitor")

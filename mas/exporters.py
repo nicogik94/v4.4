@@ -1151,6 +1151,8 @@ def _finalize_export_markdown(
     mode = "operator" if str(audience or "").lower() == "operator" else "client"
     quality = quality or assess_report_quality_context(state)
     value = _apply_pricing_placeholder_cleanup(str(markdown or ""), state)
+    if mode == "client":
+        value = _render_document_citations(value, state)
     metric_fragments: list[str] = []
     if mode == "client":
         value, metric_fragments = _protect_client_concrete_metric_values(value)
@@ -1172,6 +1174,70 @@ def _finalize_export_markdown(
         value = _restore_client_concrete_metric_values(value, metric_fragments)
         value = _polish_client_report_citation_rendering(value)
     return value
+
+
+def _render_document_citations(markdown: str, state: ProjectState) -> str:
+    """Render registered document citations before internal-ID cleanup removes them.
+
+    This validates locator identity only. It does not certify that the source
+    passage supports the model's adjacent claim.
+    """
+    from cdp.citation_format import EVIDENCE_CITATION_MARKER_REGEX, derive_knowledge_item_locator
+
+    items = {
+        item.evidence_id or item.item_id: item
+        for item in (state.knowledge_layer.items if state.knowledge_layer else [])
+        if (item.structured_payload or {}).get("category") == "uploaded_document"
+    }
+    if not items or "[Evidence:" not in markdown:
+        return markdown
+    # A saved citation must not expose text from a now-restricted source.
+    # Retrieval refreshes freshness flags, so evaluate a copy for read-only exports.
+    from knowledge.retrieval import evaluate_phase_retrieval
+
+    view = evaluate_phase_retrieval(state.model_copy(deep=True), "report")
+    allowed_ids = {record.item_id for record in view.eligible_items}
+    spanish = str(state.output_language).startswith("es")
+    label = "Fuente" if spanish else "Source"
+    references: dict[tuple[str, str], int] = {}
+    entries: list[str] = []
+
+    def replace(match: re.Match[str]) -> str:
+        evidence_id = match.group("evidence_id")
+        locator = match.group("locator").strip()
+        item = items.get(evidence_id)
+        if item is None:
+            # Leave other evidence kinds to their existing renderer, but flag
+            # unknown knowledge IDs rather than manufacturing a reference.
+            if evidence_id.startswith("knowledge_"):
+                return "[Referencia sin resolver]" if spanish else "[Unresolved reference]"
+            return match.group(0)
+        if item.item_id not in allowed_ids or not locator or locator != derive_knowledge_item_locator(item):
+            return "[Referencia sin resolver]" if spanish else "[Unresolved reference]"
+        key = (evidence_id, locator)
+        if key not in references:
+            number = len(references) + 1
+            references[key] = number
+            filename = str(item.structured_payload.get("filename") or item.title.split(" — ")[0])
+            anchor = locator.replace("chunk=", "fragmento " if spanish else "chunk ")
+            excerpt = " ".join(item.summary.split())
+            if len(excerpt) > 220:
+                excerpt = excerpt[:220].rsplit(" ", 1)[0] + "…"
+            filename = _redact_unsafe_string(filename).replace("|", " / ")
+            excerpt = _redact_unsafe_string(excerpt).replace("|", " / ")
+            entries.append(f"[{label} {number}] {filename} — {anchor}. «{excerpt}»")
+        return f"[{label} {references[key]}]"
+
+    rendered = re.sub(EVIDENCE_CITATION_MARKER_REGEX, replace, str(markdown or ""))
+    if entries:
+        heading = "Fuentes citadas" if spanish else "Cited sources"
+        caveat = (
+            "Las referencias identifican pasajes del material cargado. Su correspondencia con cada afirmación requiere revisión."
+            if spanish else
+            "References identify passages in uploaded material. Support for each claim still requires review."
+        )
+        rendered += "\n\n## " + heading + "\n\n" + caveat + "\n\n" + "\n\n".join(entries)
+    return rendered
 
 
 def _apply_pricing_placeholder_cleanup(markdown: str, state: ProjectState) -> str:

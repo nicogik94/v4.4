@@ -106,8 +106,8 @@ class ScenarioShadowConfig:
 class UploadLayerConfig:
     storage_dir: str = ""
     max_file_bytes: int = 5_000_000
-    max_document_chars: int = 12_000
-    max_document_chunks: int = 10
+    max_document_chars: int = 160_000
+    max_document_chunks: int = 160
     document_chunk_chars: int = 1_400
     max_table_rows: int = 200
     max_table_chunk_rows: int = 25
@@ -145,7 +145,8 @@ MODEL_ROUTING: dict[str, ModelConfig] = {
     ),
     "audit": ModelConfig(
         provider=Provider.ANTHROPIC, model="claude-sonnet-4-6",
-        max_tokens=6000, temperature=0.3, thinking_budget=5000
+        max_tokens=12000, temperature=0.3, thinking_budget=3000,
+        min_response_tokens=9000,
     ),
     "strategy": ModelConfig(
         provider=Provider.ANTHROPIC, model="claude-opus-4-6",
@@ -158,11 +159,12 @@ MODEL_ROUTING: dict[str, ModelConfig] = {
     ),
     "monitor": ModelConfig(
         provider=Provider.ANTHROPIC, model="claude-sonnet-4-6",
-        max_tokens=4000, temperature=0.3
+        max_tokens=6000, temperature=0.3
     ),
     "report": ModelConfig(
         provider=Provider.ANTHROPIC, model="claude-sonnet-4-6",
-        max_tokens=8000, temperature=0.3, thinking_budget=10000
+        max_tokens=12000, temperature=0.3, thinking_budget=2000,
+        min_response_tokens=10000,
     ),
 }
 for _technology_readiness_phase in TECHNOLOGY_READINESS_PHASE_SEQUENCE:
@@ -652,8 +654,8 @@ UPLOAD_LAYER = UploadLayerConfig(
         os.path.join(os.path.dirname(__file__), "upload_store"),
     ),
     max_file_bytes=max(1, int(os.getenv("UPLOAD_MAX_FILE_BYTES", "5000000"))),
-    max_document_chars=max(500, int(os.getenv("UPLOAD_MAX_DOCUMENT_CHARS", "12000"))),
-    max_document_chunks=max(1, int(os.getenv("UPLOAD_MAX_DOCUMENT_CHUNKS", "10"))),
+    max_document_chars=max(500, int(os.getenv("UPLOAD_MAX_DOCUMENT_CHARS", "160000"))),
+    max_document_chunks=max(1, int(os.getenv("UPLOAD_MAX_DOCUMENT_CHUNKS", "160"))),
     document_chunk_chars=max(250, int(os.getenv("UPLOAD_DOCUMENT_CHUNK_CHARS", "1400"))),
     max_table_rows=max(1, int(os.getenv("UPLOAD_MAX_TABLE_ROWS", "200"))),
     max_table_chunk_rows=max(1, int(os.getenv("UPLOAD_MAX_TABLE_CHUNK_ROWS", "25"))),

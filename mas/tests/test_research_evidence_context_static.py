@@ -99,7 +99,10 @@ def test_orchestrator_wiring_is_byte_stable_and_fail_closed():
     assert text.count("{retrieval_section}{research_evidence_section}") == 2
     assert "def build_audit_prompt(" in text
     assert "def build_strategy_prompt(" in text
-    assert text.count("knowledge_retrieval_section: str | None = None") == 2
+    # Report receives document projections. Only Audit and Strategy load research evidence.
+    assert text.count("knowledge_retrieval_section: str | None = None") == 3
+    assert 'if phase in {"audit", "strategy"}:\n        consumption = await' in text
+    assert 'if phase in {"audit", "strategy", "report"}:' in text
     # fail-closed: blocked consumption fails the phase and returns before call_llm
     consume_index = text.index("load_research_evidence_consumption(")
     blocked_index = text.index("if consumption.blocked:")

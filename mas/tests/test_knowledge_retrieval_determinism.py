@@ -8,9 +8,9 @@ receive different prompt-facing subsets. Eligible items were ordered by
 and random material. Once ``max_items`` truncated the list, two projects kept
 different chunks of the same document.
 
-These tests pin the fixed contract: recency stays primary, and ties break on the
-item's own content identity (``checksum_sha256``), never on a project-local
-opaque identifier.
+Uploaded documents must retain every admitted chunk in reading order. Other
+items still rank by recency and break ties by content identity, independently
+of project-local identifiers.
 """
 import hashlib
 import io
@@ -64,9 +64,8 @@ UPLOADED_AT_A = datetime(2026, 7, 20, 9, 15, 0)
 UPLOADED_AT_B = datetime(2026, 7, 20, 17, 42, 30)
 EVALUATED_AT = datetime(2026, 7, 20, 21, 0, 0)
 
-# The certified CACOFÓNICO upload parsed into 9 knowledge items against
-# audit/strategy max_items=6. The fixture below reproduces that shape.
-EXPECTED_ITEM_COUNT = 9
+# The old 12,000-character cap clipped the tenth segment of this fixture.
+EXPECTED_ITEM_COUNT = 10
 EXPECTED_MAX_ITEMS = 6
 
 
@@ -136,11 +135,27 @@ def _uploaded_state(
         ingest_uploaded_file(
             state,
             filename=filename,
-            media_type=DOCX_MEDIA_TYPE,
+            media_type="text/csv" if filename.endswith(".csv") else DOCX_MEDIA_TYPE,
             content=_document_bytes() if content is None else content,
             actor="operator",
         )
     return state
+
+
+def _table_state(project_id=PROJECT_A, *, uploaded_at=UPLOADED_AT_A, random_material=UPLOAD_MATERIAL_A):
+    """Use real CSV rows to exercise top-k ranking separately from document coverage."""
+    rows = "".join(f"row{i},{i}\n" for i in range(1, EXPECTED_ITEM_COUNT + 1))
+    with patch.object(UPLOAD_LAYER, "max_table_chunk_rows", 1), \
+            patch.object(UPLOAD_LAYER, "max_table_chunks", EXPECTED_ITEM_COUNT):
+        return _uploaded_state(
+            project_id, uploaded_at=uploaded_at, random_material=random_material,
+            filename="ranking.csv", content=("name,score\n" + rows).encode(),
+        )
+
+
+def _item_position(item):
+    payload = item.structured_payload
+    return payload.get("chunk_index", payload.get("row_start"))
 
 
 # ═══ Semantic (project-independent) view of a phase selection ═══
@@ -154,7 +169,7 @@ def _semantic_selection(state, phase: str, *, now: datetime = EVALUATED_AT) -> d
     checksums = []
     for record in view.eligible_items:
         item = items_by_id[record.item_id]
-        chunk_indices.append(item.structured_payload.get("chunk_index"))
+        chunk_indices.append(_item_position(item))
         checksums.append(item.checksum_sha256)
         projection_rows.append(
             {
@@ -197,7 +212,7 @@ def _legacy_chunk_sequence(state, *, max_items: int = EXPECTED_MAX_ITEMS) -> lis
         key=lambda item: (item.observed_at, item.item_id),
         reverse=True,
     )
-    return [item.structured_payload.get("chunk_index") for item in ordered[:max_items]]
+    return [_item_position(item) for item in ordered[:max_items]]
 
 
 class TestCrossProjectRetrievalEquivalence(unittest.TestCase):
@@ -246,7 +261,7 @@ class TestCrossProjectRetrievalEquivalence(unittest.TestCase):
             {DOCUMENT_FILENAME},
         )
 
-        # More eligible chunks than max_items, so truncation is exercised.
+        # The document exceeds the historical top-k limit.
         for state in (self.state_a, self.state_b):
             self.assertEqual(len(state.knowledge_layer.items), EXPECTED_ITEM_COUNT)
         self.assertGreater(EXPECTED_ITEM_COUNT, EXPECTED_MAX_ITEMS)
@@ -257,8 +272,8 @@ class TestCrossProjectRetrievalEquivalence(unittest.TestCase):
             _legacy_chunk_sequence(self.state_b),
         )
 
-    def test_audit_and_strategy_select_the_same_semantic_subset(self):
-        for phase in ("audit", "strategy"):
+    def test_document_phases_preserve_the_same_complete_sequence(self):
+        for phase in PROMPT_FACING_RETRIEVAL_PHASES:
             with self.subTest(phase=phase):
                 selection_a = _semantic_selection(self.state_a, phase)
                 selection_b = _semantic_selection(self.state_b, phase)
@@ -268,10 +283,7 @@ class TestCrossProjectRetrievalEquivalence(unittest.TestCase):
                 self.assertEqual(selection_a["projection_rows"], selection_b["projection_rows"])
                 self.assertEqual(selection_a["projection_digest"], selection_b["projection_digest"])
 
-                # max_items unchanged, and truncation actually applied.
-                self.assertEqual(selection_a["max_items"], EXPECTED_MAX_ITEMS)
-                self.assertEqual(selection_b["max_items"], EXPECTED_MAX_ITEMS)
-                self.assertEqual(len(selection_a["chunk_indices"]), EXPECTED_MAX_ITEMS)
+                self.assertEqual(selection_a["chunk_indices"], list(range(1, EXPECTED_ITEM_COUNT + 1)))
                 self.assertEqual(len(selection_a["view"].blocked_items), 0)
                 self.assertEqual(len(selection_b["view"].blocked_items), 0)
 
@@ -280,12 +292,10 @@ class TestCrossProjectRetrievalEquivalence(unittest.TestCase):
                 self.assertNotEqual(selection_a["source_ids"], selection_b["source_ids"])
                 self.assertNotEqual(selection_a["observed_at"], selection_b["observed_at"])
 
-                # Selected chunks are a strict, distinct subset of the document.
-                self.assertEqual(len(set(selection_a["chunk_indices"])), EXPECTED_MAX_ITEMS)
-                self.assertEqual(len(set(selection_a["checksums"])), EXPECTED_MAX_ITEMS)
+                self.assertEqual(len(set(selection_a["checksums"])), EXPECTED_ITEM_COUNT)
 
     def test_audit_and_strategy_agree_with_each_other(self):
-        """Both prompt-facing phases share one policy, so both keep one subset."""
+        """Audit and Strategy consume the same complete document."""
         audit = _semantic_selection(self.state_a, "audit")
         strategy = _semantic_selection(self.state_a, "strategy")
         self.assertEqual(audit["chunk_indices"], strategy["chunk_indices"])
@@ -404,10 +414,10 @@ class TestChecksumlessFallbackIdentity(unittest.TestCase):
         both projects carry the same relative recency structure over a
         project-specific base timestamp.
         """
-        state = _uploaded_state(project_id, uploaded_at=uploaded_at, random_material=random_material)
+        state = _table_state(project_id, uploaded_at=uploaded_at, random_material=random_material)
         count = len(state.knowledge_layer.items)
         for item in state.knowledge_layer.items:
-            chunk_index = int(item.structured_payload["chunk_index"])
+            chunk_index = int(_item_position(item))
             item.checksum_sha256 = ""
             item.observed_at = (observed_base + timedelta(hours=chunk_index % 3)).isoformat()
             item.captured_at = item.observed_at
@@ -549,7 +559,7 @@ class TestChecksumlessFallbackIdentity(unittest.TestCase):
                 self.assertNotEqual(selection_a["observed_at"], selection_b["observed_at"])
 
                 # The shared relative recency structure survives truncation:
-                # the two newest tiers are kept, the oldest tier is dropped.
+                # three newest and three next-newest items fill the six slots.
                 self.assertEqual(
                     self._recency_tiers(selection_a["chunk_indices"]),
                     [2, 2, 2, 1, 1, 1],
@@ -558,9 +568,7 @@ class TestChecksumlessFallbackIdentity(unittest.TestCase):
     # ── C. recency preserved ───────────────────────────────────────────────
 
     def test_recency_remains_primary_for_checksumless_items(self):
-        state = _uploaded_state(
-            PROJECT_A, uploaded_at=UPLOADED_AT_A, random_material=UPLOAD_MATERIAL_A
-        )
+        state = _table_state()
         for item in state.knowledge_layer.items:
             item.checksum_sha256 = ""
 
@@ -664,7 +672,7 @@ class TestRecencyOrdering(unittest.TestCase):
 class TestTruncationLimits(unittest.TestCase):
     """D. Phase max_items behaviour is unchanged."""
 
-    def test_prompt_facing_phase_limits_are_six(self):
+    def test_audit_and_strategy_non_document_limits_are_six(self):
         self.assertEqual(get_retrieval_policy("audit").prompt_exposure.max_items, EXPECTED_MAX_ITEMS)
         self.assertEqual(get_retrieval_policy("strategy").prompt_exposure.max_items, EXPECTED_MAX_ITEMS)
 
@@ -685,19 +693,25 @@ class TestTruncationLimits(unittest.TestCase):
         }
         self.assertEqual(actual, expected)
 
-    def test_eligible_list_is_truncated_to_max_items(self):
+    def test_max_items_limits_other_items_but_not_documents(self):
         state = _uploaded_state(
             PROJECT_A, uploaded_at=UPLOADED_AT_A, random_material=UPLOAD_MATERIAL_A
         )
         self.assertEqual(len(state.knowledge_layer.items), EXPECTED_ITEM_COUNT)
-        for phase in ("audit", "strategy"):
+        for phase in PROMPT_FACING_RETRIEVAL_PHASES:
             with self.subTest(phase=phase):
                 view = evaluate_phase_retrieval(state, phase, now=EVALUATED_AT)
-                self.assertEqual(len(view.eligible_items), EXPECTED_MAX_ITEMS)
+                self.assertEqual(len(view.eligible_items), EXPECTED_ITEM_COUNT)
+                self.assertEqual(view.document_coverage_errors, [])
                 self.assertEqual(len(view.blocked_items), 0)
+        state = _table_state()
+        for phase, limit in (("audit", 6), ("strategy", 6), ("report", 8)):
+            with self.subTest(phase=phase, category="uploaded_table"):
+                view = evaluate_phase_retrieval(state, phase, now=EVALUATED_AT)
+                self.assertEqual(len(view.eligible_items), limit)
 
-    def test_prompt_facing_phases_are_audit_and_strategy_only(self):
-        self.assertEqual(PROMPT_FACING_RETRIEVAL_PHASES, ("audit", "strategy"))
+    def test_prompt_facing_phases_include_report(self):
+        self.assertEqual(PROMPT_FACING_RETRIEVAL_PHASES, ("audit", "strategy", "report"))
 
 
 class TestEligibilityGatesUnchanged(unittest.TestCase):
@@ -775,7 +789,7 @@ class TestEligibilityGatesUnchanged(unittest.TestCase):
 class TestRetrievalSurfaceCompatibility(unittest.TestCase):
     """F. Public retrieval views and retrieval-impact behaviour stay compatible."""
 
-    def test_public_schemas_are_unchanged(self):
+    def test_public_schemas_include_coverage_errors(self):
         self.assertEqual(
             set(RetrievalEligibleItem.model_fields),
             {
@@ -809,7 +823,7 @@ class TestRetrievalSurfaceCompatibility(unittest.TestCase):
         )
         self.assertEqual(
             set(PhaseKnowledgeRetrievalView.model_fields),
-            {"project_id", "phase", "eligibility_source", "policy", "eligible_items", "blocked_items", "overview"},
+            {"project_id", "phase", "eligibility_source", "policy", "eligible_items", "blocked_items", "document_coverage_errors", "overview"},
         )
 
     def test_summary_and_impact_surfaces_still_work(self):
@@ -824,13 +838,13 @@ class TestRetrievalSurfaceCompatibility(unittest.TestCase):
         self.assertEqual(len(summary.phases), len(retrieval.PHASE_SEQUENCE))
         self.assertEqual(summary.total_items, EXPECTED_ITEM_COUNT)
         audit_summary = next(phase for phase in summary.phases if phase.phase == "audit")
-        self.assertEqual(audit_summary.eligible_count, EXPECTED_MAX_ITEMS)
+        self.assertEqual(audit_summary.eligible_count, EXPECTED_ITEM_COUNT)
         self.assertEqual(audit_summary.blocked_count, 0)
 
-        self.assertEqual(audit_impact.eligible_count, EXPECTED_MAX_ITEMS)
+        self.assertEqual(audit_impact.eligible_count, EXPECTED_ITEM_COUNT)
         self.assertFalse(audit_impact.retrieval_used)
         self.assertEqual(audit_impact.used_item_count, 0)
-        self.assertEqual([impact.phase for impact in prompt_facing], ["audit", "strategy"])
+        self.assertEqual([impact.phase for impact in prompt_facing], ["audit", "strategy", "report"])
 
     def test_view_serializes_without_leaking_an_ordering_key(self):
         state = _uploaded_state(
@@ -841,7 +855,7 @@ class TestRetrievalSurfaceCompatibility(unittest.TestCase):
         payload = view.model_dump(mode="json")
         serialized = json.dumps(payload)
 
-        self.assertEqual(len(payload["eligible_items"]), EXPECTED_MAX_ITEMS)
+        self.assertEqual(len(payload["eligible_items"]), EXPECTED_ITEM_COUNT)
         self.assertNotIn("ordering_key", serialized)
         self.assertNotIn("checksum", serialized)
         for record in payload["eligible_items"]:
@@ -876,7 +890,7 @@ class TestRetrievalApiCompatibility(unittest.IsolatedAsyncioTestCase):
 
         titles_a = [record.projection.title for record in view_a.eligible_items]
         titles_b = [record.projection.title for record in view_b.eligible_items]
-        self.assertEqual(len(titles_a), EXPECTED_MAX_ITEMS)
+        self.assertEqual(len(titles_a), EXPECTED_ITEM_COUNT)
         self.assertEqual(titles_a, titles_b)
         self.assertNotEqual(
             [record.item_id for record in view_a.eligible_items],

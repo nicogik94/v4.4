@@ -2623,9 +2623,9 @@ FMEA RPN 336 BF 12 DQ 65 H_norm 0.12 rho 0.45 [#24]
             "schema overlap score",
             "forecast accuracy check",
             "calibration check",
-            "No concrete source locators were available for this project",
         ):
             self.assertIn(expected, client_markdown)
+        self.assertNotIn("No concrete source locators were available for this project", client_markdown)
         self.assertIn("FMEA", operator_markdown)
         self.assertIn("RPN", operator_markdown)
         self.assertIn("structural BF estimate=12", operator_markdown)
@@ -3131,8 +3131,8 @@ Proceed if DQ >50.
         self.assertIn("Provenance boundary", markdown)
         self.assertIn("Evidence markers, citations, and source locators provide traceability", markdown)
         self.assertIn("They do not by themselves prove semantic support", markdown)
-        self.assertIn("| concrete_source_locator_count | 0 |", markdown)
-        self.assertIn("| concrete_source_locators_available | False |", markdown)
+        self.assertIn("| concrete_source_locator_count | 1 |", markdown)
+        self.assertIn("| concrete_source_locators_available | True |", markdown)
         self.assertIn("Uploaded knowledge chunks available; imported evidence records unavailable.", markdown)
         self.assertIn("metrics.md", markdown)
         self.assertNotIn("upload:file-1:metrics.md", markdown)

@@ -1756,8 +1756,16 @@ def _decision_memo_source_supported_labels(output_language: str) -> tuple[str, .
     return ("Source-supported claim", "Afirmación respaldada por fuente")
 
 
+SYSTEM_THRESHOLD_LABEL_EN = "System-proposed threshold, pending validation"
+SYSTEM_THRESHOLD_LABEL_ES = "Umbral propuesto por el sistema, pendiente de validación"
+
+
 def _decision_memo_proposed_threshold_labels(output_language: str) -> tuple[str, ...]:
-    return ("Proposed operator threshold", "Umbral propuesto por el operador")
+    # Historical reports can still contain operator-labelled proposals.
+    return (
+        SYSTEM_THRESHOLD_LABEL_EN, SYSTEM_THRESHOLD_LABEL_ES,
+        "Proposed operator threshold", "Umbral propuesto por el operador",
+    )
 
 
 def _decision_memo_heading_key(value: str) -> str:
@@ -2337,7 +2345,11 @@ def _decision_memo_unexempt_claim_clause(
 
 def _decision_memo_claim_clauses(line: str) -> list[str]:
     """Split a review line into independently-labelled claim clauses."""
-    parts = _DECISION_MEMO_CLAUSE_SPLIT.split(str(line or ""))
+    # Keep the comma inside the system label attached to its own clause.
+    text = str(line or "")
+    for label in (SYSTEM_THRESHOLD_LABEL_EN, SYSTEM_THRESHOLD_LABEL_ES):
+        text = re.sub(re.escape(label), label.replace(",", ""), text, flags=re.IGNORECASE)
+    parts = _DECISION_MEMO_CLAUSE_SPLIT.split(text)
     clauses = [part.strip() for part in parts if part and part.strip()]
     return clauses or [str(line or "")]
 
@@ -3738,8 +3750,8 @@ def _is_concrete_locator(value: Any) -> bool:
         return False
     if re.search(r"unavailable|unknown|none|missing|\.\.\.", text, re.I):
         return False
-    if re.fullmatch(r"chunk\s*=\s*[^;\s]+", text, re.I):
-        return False
+    if re.fullmatch(r"chunk\s*=\s*[1-9]\d*", text, re.I):
+        return True
     if re.match(r"(?i)^(upload:|source[_ -]?chunk|knowledge[_ -]?id)", text):
         return False
     return bool(re.search(r"(row=|page=|sheet=|fixture://|http://|https://)", text, re.I))

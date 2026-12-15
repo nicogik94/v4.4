@@ -501,6 +501,25 @@ class TestReportQualityHelpers(unittest.TestCase):
         self.assertTrue(findings)
         self.assertIn("6,4 meses", findings[0].excerpt)
 
+    def test_system_threshold_label_exempts_only_its_own_claim(self):
+        for language, label, threshold, claim in (
+            ("en", "System-proposed threshold, pending validation",
+             "payback is 12 months", "current payback is 8 months"),
+            ("es-MX", "Umbral propuesto por el sistema, pendiente de validación",
+             "el período de recuperación es de 12 meses", "el período de recuperación es de 8 meses"),
+        ):
+            with self.subTest(language=language):
+                line = f"{label}: {threshold}"
+                findings = []
+                report_quality._decision_memo_check_unsupported_numeric_claims(findings, line, set(), language)
+                report_quality._decision_memo_check_derived_financial_claims(findings, line, language)
+                self.assertEqual(findings, [])
+                report_quality._decision_memo_check_derived_financial_claims(
+                    findings, f"{line}, {claim}.", language
+                )
+                self.assertEqual(len(findings), 1)
+                self.assertIn(claim, findings[0].excerpt)
+
     def test_decision_memo_threshold_label_still_exempts_its_own_period(self):
         state = _english_decision_memo_state(
             _english_decision_memo_report(
@@ -1051,8 +1070,8 @@ class TestReportQualityHelpers(unittest.TestCase):
         self.assertEqual(accounting.citation_marker_count, 1)
         self.assertEqual(accounting.citation_markers_resolved_count, 1)
         self.assertTrue(accounting.citation_markers_resolved)
-        self.assertEqual(accounting.concrete_source_locator_count, 0)
-        self.assertFalse(accounting.concrete_source_locators_available)
+        self.assertEqual(accounting.concrete_source_locator_count, 1)
+        self.assertTrue(accounting.concrete_source_locators_available)
         self.assertEqual(accounting.uploaded_file_count, 1)
         self.assertEqual(accounting.parsed_file_count, 1)
         self.assertEqual(accounting.imported_evidence_count, 0)
