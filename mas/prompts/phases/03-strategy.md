@@ -30,7 +30,7 @@ Full outputs from phase_0, phase_1, phase_2.
 3. **Ranked strategies.** Each with: priority (CRITICAL / HIGH / MEDIUM / LOW), action, justification (why it works, not just what it is), evidence_chain (`H_X + FMEA_Y + audit_finding_Z → action`), expected impact, effort (Low/Med/High), timeline, risk_if_ignored, framework_source.
 4. **Implementation sequence.** The order in which the top actions should be executed, with dependencies.
    If explicit operator constraints allow only one focused initiative plus one small experiment, the implementation sequence must contain only that constrained action set.
-5. **Success metrics.** Quantitative, time-bounded, linked to the sealed hypothesis thresholds from Phase 1.
+5. **Success metrics.** Traceable to the operator or a specific source passage. Sealing a Phase 1 hypothesis does not validate its numeric thresholds. Distinguish scenarios, proposed measurements and approved decision gates. If a gate has no basis, specify what must be measured and who must agree the criterion; do not invent a cutoff.
 6. **Monitoring plan.** What MonitorAgent needs to watch for re-entry triggers.
 7. **Re-entry check.** Did any evidence surface that fires R1–R8? If so, flag it and halt.
 

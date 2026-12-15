@@ -29,7 +29,7 @@ from provider_telemetry import identity as telemetry_identity
 from provider_telemetry import posture as telemetry_posture
 from provider_telemetry import service as telemetry_service
 from provider_telemetry import transport as telemetry_transport
-from runtime.cache import InMemorySemanticCache, NoOpSemanticCache
+from runtime.cache import CacheShadowLog, InMemorySemanticCache, NoOpSemanticCache
 from runtime.provider_gateway import (
     DefaultProviderGateway,
     TRANSPORT_MALFORMED_RESPONSE,
@@ -271,11 +271,17 @@ def _get_semantic_cache():
     return _semantic_cache
 
 
+def _get_cache_shadow_log() -> CacheShadowLog | None:
+    path = RUNTIME_LAYER.cache_shadow_log_path
+    return CacheShadowLog(path) if path else None
+
+
 def _get_provider_gateway() -> DefaultProviderGateway:
     return DefaultProviderGateway(
         anthropic_executor=_call_anthropic,
         openai_executor=_call_openai,
         cache=_get_semantic_cache(),
+        shadow_log=_get_cache_shadow_log(),
         breaker=_breaker,
         provider_availability={
             Provider.ANTHROPIC.value: bool(ANTHROPIC_API_KEY),
@@ -671,8 +677,8 @@ async def call_llm(
         user_prompt=prompt,
         routing_context=routing_context,
         allow_cache=RUNTIME_LAYER.cache_enabled,
-        # Telemetry attribution only. Not part of the cache key and never read by
-        # routing (see build_cache_key / select_model_candidates).
+        # Telemetry attribution and the cache's scope: part of the cache key,
+        # never read by routing (see build_cache_key / select_model_candidates).
         project_id=project_id,
     )
     gateway = _get_provider_gateway()

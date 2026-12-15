@@ -1052,6 +1052,8 @@ class ProjectState(BaseModel):
     # Exact governed input projections consumed by prompt-facing phases. These
     # are authority references/fingerprints, never copied evidence content.
     analysis_input_attestations: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # Candidate-specific source checks; never equivalent to human approval.
+    source_fidelity_reviews: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
     # Input
     brief: str = ""

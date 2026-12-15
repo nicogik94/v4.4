@@ -3536,8 +3536,8 @@ def _is_concrete_locator(value: Any) -> bool:
         return False
     if re.search(r"unavailable|unknown|none|missing|\.\.\.", text, re.I):
         return False
-    if re.fullmatch(r"chunk\s*=\s*[^;\s]+", text, re.I):
-        return False
+    if re.fullmatch(r"chunk\s*=\s*[1-9]\d*", text, re.I):
+        return True
     if re.match(r"(?i)^(upload:|source[_ -]?chunk|knowledge[_ -]?id)", text):
         return False
     return bool(re.search(r"(row=|page=|sheet=|fixture://|http://|https://)", text, re.I))
