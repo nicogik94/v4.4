@@ -67,6 +67,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -507,6 +508,24 @@ def compare_deterministic(original: dict, rescored: ev.CaseResult) -> dict:
     }
 
 
+def output_sha256(item: Item) -> str:
+    """Bind a judgment to the entire saved output, including text beyond the judge window."""
+    return hashlib.sha256(json.dumps(item.output, separators=(",", ":")).encode()).hexdigest()
+
+
+def judge_minimum() -> Optional[int]:
+    """Observe the bar used by pass_fail without duplicating its threshold here."""
+    probe = ev.CaseResult(
+        case_id="probe", domain_match=True, hypothesis_count_ok=True,
+        frameworks_covered=1.0, must_mention_hits=1.0, data_labeling_correct=True,
+    )
+    for score in range(101):
+        probe.judge_overall = score
+        if ev.pass_fail(probe):
+            return score
+    return None
+
+
 async def rejudge_item(item: Item, design: str = DESIGN_A) -> dict:
     case_id = item.case["id"]
     result = ev.score_deterministic(item.case, item.output)
@@ -538,6 +557,7 @@ async def rejudge_item(item: Item, design: str = DESIGN_A) -> dict:
             "passed": item.original.get("passed"),
         },
         "prompt_sha256": prompt_sha256(prompt_for(item, design)),
+        "output_sha256": output_sha256(item),
         "deterministic_differences": compare_deterministic(item.original, result),
         "usd": actual_usd(judged.verdicts),
         # Gate A's CaseResult has no judge_verdicts field: the record is kept beside it.
@@ -890,6 +910,12 @@ async def main(argv: Optional[list[str]] = None) -> int:
         "usd_unpriced_cases": [row["case_id"] for row in rows if row["usd"] is None],
         "cases": rows,
     }
+    if args.design == DESIGN_A:
+        summary.update(
+            run_id=str(uuid4()),
+            system_prompt_sha256=prompt_sha256(ev.JUDGE_SYSTEM_PROMPT),
+            judge_minimum=judge_minimum(),
+        )
     write_results(out_dir, summary, rows, args.design)
     print("\n" + table(rows))
     spent = summary["usd_actual"]

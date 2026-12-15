@@ -240,12 +240,15 @@ quoted rather than the output:
   Theory (#15), FMEA ..." for "Prospect Theory (#15: avoid compounding losses),
   FMEA ...") leave the passage unverified.
 
-**Criterion for promoting it to a gate**, to be decided by the owner on new
-outputs (a new Gate A run, not the outputs it was tuned on): two runs with the
-identical prompt agree on pass/fail in every case, and no failing case fails
-only because of how the judge quoted (a parse error from its own JSON, or a
-passage that exists in the output literally or with minimal changes). Until
-then its weights, caps and the 65 bar are not set for it.
+**Promotion criterion.** Two independent runs with identical prompts must agree
+on pass/fail in every case and have zero failures caused solely by quotation
+format. The [measurement protocol](REJUDGE_PROTOCOL.md) fixes the parameters
+for this comparison on the held-out saved outputs of PR #145. Gate A stays
+unchanged. Compare locally from `mas/` with no provider call.
+
+```sh
+python -m evals.compare_rejudges --report REPORT RUN1 RUN2
+```
 
 ### Classify holdout cases (`classify_holdout_cases.jsonl`)
 
