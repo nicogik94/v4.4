@@ -15,6 +15,8 @@ whose length differs is refused.
 By default it calls no provider: it builds every judge prompt locally, prints
 the estimated cost and exits. Calling the judge requires --spend and --max-usd,
 and is refused when the worst case exceeds --max-usd.
+For the promotion protocol, --promotion-run 1 or 2 limits each case to one
+attempt and each run to USD 1. See REJUDGE_PROTOCOL.md before spending.
 
 Two judges can be run on the same outputs (--design):
 
@@ -50,7 +52,7 @@ into the report directory: summary.json with, per case, the original score and
 verdict, the new judge record (raw response, verified verdicts, Q, C, caps) and
 the recomputed deterministic checks; and table.md, one row per case.
 
-The worst case is a ceiling on what the code can bill, not a forecast: every
+The standard worst case uses estimated input and includes every
 request the judge call may send (every model the gateway may fall back to,
 every gateway retry and every retry the provider SDK makes on its own), each
 answered at that model's max_tokens and priced at that model.
@@ -65,6 +67,8 @@ import json
 import math
 import sys
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from functools import partial
 from pathlib import Path
 from typing import Optional
 from uuid import uuid4
@@ -74,7 +78,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import llm_client  # noqa: E402
 from config import ModelConfig, Provider, RUNTIME_LAYER  # noqa: E402
 from evals import judge_verdicts  # noqa: E402
-from evals import provenance  # noqa: E402
+from evals import provenance, rejudge_budget, release_gates  # noqa: E402
 from evals import run_evals as ev  # noqa: E402
 # Prices and retry counts are taken from the classify-only check so the two
 # estimates cannot drift apart.
@@ -264,7 +268,7 @@ def gateway_candidates(design: str = DESIGN_A) -> tuple[list, list]:
     return [c for c in candidates if called(c)], [c for c in candidates if not called(c)]
 
 
-def estimate_cost(items: list[Item], design: str = DESIGN_A) -> dict:
+def estimate_cost(items: list[Item], design: str = DESIGN_A, *, promotion: bool = False) -> dict:
     per_case = [
         {
             "case_id": item.case["id"],
@@ -276,15 +280,21 @@ def estimate_cost(items: list[Item], design: str = DESIGN_A) -> dict:
     ]
     total_in = sum(row["input_tokens"] for row in per_case)
     total_out = sum(row["typical_output_tokens"] for row in per_case)
-    tried, skipped = gateway_candidates(design)
+    if promotion:
+        tried, skipped = [judge_config_for(design)], []
+        tries, sdk_requests = 1, {Provider.ANTHROPIC: 1}
+    else:
+        tried, skipped = gateway_candidates(design)
+        tries, sdk_requests = GATEWAY_TRIES_PER_CANDIDATE, SDK_REQUESTS_PER_TRY
+    precision = 6 if promotion else 4
     unpriced = [
-        _label(c) for c in tried if c.model not in PRICING_USD_PER_MTOK or c.provider not in SDK_REQUESTS_PER_TRY
+        _label(c) for c in tried if c.model not in PRICING_USD_PER_MTOK or c.provider not in sdk_requests
     ]
     per_model = []
     for config in tried:
         if _label(config) in unpriced:
             continue
-        requests = JUDGE_CALLS_PER_CASE * GATEWAY_TRIES_PER_CANDIDATE * SDK_REQUESTS_PER_TRY[config.provider]
+        requests = JUDGE_CALLS_PER_CASE * tries * sdk_requests[config.provider]
         input_tokens = total_in * requests
         output_tokens = config.max_tokens * requests * len(items)
         per_model.append(
@@ -294,7 +304,7 @@ def estimate_cost(items: list[Item], design: str = DESIGN_A) -> dict:
                 "max_tokens": config.max_tokens,
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
-                "usd": round(usd(input_tokens, output_tokens, config.model), 4),
+                "usd": round(usd(input_tokens, output_tokens, config.model), precision),
             }
         )
     return {
@@ -311,9 +321,9 @@ def estimate_cost(items: list[Item], design: str = DESIGN_A) -> dict:
             "usd": round(usd(total_in, total_out, ev.JUDGE_MODEL), 4),
         },
         "worst_case": {
-            "usd": None if unpriced else round(sum(row["usd"] for row in per_model), 4),
-            "gateway_tries_per_model": GATEWAY_TRIES_PER_CANDIDATE,
-            "sdk_requests_per_try": {p.value: n for p, n in SDK_REQUESTS_PER_TRY.items()},
+            "usd": None if unpriced else round(sum(row["usd"] for row in per_model), precision),
+            "gateway_tries_per_model": tries,
+            "sdk_requests_per_try": {p.value: n for p, n in sdk_requests.items()},
             "per_model": per_model,
             "unpriced_models": unpriced,
             "skipped_models": [_label(c) for c in skipped],
@@ -339,7 +349,7 @@ def print_estimate(estimate: dict, *, report_dir: Path, notes: list[str]) -> Non
     else:
         sdk = ", ".join(f"{n} {p}" for p, n in worst["sdk_requests_per_try"].items())
         print(
-            f"  worst case:   ${worst['usd']:.2f}, the most the code can bill: per case "
+            f"  worst case:   ${worst['usd']:.6f} with estimated input. Per case "
             f"{len(worst['per_model'])} models x {worst['gateway_tries_per_model']} gateway tries x "
             f"SDK requests per try ({sdk}), every response at that model's max_tokens"
         )
@@ -390,7 +400,7 @@ def check_validity(judge_record: dict) -> tuple[bool, str]:
     return True, ""
 
 
-async def _call_judge(case: dict, output: dict, recorder, prompt: str, config: ModelConfig):
+async def _call_judge(case: dict, output: dict, recorder, prompt: str, config: ModelConfig, *, invoke=None):
     """One judge call, made and recorded the way run_evals.judge_case() makes it."""
     serialized_output = json.dumps(ev._compact_output_for_judge(output), default=str)
     judge_input = serialized_output[: ev.JUDGE_INPUT_MAX_CHARS]
@@ -403,7 +413,8 @@ async def _call_judge(case: dict, output: dict, recorder, prompt: str, config: M
             expected_phases=("eval_judge",),
             **ev._provenance_session_kwargs(recorder),
         ):
-            resp = await ev.call_llm(
+            call = invoke or ev.call_llm
+            resp = await call(
                 "eval_judge",
                 ev.JUDGE_SYSTEM_PROMPT,
                 prompt,
@@ -420,9 +431,11 @@ async def _call_judge(case: dict, output: dict, recorder, prompt: str, config: M
     return resp
 
 
-async def judge_case_a(case: dict, output: dict, recorder, built: judge_verdicts.JudgePrompt) -> judge_verdicts.JudgeOutcome:
+async def judge_case_a(case: dict, output: dict, recorder, built: judge_verdicts.JudgePrompt,
+                       *, promotion: bool = False) -> judge_verdicts.JudgeOutcome:
     """The per-requirement judge: its own prompt, cap and score."""
-    resp = await _call_judge(case, output, recorder, built.prompt, judge_config_for(DESIGN_A))
+    call = partial(_call_judge, invoke=rejudge_budget.call_once) if promotion else _call_judge
+    resp = await call(case, output, recorder, built.prompt, judge_config_for(DESIGN_A))
     return judge_verdicts.score_judge_response(case, output, built, resp, max_tokens=JUDGE_MAX_TOKENS)
 
 
@@ -526,7 +539,7 @@ def judge_minimum() -> Optional[int]:
     return None
 
 
-async def rejudge_item(item: Item, design: str = DESIGN_A) -> dict:
+async def rejudge_item(item: Item, design: str = DESIGN_A, *, promotion: bool = False) -> dict:
     case_id = item.case["id"]
     result = ev.score_deterministic(item.case, item.output)
     result.judge_window = ev.build_judge_window(item.output)
@@ -534,7 +547,7 @@ async def rejudge_item(item: Item, design: str = DESIGN_A) -> dict:
     if design == DESIGN_CURRENT:
         judged = await judge_case_current(item.case, item.output, recorder, item.current_prompt())
     else:
-        judged = await judge_case_a(item.case, item.output, recorder, item.built)
+        judged = await judge_case_a(item.case, item.output, recorder, item.built, promotion=promotion)
     judge_record = getattr(recorder, "judge_record", {}) or {}
     valid, invalid_reason = check_validity(judge_record)
     outcome = outcome_of(judged.verdicts, valid)
@@ -811,6 +824,36 @@ def check_out_dir(out_dir: Path, report_dir: Path) -> None:
 # ═══════════ CLI ═══════════
 
 
+def promotion_fingerprint(items) -> str:
+    inputs = sorted((i.case["id"], output_sha256(i), prompt_sha256(i.built.prompt)) for i in items)
+    return prompt_sha256(json.dumps([ev.JUDGE_SYSTEM_PROMPT, judge_verdicts.formula(), inputs]))
+
+
+def promotion_budget(args, report_dir: Path, items: list[Item], notes: list[str]) -> rejudge_budget.Budget:
+    if args.design != DESIGN_A or args.cases is not None or args.rescore or not args.out:
+        raise ValueError("--promotion-run requires --out PAIR, design a and all cases without --rescore")
+    source = json.loads((report_dir / "summary.json").read_bytes())
+    ids = sorted(item.case["id"] for item in items)
+    if (source.get("provider_gate") != release_gates.GATE_A or source.get("aggregation_errors") != []
+            or notes or ids != list(rejudge_budget.CASE_IDS)):
+        raise ValueError("expected a complete Gate A report with G01 through G12 exactly once")
+    if (ev.JUDGE_MODEL != rejudge_budget.MODEL or JUDGE_MAX_TOKENS != rejudge_budget.MAX_TOKENS
+            or JUDGE_CALLS_PER_CASE != 1):
+        raise ValueError("unexpected promotion judge configuration")
+    rejudge_budget.check_pricing(PRICING_USD_PER_MTOK)
+    limit = args.max_usd if args.max_usd is not None else rejudge_budget.RUN_USD
+    if limit > rejudge_budget.RUN_USD:
+        raise ValueError("promotion runs have a maximum of USD 1 each")
+    return rejudge_budget.Budget(args.promotion_run, int(limit * 1_000_000), promotion_fingerprint(items))
+
+
+def _usd_limit(text: str) -> Decimal:
+    try:
+        return Decimal(text)
+    except InvalidOperation as exc:
+        raise argparse.ArgumentTypeError("invalid dollar amount") from exc
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Rejudge saved Gate A outputs (estimate only by default)")
     parser.add_argument("--report", required=True, help="Report directory with summary.json and cases/*.json")
@@ -818,7 +861,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", help=f"Results directory (default: {DEFAULT_OUT_ROOT}/<UTC time>)")
     parser.add_argument("--design", choices=DESIGNS, default=DESIGN_A, help="Judge to run (default: a)")
     parser.add_argument("--spend", action="store_true", help="Call the judge (billable)")
-    parser.add_argument("--max-usd", type=float, help="Required with --spend: refuse if the worst case exceeds it")
+    parser.add_argument("--max-usd", type=_usd_limit, help="Required with --spend: refuse if the worst case exceeds it")
+    parser.add_argument("--promotion-run", type=int, choices=(1, 2),
+                        help="One attempt per case, up to USD 1. Use the same --out PAIR for both runs.")
     parser.add_argument(
         "--rescore",
         nargs="+",
@@ -833,10 +878,17 @@ async def main(argv: Optional[list[str]] = None) -> int:
     report_dir = Path(args.report)
     out_dir = Path(args.out) if args.out else default_out_dir()
     subset = {part.strip() for part in args.cases.split(",") if part.strip()} if args.cases else None
+    budget = None
     try:
+        if args.max_usd is not None and (not args.max_usd.is_finite() or args.max_usd <= 0):
+            raise ValueError("--max-usd must be finite and positive")
         check_out_dir(out_dir, report_dir)
         items, notes = load_items(report_dir, subset)
-    except RefusedError as exc:
+        if args.promotion_run:
+            budget = promotion_budget(args, report_dir, items, notes)
+            out_dir = out_dir / f"run-{budget.run}"
+            check_out_dir(out_dir, report_dir)
+    except (RefusedError, OSError, ValueError) as exc:
         print(f"REFUSED: {exc}. No provider was called.")
         return 2
     if not items:
@@ -853,8 +905,11 @@ async def main(argv: Optional[list[str]] = None) -> int:
                 print(f"REFUSED: {exc}. No provider was called.")
                 return 2
         return run_rescore(args, items, notes, report_dir, out_dir)
-    estimate = estimate_cost(items, args.design)
+    estimate = estimate_cost(items, args.design, promotion=bool(budget))
     print_estimate(estimate, report_dir=report_dir, notes=notes)
+    if budget:
+        print(f"  promotion:    run {budget.run} of 2, limit ${budget.limit_microusd / 1_000_000:.6f}, "
+              "no retries or fallback. A request that does not fit stops the run.")
 
     if not args.spend:
         print("\nDry run: no provider was called. Add --spend --max-usd N to run it.")
@@ -866,8 +921,8 @@ async def main(argv: Optional[list[str]] = None) -> int:
     if worst is None:
         print("\nREFUSED: the worst case cannot be priced. No provider was called.")
         return 2
-    if worst > args.max_usd:
-        print(f"\nREFUSED: worst-case estimate ${worst:.2f} exceeds --max-usd ${args.max_usd:.2f}. No provider was called.")
+    if Decimal(str(worst)) > args.max_usd:
+        print(f"\nREFUSED: worst-case estimate ${worst:.6f} exceeds --max-usd ${args.max_usd:.6f}. No provider was called.")
         return 2
     problems = preflight_problems()
     if problems:
@@ -875,11 +930,23 @@ async def main(argv: Optional[list[str]] = None) -> int:
             print(f"REFUSED: {problem}. No provider was called.")
         return 2
 
+    if budget:
+        try:
+            budget.claim(out_dir)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"REFUSED: cannot start promotion run {budget.run}: {exc}. No provider was called.")
+            return 2
     rows = []
     for item in items:
+        if budget and not budget.reserve(rejudge_budget.reservation(ev.JUDGE_SYSTEM_PROMPT, item.built.prompt)):
+            break
         print(f"  [{item.case['id']}] judging...")
-        row = await rejudge_item(item, args.design)
+        row = await rejudge_item(item, args.design, promotion=bool(budget))
         rows.append(row)
+        if budget:
+            budget.settle(row)
+            if budget.stopped:
+                break
         verdicts = row["rejudge"]["judge_verdicts"]
         if row["outcome"] == OUTCOME_INVALID_MODEL:
             print(f"     INVALID (not scored): {row['invalid_reason']}")
@@ -916,12 +983,19 @@ async def main(argv: Optional[list[str]] = None) -> int:
             system_prompt_sha256=prompt_sha256(ev.JUDGE_SYSTEM_PROMPT),
             judge_minimum=judge_minimum(),
         )
+    if budget:
+        summary["budget"] = budget.summary()
+        if budget.stopped:
+            summary["notes"].append(budget.stopped)
     write_results(out_dir, summary, rows, args.design)
     print("\n" + table(rows))
     spent = summary["usd_actual"]
     print(f"\nActual cost: {'unknown' if spent is None else f'${spent:.2f}'}")
     extra = " and met_by_judge.md" if args.design == DESIGN_A else ""
     print(f"Written to {out_dir}/summary.json, table.md{extra}")
+    if budget and budget.stopped:
+        print(f"STOPPED: {budget.stopped}. Incomplete evidence. Do not retry.")
+        return 2
     return 0
 
 

@@ -426,7 +426,17 @@ async def _call_anthropic(
     temperature: float, thinking_budget: int = 0
 ) -> LLMResponse:
     """Call Claude API with prompt caching on system prompt."""
-    client = _get_anthropic()
+    return await _call_anthropic_with_client(
+        _get_anthropic(), model, system, prompt, max_tokens, temperature, thinking_budget,
+        cache_system=True,
+    )
+
+
+async def _call_anthropic_with_client(
+    client, model: str, system: str, prompt: str, max_tokens: int,
+    temperature: float, thinking_budget: int, *, cache_system: bool
+) -> LLMResponse:
+    """Share response handling and provider observation with isolated eval clients."""
     start = time.time()
     # `start` is untouched: latency_ms keeps its exact previous derivation. The
     # authoritative request/response instants now come from the instrumented
@@ -452,9 +462,11 @@ async def _call_anthropic(
             "model": model,
             "max_tokens": max_tokens,
             "temperature": effective_temperature,
-            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            "system": [{"type": "text", "text": system}],
             "messages": [{"role": "user", "content": prompt}],
         }
+        if cache_system:
+            kwargs["system"][0]["cache_control"] = {"type": "ephemeral"}
         if effective_thinking_budget > 0:
             kwargs["thinking"] = {"type": "enabled", "budget_tokens": effective_thinking_budget}
 
@@ -483,6 +495,11 @@ async def _call_anthropic(
         in_tok = getattr(usage, "input_tokens", 0)
         out_tok = getattr(usage, "output_tokens", 0)
         cache_tok = getattr(usage, "cache_read_input_tokens", 0)
+        if not cache_system:
+            if cache_tok or getattr(usage, "cache_creation_input_tokens", 0):
+                raise ValueError("unexpected cache usage on uncached request")
+            # The SDK may return null for an unused cache.
+            cache_tok = 0
         stop_reason = normalize_stop_reason(getattr(response, "stop_reason", None))
         # A reply made only of thinking blocks, or of no blocks at all, reaches
         # here as text="". That is not an analytical result, so it must not
