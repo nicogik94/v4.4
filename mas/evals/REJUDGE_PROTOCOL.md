@@ -27,16 +27,54 @@ Preserve two independent original run directories. A rescore only reuses evidenc
 
 **Spending requires separate owner authorization for each run** after showing
 the diff and cost estimate. Budget for both runs combined is USD 2.00.
-The typical estimate is about USD 0.76 per run. The existing worst-case check
-can require roughly USD 15 per run with retries. The comparison reports actual
-recorded spend after the fact. It cannot enforce a prospective cap. Do not
-raise the ceiling to bypass the budget. Resolve that discrepancy with the owner
-before spending. No new Gate A run, injected cases or paid tie-breaks.
+Use the same private directory outside the checkout for both runs. The
+promotion mode allocates up to USD 1.00 per run. Unused funds stay unused.
+A new directory starts a separate pair. Never move, clear or recreate the
+directory to repeat a run. No new Gate A run, injected cases or paid tie-breaks.
+
+### Check the cost before each run
+
+From `mas/`, these commands make no provider calls and create no files.
+
+```sh
+python -m evals.rejudge --report REPORT --out PAIR --promotion-run 1 --max-usd 1
+python -m evals.rejudge --report REPORT --out PAIR --promotion-run 2 --max-usd 1
+```
+
+For PR #145, Gate A artifact `16712710653` from run `49198211863` gives an
+estimated USD 0.76 per run and USD 0.999921 with maximum output and estimated
+input. The default retry policy would give USD 14.16. Keep the USD 1 limit
+even if a future estimate exceeds it.
+
+Only after separate authorization for the selected run, append `--spend` to
+**that command alone**. The program claims `PAIR/run-1` or `PAIR/run-2` before
+the first call. An existing slot blocks repetition, including after a crash.
+Run 2 checks the first run's completion, input fingerprint and recorded spend.
+Keep both directories and any partial evidence private.
+
+- Only the 12 original design A cases are eligible. Each has at most one
+  Anthropic request, with no gateway or SDK retries, redirection, fallback,
+  response cache or prompt cache. Gate A retains its normal settings.
+- The initial check prices the full set at maximum output and the existing
+  input estimate of three characters per token. Before each request the
+  program separately reserves one input token per UTF-8 byte plus 4,096 for
+  framing and all 2,000 output tokens. It checks observed usage against the
+  [Sonnet 4.6 rates](https://platform.claude.com/docs/en/about-claude/pricing)
+  of USD 3 and USD 15 per million input and output tokens, respectively.
+  Only reconciled usage releases the rest of the reservation.
+- Exit 2 means stop. An error, unknown cost or insufficient balance prevents
+  further calls. Check the summary and reconcile any uncertain spend against
+  the provider account before deciding how to proceed. A crash may leave
+  only the claimed directory. Never count missing usage as a free request.
+- This local limit assumes those rates and text tokenization within the
+  reservation. It cannot enforce the provider's invoice, other processes'
+  spending or runs started in a different directory.
 
 ## Compare locally
 
 From `mas/`, run the following against the original report and the two saved
-rejudges. The command reads files and writes JSON to stdout. No API key is needed.
+rejudges in order (`PAIR/run-1`, then `PAIR/run-2`). The command reads files
+and writes JSON to stdout. No API key is needed.
 
 ```sh
 python -m evals.compare_rejudges --report REPORT RUN1 RUN2

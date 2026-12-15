@@ -15,15 +15,15 @@ from decimal import Decimal
 from pathlib import Path
 
 from evals import judge_verdicts as jv
-from evals import rejudge, release_gates
+from evals import rejudge, rejudge_budget, release_gates
 from evals import run_evals as ev
 
 PROTOCOL = "rejudge_promotion.v1"
-CASE_IDS = tuple(f"G{i:02}" for i in range(1, 13))
-MODEL = "claude-sonnet-4-6"
-MAX_TOKENS = 2000
+CASE_IDS = rejudge_budget.CASE_IDS
+MODEL = rejudge_budget.MODEL
+MAX_TOKENS = rejudge_budget.MAX_TOKENS
 MINIMUM = 65
-BUDGET = Decimal("2.00")
+BUDGET = rejudge_budget.PAIR_USD
 
 
 @dataclass
@@ -32,6 +32,7 @@ class Run:
     summary_sha256: str
     results: dict[str, str]
     cost: Decimal
+    budget: dict | None
 
 
 def _unique_fields(pairs):
@@ -127,10 +128,12 @@ def _check_case(item, row):
     return "needs_review"
 
 
-def _read_run(directory, items) -> Run:
+def _read_run(directory, items, number) -> Run:
     raw = (directory / "summary.json").read_bytes()
     summary = json.loads(raw, object_pairs_hook=_unique_fields)
     _check_config(summary)
+    if "budget" in summary:
+        rejudge_budget.check_completed(summary, number, rejudge.promotion_fingerprint(items.values()))
     rows = _index(summary["cases"])
     classifications = {}
     total = Decimal(0)
@@ -147,7 +150,7 @@ def _read_run(directory, items) -> Run:
             raise ValueError(f"{directory} {case_id}: {exc}") from exc
     _require(summary["usd_actual"] == round(sum(row["usd"] for row in rows.values()), 4),
              "inconsistent run total")
-    return Run(summary["run_id"], hashlib.sha256(raw).hexdigest(), classifications, total)
+    return Run(summary["run_id"], hashlib.sha256(raw).hexdigest(), classifications, total, summary.get("budget"))
 
 
 def _apply_reviews(reviews, hashes, results):
@@ -170,7 +173,10 @@ def compare(report: Path, first: Path, second: Path, reviews=None) -> dict:
     loaded, notes = rejudge.load_items(report)
     _require(not notes and len(loaded) == len(CASE_IDS), f"incomplete source report: {notes}")
     items = {item.case["id"]: item for item in loaded}
-    runs = [_read_run(directory, items) for directory in (first, second)]
+    runs = [_read_run(directory, items, n) for n, directory in enumerate((first, second), 1)]
+    if any(run.budget is not None for run in runs):
+        _require(all(run.budget is not None for run in runs)
+                 and runs[1].budget["previous_run_id"] == runs[0].run_id, "different promotion pairs")
     ids = [run.run_id for run in runs]
     hashes = [run.summary_sha256 for run in runs]
     total = sum(run.cost for run in runs)

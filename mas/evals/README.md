@@ -171,8 +171,13 @@ python -m evals.rejudge --report path/to/report \
     --rescore evals/out/rejudge/RUN1                                 # offline, free
 ```
 
-By default it calls no provider: it prints the typical and worst-case cost and
-exits. `--spend` requires `--max-usd` and is refused when the worst case (every
+For the [two-run promotion measurement](REJUDGE_PROTOCOL.md), use
+`--promotion-run 1` or `--promotion-run 2` with the same `--out PAIR` and
+`--max-usd 1`. Each run requires its own authorization. The promotion mode
+reserves funds before each request and stops on uncertain usage or a shortfall.
+
+By default it prints an estimate without calling a provider.
+Outside promotion mode, `--spend` requires `--max-usd` and is refused when the worst case (every
 gateway candidate, gateway retry and SDK retry, each at that model's
 `max_tokens`) exceeds it. A case whose provider-observed model
 (`effective_model`) is not `JUDGE_MODEL`, or whose call used a fallback, is
