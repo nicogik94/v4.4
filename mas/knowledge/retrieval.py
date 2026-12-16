@@ -292,8 +292,6 @@ def evaluate_phase_retrieval(
                 blocked_reasons.append("invalid_document_chunk")
             else:
                 document_indices.setdefault(item.source_id, []).append(index)
-            if source.sensitivity.lower() not in policy.allowed_sensitivities and "sensitivity_disallowed" not in blocked_reasons:
-                blocked_reasons.append("sensitivity_disallowed")
         projection = None
         if not blocked_reasons and source is not None:
             projection = project_knowledge_item(
@@ -337,8 +335,9 @@ def evaluate_phase_retrieval(
                 coverage_errors.append(f"{source.name}: document text was clipped or excluded by the prompt policy.")
             if payload.get("extraction_version") != "complete-document-v1":
                 coverage_errors.append(
-                    f"{source.name}: re-upload this document with the complete document reader "
-                    "before running analysis; the earlier extraction may omit tables or the document tail."
+                    f"{source.name}: the earlier extraction may omit tables or the document tail. "
+                    f"Disable the old source ({source.source_id}) and re-upload the original document "
+                    "before running analysis."
                 )
             document_order[item.item_id] = (
                 source.name.casefold(), source.last_checksum_sha256,
@@ -372,7 +371,11 @@ def evaluate_phase_retrieval(
             indices = document_indices.get(manifest.source_id, [])
             expected = manifest.parse_summary.chunk_count
             if not indices or len(indices) != expected or sorted(indices) != list(range(1, expected + 1)):
-                coverage_errors.append("Document chunks are missing or duplicated. Re-upload the document.")
+                coverage_errors.append(
+                    f"{manifest.filename}: document chunks are missing or duplicated. "
+                    f"Disable the old source ({manifest.source_id}) and re-upload the original document "
+                    "before running analysis."
+                )
 
     ranked_eligible.sort(key=lambda entry: entry[0], reverse=True)
     eligible = [record for _, record in ranked_eligible]
@@ -422,7 +425,7 @@ def build_phase_retrieval_impact(
 ) -> RetrievalPhaseImpactSummary:
     normalized_phase = (phase or "").strip().lower()
     view = evaluate_phase_retrieval(state, normalized_phase, now=now)
-    used_items = _used_items_for_phase(state, normalized_phase)
+    used_items = used_items_for_phase(state, normalized_phase)
     blocked_summary = _blocked_reason_summary(view.blocked_items)
     overview = (
         f"{normalized_phase.title()} retrieval {'used' if used_items else 'not used'}; "
@@ -477,7 +480,8 @@ def _blocked_reasons(
     item_status = _status_value(item.freshness_status)
     if item_status not in policy.freshness_required:
         reasons.append(f"freshness_{item_status}")
-    if (item.sensitivity or "").lower() not in {value.lower() for value in policy.allowed_sensitivities}:
+    allowed_sensitivities = {value.lower() for value in policy.allowed_sensitivities}
+    if any((entry.sensitivity or "").lower() not in allowed_sensitivities for entry in (source, item)):
         reasons.append("sensitivity_disallowed")
     if _trust_rank(item.trust_tier) < _trust_rank(policy.min_trust_tier):
         reasons.append("trust_tier_below_minimum")
@@ -547,14 +551,22 @@ def _status_value(value) -> str:
     return value.value if hasattr(value, "value") else str(value)
 
 
-def _used_items_for_phase(state: ProjectState, phase: str) -> list[RetrievalUsedItemSummary]:
+def used_items_for_phase(state: ProjectState, phase: str) -> list[RetrievalUsedItemSummary]:
+    """Return actual phase usage, including legacy runs without attestations."""
     normalized_phase = (phase or "").strip().lower()
+    # An empty rerun emits no usage event. An older event would overstate its inputs.
+    knowledge = state.analysis_input_attestations.get(normalized_phase, {}).get("knowledge") or {}
+    if knowledge.get("status") in {"empty", "unavailable"}:
+        return []
     for event in reversed(state.policy_audit_log or []):
-        if str(event.get("event_type") or "") != "knowledge_retrieval_used":
+        event_type = event.get("event_type")
+        if event_type not in {"knowledge_retrieval_used", "knowledge_retrieval_blocked"}:
             continue
         details = event.get("details", {}) or {}
         if str(details.get("phase") or event.get("phase") or "").strip().lower() != normalized_phase:
             continue
+        if event_type == "knowledge_retrieval_blocked":
+            return []
         items = details.get("used_items", []) or []
         used: list[RetrievalUsedItemSummary] = []
         for item in items:

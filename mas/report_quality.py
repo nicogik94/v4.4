@@ -941,8 +941,14 @@ def evidence_maturity_projection(
             **_evidence_accounting_kwargs(accounting),
         )
 
-    if not context.sparse_evidence and has_locators and (
-        imported_evidence_count > 0 or imported_signal_count > 0
+    # Navigable passages are useful even in an unvalidated document. Neither
+    # their presence nor an unrelated imported signal proves a cited fact.
+    if (
+        not context.sparse_evidence
+        and has_locators
+        and (imported_evidence_count or imported_signal_count)
+        and accounting.citation_markers_resolved
+        and _has_eligible_cited_import(state)
     ):
         return EvidenceMaturityProjection(
             maturity="Validated",
@@ -965,6 +971,50 @@ def evidence_maturity_projection(
         has_concrete_locators=has_locators,
         **_evidence_accounting_kwargs(accounting),
     )
+
+
+def _has_eligible_cited_import(state: Any) -> bool:
+    """Require exact, currently allowed citations and a linked imported record."""
+    from cdp.citation_resolvability import build_defense_pass_result
+    from knowledge.citations import projected_citation
+    from knowledge.retrieval import evaluate_phase_retrieval
+
+    if not getattr(state, "knowledge_layer", None):
+        return False
+    resolutions = build_defense_pass_result(state).resolutions
+    if not resolutions or any(r.status != "resolved_exact" for r in resolutions):
+        return False
+    view = evaluate_phase_retrieval(state.model_copy(deep=True), "report")
+    if view.document_coverage_errors:
+        return False
+    allowed = {(r.source_id, r.item_id): r for r in view.eligible_items}
+    cited = {(r.evidence_id, r.locator) for r in resolutions}
+    imports = [*state.imported_evidence, *state.imported_signals]
+    linked = False
+    for item in state.knowledge_layer.items:
+        record = allowed.get((item.source_id, item.item_id))
+        if record is None:
+            continue
+        marker = projected_citation(item, record)
+        if marker is None or marker not in cited:
+            continue
+        cited.remove(marker)
+        if item.structured_payload.get("category") == "uploaded_table":
+            # The CSV connector counts the header as row 1. Table locators
+            # count data rows, starting at 1, within the very same upload.
+            first = item.structured_payload["row_start"]
+            last = item.structured_payload["row_end"]
+            uri = item.provenance.external_uri
+            for entry in imports:
+                if not uri or entry.provenance.external_uri != uri:
+                    continue
+                row = re.search(r"#row=([1-9][0-9]*)$", entry.provenance.source_ref)
+                if row and first <= int(row.group(1)) - 1 <= last:
+                    linked = True
+                    break
+        elif any(e.evidence_id == marker[0] for e in state.imported_evidence):
+            linked = True
+    return linked and not cited
 
 
 def _evidence_accounting_kwargs(accounting: EvidenceAccountingProjection) -> dict[str, Any]:
@@ -2113,21 +2163,31 @@ def _decision_memo_check_unsupported_numeric_claims(
     exact_markers: set[str],
     output_language: str,
 ) -> None:
+    thresholds = _decision_memo_proposed_threshold_labels(output_language)
+    operator_facts = _decision_memo_operator_fact_labels(output_language)
     for line_number, line in _decision_memo_review_lines(main_text):
         if not _decision_memo_numeric_claim_pattern(line):
             continue
-        if _decision_memo_line_has_any_label(line, _decision_memo_operator_fact_labels(output_language)):
-            continue
-        if _decision_memo_line_has_any_label(line, _decision_memo_proposed_threshold_labels(output_language)):
-            continue
-        if _decision_memo_line_has_exact_marker(line, exact_markers):
+        # Scope threshold exemptions to a single claim. Preserve the existing
+        # handling of ordinary rows, where a source can support several values.
+        clauses = [line]
+        if _decision_memo_line_has_any_label(line, thresholds):
+            clauses = _decision_memo_claim_clauses(line)
+        unsupported = next((
+            clause for clause in clauses
+            if _decision_memo_numeric_claim_pattern(clause)
+            and not _decision_memo_line_has_any_label(clause, operator_facts)
+            and not _decision_memo_line_has_any_label(clause, thresholds)
+            and not _decision_memo_line_has_exact_marker(clause, exact_markers)
+        ), None)
+        if unsupported is None:
             continue
         _decision_memo_add_finding(
             findings,
             "unsupported_numeric_claim",
             "Main memo contains numeric precision or diagnostic scoring without an operator fact, proposed threshold, or concrete source locator label.",
             location=f"line {line_number}",
-            excerpt=line,
+            excerpt=unsupported,
         )
 
 
@@ -2135,7 +2195,7 @@ def _decision_memo_numeric_claim_pattern(line: str) -> bool:
     text = str(line or "")
     if re.search(r"\b(?:BF|DQ|RPN|rho|H_norm|FMEA|SQI|p\s*=|confidence interval|correlation|probability|probabilidad)\b|ρ", text, re.I):
         return True
-    if re.search(r"\$\s*\d|\b\d+(?:\.\d+)?\s*(?:%|pp|x)\b", text, re.I):
+    if re.search(r"\$\s*\d|\b\d+(?:\.\d+)?\s*(?:%|(?:pp|x)\b)", text, re.I):
         return True
     if _decision_memo_has_unsupported_numeric_range(text):
         return True
@@ -2312,9 +2372,9 @@ def _decision_memo_check_derived_financial_claims(
 # whole-line detection had already made.
 _DECISION_MEMO_CLAUSE_SPLIT = re.compile(
     r"\s*[;|]\s*"
-    r"|\s*(?<![0-9]),(?![0-9])\s*"
+    r"|(?<![0-9]),|,(?![0-9])"
     r"|\s+[—–]\s+"
-    r"|(?<![0-9])\.\s+"
+    r"|\.\s+"
 )
 
 
@@ -2349,8 +2409,18 @@ def _decision_memo_claim_clauses(line: str) -> list[str]:
     text = str(line or "")
     for label in (SYSTEM_THRESHOLD_LABEL_EN, SYSTEM_THRESHOLD_LABEL_ES):
         text = re.sub(re.escape(label), label.replace(",", ""), text, flags=re.IGNORECASE)
-    parts = _DECISION_MEMO_CLAUSE_SPLIT.split(text)
-    clauses = [part.strip() for part in parts if part and part.strip()]
+    # The pipe in a marker and the semicolon in a sheet locator are not
+    # clause boundaries. Consume the whole marker before matching separators.
+    from cdp.citation_format import EVIDENCE_CITATION_MARKER_REGEX
+
+    clauses = []
+    start = 0
+    for match in re.finditer(EVIDENCE_CITATION_MARKER_REGEX + "|" + _DECISION_MEMO_CLAUSE_SPLIT.pattern, text):
+        if match.group("evidence_id") is None:
+            clauses.append(text[start:match.start()].strip())
+            start = match.end()
+    clauses.append(text[start:].strip())
+    clauses = [clause for clause in clauses if clause]
     return clauses or [str(line or "")]
 
 

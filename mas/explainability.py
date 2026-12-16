@@ -15,7 +15,12 @@ from cdp.review_caveats import CDP_REVIEW_CAVEATS
 from config import FRAMEWORKS_BY_PHASE, GATE_CONFIGS
 from decision_objects import ensure_decision_objects
 from knowledge.freshness import build_knowledge_health
-from knowledge.retrieval import RetrievalPhaseImpactSummary, build_phase_retrieval_impact
+from knowledge.retrieval import (
+    PROMPT_FACING_RETRIEVAL_PHASES,
+    RetrievalPhaseImpactSummary,
+    build_phase_retrieval_impact,
+    used_items_for_phase,
+)
 from research_evidence_context import (
     RESEARCH_EVIDENCE_CONSUMER_PHASES,
     ResearchEvidenceImpactSummary,
@@ -31,7 +36,6 @@ TRACE_PHASE_SEQUENCE = (
     "classify", "hypotheses", "gauntlet", "audit",
     "strategy", "sqi", "monitor", "report",
 )
-PROMPT_FACING_KNOWLEDGE_PHASES = ("audit", "strategy")
 
 PHASE_PURPOSES = {
     "classify": "Frame the decision domain, operating context, and problem structure.",
@@ -485,7 +489,7 @@ def _logic_for_phase(state: ProjectState, phase: str, gate: GateTraceSummary) ->
     )
 
     knowledge_inputs = []
-    if phase in PROMPT_FACING_KNOWLEDGE_PHASES and knowledge_usage:
+    if phase in PROMPT_FACING_RETRIEVAL_PHASES and knowledge_usage:
         knowledge_inputs.append(
             f"{phase.title()} prompt used retrieval-approved knowledge item(s): "
             + "; ".join(
@@ -497,7 +501,7 @@ def _logic_for_phase(state: ProjectState, phase: str, gate: GateTraceSummary) ->
             knowledge_inputs.append(
                 f"{phase.title()} blocked reasons: " + "; ".join(retrieval_impact.blocked_reason_summary[:3])
             )
-    elif phase in PROMPT_FACING_KNOWLEDGE_PHASES and knowledge.get("item_count", 0):
+    elif phase in PROMPT_FACING_RETRIEVAL_PHASES and knowledge.get("item_count", 0):
         knowledge_inputs.append(
             f"Knowledge layer has {knowledge.get('item_count', 0)} item(s), status={knowledge.get('status', 'unknown')}; {phase} prompt used no retrieval-approved knowledge items."
         )
@@ -776,7 +780,7 @@ def _project_logic(state: ProjectState, traces: list[PhaseTraceSummary]) -> Logi
     knowledge = []
     knowledge_health = build_knowledge_health(state)
     prompt_usage_notes = []
-    for phase in PROMPT_FACING_KNOWLEDGE_PHASES:
+    for phase in PROMPT_FACING_RETRIEVAL_PHASES:
         phase_usage = _phase_knowledge_usage(state, phase)
         if phase_usage:
             prompt_usage_notes.append(
@@ -849,7 +853,7 @@ def _phase_policy_events(state: ProjectState, phase: str) -> list[str]:
 def _overview(state: ProjectState, traces: list[PhaseTraceSummary]) -> str:
     completed = sum(1 for trace in traces if trace.status == "completed")
     usage_notes = []
-    for phase in PROMPT_FACING_KNOWLEDGE_PHASES:
+    for phase in PROMPT_FACING_RETRIEVAL_PHASES:
         phase_usage = _phase_knowledge_usage(state, phase)
         if phase_usage:
             usage_notes.append(f"{phase} used {len(phase_usage)} retrieval-approved knowledge item(s)")
@@ -866,39 +870,18 @@ def _overview(state: ProjectState, traces: list[PhaseTraceSummary]) -> str:
 
 def _phase_knowledge_usage(state: ProjectState, phase: str) -> list[KnowledgeUsageSummary]:
     normalized_phase = (phase or "").strip().lower()
-    if normalized_phase not in PROMPT_FACING_KNOWLEDGE_PHASES:
+    if normalized_phase not in PROMPT_FACING_RETRIEVAL_PHASES:
         return []
 
-    for event in reversed(state.policy_audit_log or []):
-        if str(event.get("event_type") or "") != "knowledge_retrieval_used":
-            continue
-        details = event.get("details", {}) or {}
-        if str(details.get("phase") or event.get("phase") or "").strip().lower() != normalized_phase:
-            continue
-        items = details.get("used_items", []) or []
-        usage: list[KnowledgeUsageSummary] = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            usage.append(
-                KnowledgeUsageSummary(
-                    item_id=str(item.get("item_id") or ""),
-                    source_id=str(item.get("source_id") or ""),
-                    source_name=str(item.get("source_name") or ""),
-                    title=str(item.get("title") or ""),
-                    observed_at=str(item.get("observed_at") or ""),
-                    trust_tier=str(item.get("trust_tier") or ""),
-                    sensitivity=str(item.get("sensitivity") or ""),
-                    fact_keys=[str(value) for value in (item.get("fact_keys") or []) if str(value).strip()],
-                )
-            )
-        return usage
-    return []
+    return [
+        KnowledgeUsageSummary(**item.model_dump())
+        for item in used_items_for_phase(state, normalized_phase)
+    ]
 
 
 def _phase_retrieval_impact(state: ProjectState, phase: str) -> Optional[RetrievalPhaseImpactSummary]:
     normalized_phase = (phase or "").strip().lower()
-    if normalized_phase not in PROMPT_FACING_KNOWLEDGE_PHASES:
+    if normalized_phase not in PROMPT_FACING_RETRIEVAL_PHASES:
         return None
     return build_phase_retrieval_impact(state, normalized_phase)
 

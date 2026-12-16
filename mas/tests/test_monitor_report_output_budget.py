@@ -1,5 +1,4 @@
 """Regression coverage for false completion after monitor/report token cutoffs."""
-import json
 import sys
 import unittest
 from pathlib import Path
@@ -10,8 +9,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import MODEL_ROUTING
-from llm_client import LLMResponse
+from knowledge.files import ingest_uploaded_file
+from llm_client import LLMResponse, _unusable_output_response
 from orchestrator import build_monitor_prompt, build_report_prompt, run_phase_node
+from report_freshness import assess_report_freshness, build_report_generation_metadata
 from state import PhaseStatus
 from tests.test_decision_objects import make_state
 
@@ -23,6 +24,13 @@ def state_for(phase):
         state.phase_status[name] = PhaseStatus.COMPLETED
     state.phase_status[phase] = PhaseStatus.PENDING
     state.report = "Previously generated report"
+    state.report_output_mode = state.report_mode
+    state.report_output_language = state.output_language
+    for name in ("audit", "strategy", "monitor", "report"):
+        state.phase_summaries[name] = "Previous summary"
+        state.phase_run_completed_at[name] = "2026-01-01T00:00:00"
+        if name != "monitor":
+            state.analysis_input_attestations[name] = {"knowledge": {"status": "used"}}
     return state
 
 
@@ -108,6 +116,62 @@ class TestCompletionGuard(unittest.IsolatedAsyncioTestCase):
     async def test_empty_report_fails(self):
         state, _ = await self.invoke("report", [response("  ")])
         self.assertEqual(state.phase_failure_details["report"].category, "empty_output")
+
+    def assert_output_cleared(self, state, phase):
+        self.assertIsNone(getattr(state, phase))
+        self.assertNotIn(phase, state.phase_summaries)
+        self.assertNotIn(phase, state.phase_run_completed_at)
+        self.assertNotIn(phase, state.analysis_input_attestations)
+        if phase == "report":
+            self.assertIsNone(state.report_output_language)
+            self.assertIsNone(state.report_output_mode)
+
+    async def test_empty_adapter_failures_invalidate_outputs_on_first_call_and_repair(self):
+        for phase, repair in (("report", False), ("monitor", False), ("monitor", True)):
+            for reason, category in (("end_turn", "empty_output"), ("max_tokens", "output_truncated")):
+                with self.subTest(phase=phase, repair=repair, reason=reason):
+                    failure = _unusable_output_response(
+                        provider="anthropic", model="test", text="  ", stop_reason=reason,
+                        input_tokens=10, output_tokens=5, cache_read_tokens=0, latency_ms=1,
+                    )
+                    self.assertFalse(failure.ok)
+                    responses = [response("bad JSON"), failure] if repair else [failure]
+                    state, provider = await self.invoke(phase, responses)
+                    self.assertEqual(provider.await_count, len(responses))
+                    self.assertEqual(state.phase_failure_details[phase].category, category)
+                    self.assertEqual(state.phase_status[phase], PhaseStatus.FAILED)
+                    self.assert_output_cleared(state, phase)
+                    if phase == "monitor":
+                        self.assertEqual(state.phase_status["report"], PhaseStatus.STALE)
+                        self.assert_output_cleared(state, "report")
+                    self.assertIn("strategy", state.analysis_input_attestations)
+
+    async def test_incomplete_document_coverage_revokes_previous_report_and_metadata(self):
+        for phase in ("audit", "strategy", "report"):
+            with self.subTest(phase=phase):
+                state = state_for(phase)
+                state.policy_audit_log.append({
+                    "event_type": "report_generated",
+                    "details": build_report_generation_metadata(state.report, code_version="test-build"),
+                })
+                with patch("knowledge.files._store_upload_bytes", return_value="in-memory"):
+                    ingest_uploaded_file(
+                        state, filename="legacy.txt", media_type="text/plain",
+                        content=b"Legacy source", actor="operator",
+                    )
+                state.knowledge_layer.items[0].structured_payload.pop("extraction_version")
+                with (
+                    patch("orchestrator.call_llm", new_callable=AsyncMock) as provider,
+                    patch("prediction_ledger.withdraw_predictions", new_callable=AsyncMock),
+                ):
+                    await run_phase_node(state, phase)
+                provider.assert_not_awaited()
+                self.assertEqual(state.phase_status[phase], PhaseStatus.FAILED)
+                self.assertEqual(state.phase_failure_details[phase].category, "document_coverage_incomplete")
+                self.assert_output_cleared(state, phase)
+                self.assert_output_cleared(state, "report")
+                self.assertEqual(assess_report_freshness(state, current_version="test-build").status, "no_report")
+                self.assertTrue(any(e["event_type"] == "report_generated" for e in state.policy_audit_log))
 
     async def test_kill_switch_still_blocks_provider(self):
         state = state_for("report")

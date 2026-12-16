@@ -648,7 +648,10 @@ class DefaultProviderGateway:
             self._log_runtime_event(request, selection, response)
             self._record_shadow(request, cache_key, response, lookup_started_at)
             return response
-        if cache_allowed:
+        # A visible cutoff can still be inspected by the phase, but must not
+        # be replayed as the answer to an explicit retry.
+        cutoff = normalize_stop_reason(response.stop_reason) in _OUTPUT_EXHAUSTION_STOP_REASONS
+        if cache_allowed and not (cutoff and request.phase in {"audit", "monitor", "report"}):
             self._cache.put(cache_key, response, ttl_seconds=self._routing_config.cache_ttl_seconds)
         self._log_runtime_event(request, selection, response)
         self._record_shadow(request, cache_key, response, lookup_started_at)

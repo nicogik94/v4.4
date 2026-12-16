@@ -2,7 +2,7 @@
 
 **Agent:** AuditAgent
 **Primary model:** claude-sonnet-4-6
-**Thinking budget:** 5000 tokens
+**Thinking budget:** 3000 tokens (9000 tokens reserved for response text)
 **Frameworks:** [#7] FMEA · [#8] HAZOP · [#9] FTA · [#10] Swiss Cheese · [#11] STPA · [#14] Mental Models · [#22] ODD · [#18] Chaos · [#19] Circuit Breaker · [#20] Canary
 **Temperature:** 0.3
 

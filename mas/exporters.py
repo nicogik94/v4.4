@@ -414,6 +414,10 @@ SENSITIVE_KEY_SUBSTRINGS = (
 _DROP = object()
 REDACTED = "[REDACTED]"
 
+# Keep quoted source text outside the repeated report cleanups and Markdown
+# parser. DOCX and PDF render these blocks as plain text after the report.
+_CitationBlocks = list[dict[str, Any]]
+
 
 def export_project_profile_bytes(state: ProjectState, profile: str, format: str) -> tuple[bytes, str, str]:
     profile_name = (profile or "report").strip().lower()
@@ -440,11 +444,12 @@ def export_project_profile_bytes(state: ProjectState, profile: str, format: str)
         return technology_readiness_workbook_xlsx_bytes(state), PROFILE_MEDIA_TYPES[fmt], filename
 
     current_version = report_freshness.current_code_version()
+    citations: _CitationBlocks = []
     if profile_name == "report":
         report_markdown = (
-            _technology_readiness_report_markdown(state)
+            _technology_readiness_report_markdown(state, citations=citations)
             if _is_technology_readiness_state(state)
-            else _safe_report_markdown(state)
+            else _safe_report_markdown(state, citations=citations)
         )
         markdown = _finalize_export_markdown(
             _prepend_report_freshness_warning(
@@ -473,23 +478,24 @@ def export_project_profile_bytes(state: ProjectState, profile: str, format: str)
             )
         markdown = _decision_memo_pilot_plan_export_markdown(state)
     elif profile_name == "client_dossier":
-        markdown = build_client_dossier_markdown(state, current_code_version=current_version)
+        markdown = build_client_dossier_markdown(state, current_code_version=current_version, citations=citations)
     else:
         markdown = build_operator_dossier_markdown(state, current_code_version=current_version)
 
     client_visible_profile = profile_name in {"report", "client_dossier", REPORT_MODE_DECISION_MEMO_PILOT_PLAN}
     if client_visible_profile:
         if profile_name == REPORT_MODE_DECISION_MEMO_PILOT_PLAN:
-            markdown = _finalize_export_markdown(markdown, state, audience="client")
+            markdown = _finalize_export_markdown(markdown, state, audience="client", citations=citations)
         else:
             markdown = _finalize_client_runtime_render_markdown(markdown, state)
 
     if fmt == "docx":
-        return _export_markdown_docx_bytes(markdown, title=filename), PROFILE_MEDIA_TYPES[fmt], filename
+        return _export_markdown_docx_bytes(markdown, title=filename, citations=citations), PROFILE_MEDIA_TYPES[fmt], filename
     return _export_markdown_pdf_bytes(
         markdown,
         title=filename,
         client_visible=client_visible_profile,
+        citations=citations,
     ), PROFILE_MEDIA_TYPES[fmt], filename
 
 
@@ -497,10 +503,12 @@ def build_client_dossier_markdown(
     state: ProjectState,
     *,
     current_code_version: str | None = None,
+    citations: _CitationBlocks | None = None,
 ) -> str:
     if _is_technology_readiness_state(state):
         return _technology_readiness_client_dossier_markdown(
             state,
+            citations=citations,
             current_code_version=current_code_version,
         )
 
@@ -625,7 +633,7 @@ def build_client_dossier_markdown(
     if _requires_sparse_growth_decision_package(quality):
         markdown = _dedupe_client_sparse_growth_sprint0(markdown)
         markdown = guard_client_bf_confidence(markdown, state)
-    return _finalize_export_markdown(markdown, state, audience="client", quality=quality)
+    return _finalize_export_markdown(markdown, state, audience="client", quality=quality, citations=citations)
 
 
 def build_operator_dossier_markdown(
@@ -700,9 +708,11 @@ def _is_technology_readiness_state(state: ProjectState) -> bool:
     return str(getattr(state, "project_type", "") or "").strip().lower() == "technology_readiness"
 
 
-def _technology_readiness_report_markdown(state: ProjectState) -> str:
+def _technology_readiness_report_markdown(
+    state: ProjectState, *, citations: _CitationBlocks | None = None,
+) -> str:
     if str(getattr(state, "report", "") or "").strip():
-        return _apply_technology_readiness_client_delivery_banner(_safe_report_markdown(state))
+        return _apply_technology_readiness_client_delivery_banner(_safe_report_markdown(state, citations=citations))
 
     quality = assess_report_quality_context(state)
     lines = [
@@ -738,6 +748,7 @@ def _technology_readiness_report_markdown(state: ProjectState) -> str:
         state,
         audience="client",
         quality=quality,
+        citations=citations,
     )
     return _apply_technology_readiness_client_delivery_banner(markdown)
 
@@ -746,6 +757,7 @@ def _technology_readiness_client_dossier_markdown(
     state: ProjectState,
     *,
     current_code_version: str | None = None,
+    citations: _CitationBlocks | None = None,
 ) -> str:
     quality = assess_report_quality_context(state)
     lines = [
@@ -784,6 +796,7 @@ def _technology_readiness_client_dossier_markdown(
         state,
         audience="client",
         quality=quality,
+        citations=citations,
     )
     return _apply_technology_readiness_client_delivery_banner(markdown)
 
@@ -1147,12 +1160,14 @@ def _finalize_export_markdown(
     *,
     audience: str,
     quality=None,
+    citations: _CitationBlocks | None = None,
 ) -> str:
     mode = "operator" if str(audience or "").lower() == "operator" else "client"
     quality = quality or assess_report_quality_context(state)
     value = _apply_pricing_placeholder_cleanup(str(markdown or ""), state)
+    notes = citations if citations is not None else []
     if mode == "client":
-        value = _render_document_citations(value, state)
+        value = _render_document_citations(value, state, citations=notes)
     metric_fragments: list[str] = []
     if mode == "client":
         value, metric_fragments = _protect_client_concrete_metric_values(value)
@@ -1173,32 +1188,54 @@ def _finalize_export_markdown(
         value = _ensure_client_delivery_validation_banner(value)
         value = _restore_client_concrete_metric_values(value, metric_fragments)
         value = _polish_client_report_citation_rendering(value)
+        if citations is None:
+            value += _citation_appendix_markdown(notes)
     return value
 
 
-def _render_document_citations(markdown: str, state: ProjectState) -> str:
+def _citation_appendix_markdown(blocks: _CitationBlocks) -> str:
+    return "".join(
+        "\n\n" + ("## " if block["type"] == "heading" else "") + block["text"]
+        for block in blocks
+    )
+
+
+def _safe_document_excerpt(summary: str) -> str:
+    # If redaction would change the quote, cite only the file and locator.
+    text = " ".join(summary.split())
+    if (
+        _redact_unsafe_string(text) != text
+        or _suppress_client_internal_locator_tokens(text) != text
+        or re.search(r"[\x00-\x1f]|\b[\w.+-]+@[\w.-]+\.[\w-]+", text)
+        or re.search(r"(?<!\w)/(?:home|Users|mnt|root|workspace|tmp|var|opt|Volumes)/", text)
+    ):
+        return ""
+    if len(text) > 220:
+        text = text[:220].rsplit(" ", 1)[0] + "…"
+    return text
+
+
+def _render_document_citations(
+    markdown: str, state: ProjectState, *, citations: _CitationBlocks | None = None,
+) -> str:
     """Render registered document citations before internal-ID cleanup removes them.
 
     This validates locator identity only. It does not certify that the source
     passage supports the model's adjacent claim.
     """
-    from cdp.citation_format import EVIDENCE_CITATION_MARKER_REGEX, derive_knowledge_item_locator
-
-    items = {
-        item.evidence_id or item.item_id: item
-        for item in (state.knowledge_layer.items if state.knowledge_layer else [])
-        if (item.structured_payload or {}).get("category") == "uploaded_document"
-    }
-    if not items or "[Evidence:" not in markdown:
-        return markdown
-    # A saved citation must not expose text from a now-restricted source.
-    # Retrieval refreshes freshness flags, so evaluate a copy for read-only exports.
+    from cdp.citation_format import EVIDENCE_CITATION_MARKER_REGEX
+    from knowledge.citations import projected_citation
     from knowledge.retrieval import evaluate_phase_retrieval
 
+    if "[Evidence:" not in markdown or not state.knowledge_layer:
+        return markdown
+    items = {item.evidence_id or item.item_id: item for item in state.knowledge_layer.items}
+    # Evaluate current permissions on a copy: retrieval refreshes freshness flags.
     view = evaluate_phase_retrieval(state.model_copy(deep=True), "report")
-    allowed_ids = {record.item_id for record in view.eligible_items}
-    spanish = str(state.output_language).startswith("es")
+    allowed = {record.item_id: record for record in view.eligible_items}
+    spanish = str(state.report_output_language or state.output_language).startswith("es")
     label = "Fuente" if spanish else "Source"
+    unresolved = "[Referencia sin resolver]" if spanish else "[Unresolved reference]"
     references: dict[tuple[str, str], int] = {}
     entries: list[str] = []
 
@@ -1207,25 +1244,33 @@ def _render_document_citations(markdown: str, state: ProjectState) -> str:
         locator = match.group("locator").strip()
         item = items.get(evidence_id)
         if item is None:
-            # Leave other evidence kinds to their existing renderer, but flag
-            # unknown knowledge IDs rather than manufacturing a reference.
-            if evidence_id.startswith("knowledge_"):
-                return "[Referencia sin resolver]" if spanish else "[Unresolved reference]"
+            return unresolved if evidence_id.startswith("knowledge_") else match.group(0)
+        category = (item.structured_payload or {}).get("category")
+        if category not in {"uploaded_document", "uploaded_table"}:
             return match.group(0)
-        if item.item_id not in allowed_ids or not locator or locator != derive_knowledge_item_locator(item):
-            return "[Referencia sin resolver]" if spanish else "[Unresolved reference]"
+        record = allowed.get(item.item_id)
         key = (evidence_id, locator)
+        if not record or projected_citation(item, record) != key:
+            return unresolved
         if key not in references:
             number = len(references) + 1
             references[key] = number
-            filename = str(item.structured_payload.get("filename") or item.title.split(" — ")[0])
-            anchor = locator.replace("chunk=", "fragmento " if spanish else "chunk ")
-            excerpt = " ".join(item.summary.split())
-            if len(excerpt) > 220:
-                excerpt = excerpt[:220].rsplit(" ", 1)[0] + "…"
-            filename = _redact_unsafe_string(filename).replace("|", " / ")
-            excerpt = _redact_unsafe_string(excerpt).replace("|", " / ")
-            entries.append(f"[{label} {number}] {filename} — {anchor}. «{excerpt}»")
+            filename = record.projection.source_name
+            if category == "uploaded_document":
+                anchor = locator.replace("chunk=", "fragmento " if spanish else "chunk ")
+                excerpt = _safe_document_excerpt(record.projection.summary)
+            else:
+                # Table summaries are generated descriptions, not quotations.
+                sheet, _, rows = locator.rpartition("row=")
+                anchor = ("filas " if spanish else "rows ") + rows
+                if sheet:
+                    name = sheet.removeprefix("sheet=").removesuffix(";")
+                    anchor = ("hoja " if spanish else "sheet ") + name + ", " + anchor
+                excerpt = ""
+            source = _suppress_client_internal_locator_tokens(_redact_unsafe_string(f"{filename} — {anchor}"))
+            source = " ".join(source.split())
+            quote = f" «{excerpt}»" if excerpt else ""
+            entries.append(f"[{label} {number}] {source}.{quote}")
         return f"[{label} {references[key]}]"
 
     rendered = re.sub(EVIDENCE_CITATION_MARKER_REGEX, replace, str(markdown or ""))
@@ -1236,7 +1281,15 @@ def _render_document_citations(markdown: str, state: ProjectState) -> str:
             if spanish else
             "References identify passages in uploaded material. Support for each claim still requires review."
         )
-        rendered += "\n\n## " + heading + "\n\n" + caveat + "\n\n" + "\n\n".join(entries)
+        blocks = [
+            {"type": "heading", "text": heading, "level": 2},
+            {"type": "paragraph", "text": caveat},
+            *({"type": "literal", "text": entry} for entry in entries),
+        ]
+        if citations is None:
+            rendered += _citation_appendix_markdown(blocks)
+        else:
+            citations.extend(blocks)
     return rendered
 
 
@@ -3416,7 +3469,9 @@ def _profile_filename(state: ProjectState, profile: str, fmt: str) -> str:
     return f"{project_id}-{profile}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.{fmt}"
 
 
-def _safe_report_markdown(state: ProjectState) -> str:
+def _safe_report_markdown(
+    state: ProjectState, *, citations: _CitationBlocks | None = None,
+) -> str:
     markdown = _redact_unsafe_string(state.report or "No report available.")
     quality = assess_report_quality_context(state)
     if quality.sparse_evidence:
@@ -3439,7 +3494,7 @@ def _safe_report_markdown(state: ProjectState) -> str:
     if _requires_sparse_growth_decision_package(quality):
         markdown = _dedupe_client_sparse_growth_sprint0(markdown)
         markdown = guard_client_bf_confidence(markdown, state)
-    return _finalize_export_markdown(markdown, state, audience="client", quality=quality)
+    return _finalize_export_markdown(markdown, state, audience="client", quality=quality, citations=citations)
 
 
 def _generated_report_metadata(state: ProjectState) -> tuple[str, str]:
@@ -4359,7 +4414,9 @@ def _zip_archive_bytes(files: dict[str, Any]) -> bytes:
     return buf.getvalue()
 
 
-def _export_markdown_docx_bytes(markdown: str, *, title: str) -> bytes:
+def _export_markdown_docx_bytes(
+    markdown: str, *, title: str, citations: _CitationBlocks | None = None,
+) -> bytes:
     document = Document()
     document.core_properties.title = title
     document.core_properties.subject = "Decision Engine profile export"
@@ -4367,8 +4424,10 @@ def _export_markdown_docx_bytes(markdown: str, *, title: str) -> bytes:
     normal_style.font.name = "Calibri"
     normal_style.font.size = Pt(10.5)
 
-    for block in _markdown_to_blocks(markdown):
-        if block["type"] == "heading":
+    for block in _markdown_to_blocks(markdown) + (citations or []):
+        if block["type"] == "literal":
+            document.add_paragraph(block["text"])
+        elif block["type"] == "heading":
             document.add_heading(block["text"], level=min(max(block["level"], 1), 4))
         elif block["type"] == "paragraph":
             document.add_paragraph(_strip_inline_markdown(block["text"]))
@@ -4388,7 +4447,9 @@ def _export_markdown_docx_bytes(markdown: str, *, title: str) -> bytes:
     return buf.getvalue()
 
 
-def _export_markdown_pdf_bytes(markdown: str, *, title: str, client_visible: bool = False) -> bytes:
+def _export_markdown_pdf_bytes(
+    markdown: str, *, title: str, client_visible: bool = False, citations: _CitationBlocks | None = None,
+) -> bytes:
     buf = BytesIO()
     doc = SimpleDocTemplate(
         buf,
@@ -4407,8 +4468,10 @@ def _export_markdown_pdf_bytes(markdown: str, *, title: str, client_visible: boo
 
     story = []
     render_markdown = _polish_client_report_citation_rendering(markdown) if client_visible else markdown
-    for block in _markdown_to_blocks(render_markdown):
-        if block["type"] == "heading":
+    for block in _markdown_to_blocks(render_markdown) + (citations or []):
+        if block["type"] == "literal":
+            story.append(Paragraph(_as_pdf_text(block["text"]), body))
+        elif block["type"] == "heading":
             style = heading1 if block["level"] == 1 else heading2 if block["level"] == 2 else heading3
             story.append(Paragraph(_as_pdf_text(_strip_inline_markdown(block["text"])), style))
         elif block["type"] == "paragraph":

@@ -8,14 +8,22 @@ unavailable]`), and that the empty-state message is the honest fallback.
 """
 import sys
 import unittest
+from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from orchestrator import _build_report_evidence_locator_register  # noqa: E402
+from knowledge.retrieval import PHASE_RETRIEVAL_POLICIES  # noqa: E402
+from orchestrator import (  # noqa: E402
+    _build_report_evidence_locator_register,
+    build_audit_prompt,
+    build_report_prompt,
+    build_strategy_prompt,
+)
 from state import (  # noqa: E402
     DecisionObjects,
     Evidence,
@@ -23,6 +31,7 @@ from state import (  # noqa: E402
     KnowledgeLayerState,
     ProjectState,
     Provenance,
+    SourceRegistryEntry,
 )
 
 
@@ -32,11 +41,51 @@ def _state_with_items(*items: KnowledgeItem) -> ProjectState:
         project_name="Register",
         brief="Report register coverage.",
     )
-    state.knowledge_layer = KnowledgeLayerState(items=list(items))
+    state.knowledge_layer = KnowledgeLayerState(
+        sources=[SourceRegistryEntry(source_id="src", name="Registered source", last_success_at=datetime.now().isoformat())],
+        items=[item.model_copy(update={"title": item.title or "Registered record"}) for item in items],
+    )
     return state
 
 
 class TestReportEvidenceRegister(unittest.TestCase):
+    def test_missing_or_disabled_source_cannot_supply_report_titles_or_markers(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                state = _state_with_items(KnowledgeItem(
+                    item_id="private-id", source_id="src", title="WITHHELD_TITLE",
+                    summary="WITHHELD_SUMMARY", structured_payload={"chunk_index": 1},
+                ))
+                state.knowledge_layer.sources[0].enabled = False
+                if missing:
+                    state.knowledge_layer.sources.clear()
+                prompt = build_report_prompt(state)
+                self.assertNotIn("private-id", prompt)
+                self.assertNotIn("WITHHELD_", prompt)
+
+    def test_free_text_locator_cannot_bypass_projection_in_any_consuming_phase(self):
+        state = _state_with_items(KnowledgeItem(
+            item_id="row-id", source_id="src", title="Published title",
+            structured_payload={"region": "visible-region", "locator": "HIDDEN_LOCATOR"},
+            source_ref="HIDDEN_SOURCE_REF", provenance=Provenance(external_uri="HIDDEN_URI"),
+        ))
+        for build_prompt in (build_audit_prompt, build_strategy_prompt, build_report_prompt):
+            with self.subTest(builder=build_prompt.__name__):
+                prompt = build_prompt(state)
+                self.assertIn("visible-region", prompt)
+                self.assertNotIn("HIDDEN_", prompt)
+
+    def test_register_obeys_title_policy_even_when_projected_summary_is_available(self):
+        state = _state_with_items(KnowledgeItem(
+            item_id="note", source_id="src", title="HIDDEN_TITLE", summary="Allowed body",
+            structured_payload={"chunk_index": 1},
+        ))
+        with patch.object(PHASE_RETRIEVAL_POLICIES["report"].prompt_exposure, "allowed_text_fields", ["summary"]):
+            prompt = build_report_prompt(state)
+        self.assertIn("[Evidence: note | chunk=1]", prompt)
+        self.assertIn("Allowed body", prompt)
+        self.assertNotIn("HIDDEN_TITLE", prompt)
+
     def test_knowledge_items_included_via_item_id_fallback(self):
         state = _state_with_items(
             KnowledgeItem(item_id="ev-x", source_id="src", source_ref="upload:f1:doc.pdf#chunk=1"),
@@ -66,7 +115,7 @@ class TestReportEvidenceRegister(unittest.TestCase):
             KnowledgeItem(
                 item_id="ev-rows",
                 source_id="src",
-                structured_payload={"row_start": 2, "row_end": 17, "sheet_name": "Q3"},
+                structured_payload={"category": "uploaded_table", "row_start": 2, "row_end": 17, "sheet_name": "Q3"},
             ),
         )
 

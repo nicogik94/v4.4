@@ -520,6 +520,25 @@ class TestReportQualityHelpers(unittest.TestCase):
                 self.assertEqual(len(findings), 1)
                 self.assertIn(claim, findings[0].excerpt)
 
+    def test_threshold_does_not_exempt_a_nearby_unsupported_probability(self):
+        marker = "[Evidence: metric | sheet=Q3;row=1-3]"
+        for language, label, claim in (
+            ("en", report_quality.SYSTEM_THRESHOLD_LABEL_EN, "Probability is 90%"),
+            ("es-MX", report_quality.SYSTEM_THRESHOLD_LABEL_ES, "La probabilidad es 90%"),
+            ("es-MX", report_quality.SYSTEM_THRESHOLD_LABEL_ES, "La conversión fue del 73%"),
+        ):
+            threshold = f"{label}: 0.25"
+            for line in (f"{claim}; {threshold}", f"{threshold}, {claim}", f"{threshold}. {claim}"):
+                with self.subTest(line=line):
+                    findings = []
+                    report_quality._decision_memo_check_unsupported_numeric_claims(findings, line, set(), language)
+                    self.assertEqual([f.excerpt for f in findings], [claim])
+            findings = []
+            report_quality._decision_memo_check_unsupported_numeric_claims(
+                findings, f"{threshold}, {claim} {marker}", {marker}, language,
+            )
+            self.assertEqual(findings, [])
+
     def test_decision_memo_threshold_label_still_exempts_its_own_period(self):
         state = _english_decision_memo_state(
             _english_decision_memo_report(

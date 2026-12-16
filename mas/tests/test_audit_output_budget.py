@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
 from config import MODEL_ROUTING
 from llm_client import LLMResponse
 from orchestrator import build_audit_prompt, run_phase_node
-from state import PhaseStatus
+from state import AuditOutput, PhaseStatus
 from tests.test_audit_retrieval_integration import make_audit_state, make_audit_payload
 
 
@@ -63,6 +63,35 @@ class TestAuditCompactRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(state.audit)
         self.assertEqual(state.audit_raw, text)
         self.assertEqual(state.phase_failure_details["audit"].category, "output_truncated")
+
+    async def test_failed_repair_preserves_its_reason_and_only_the_new_raw_diagnostic(self):
+        truncated = response('{"fmea":[{"component":"cut', "max_tokens")
+        for error_type, expected in (
+            ("quota_exceeded", "quota_exceeded"),
+            ("budget", "policy_blocked"),
+            ("timeout", "provider_error"),
+            ("empty_provider_output", "empty_output"),
+            ("output_token_exhausted", "output_truncated"),
+        ):
+            with self.subTest(error_type=error_type):
+                state = make_audit_state()
+                state.audit = AuditOutput(top_findings=["Previous result"])
+                state.audit_raw = "Older diagnostic"
+                state.phase_run_completed_at["audit"] = "2026-01-01T00:00:00"
+                failure = LLMResponse(ok=False, error_type=error_type, error="repair failed")
+                with (
+                    patch("orchestrator.call_llm", new_callable=AsyncMock,
+                          side_effect=[truncated, failure]) as provider,
+                    patch("priors.get_prior_hint", new_callable=AsyncMock, return_value=""),
+                ):
+                    await run_phase_node(state, "audit")
+                self.assertEqual(provider.await_count, 2)
+                self.assertEqual(state.phase_failure_details["audit"].category, expected)
+                self.assertEqual(state.phase_status["audit"], PhaseStatus.FAILED)
+                self.assertIsNone(state.audit)
+                self.assertEqual(state.audit_raw, truncated.text)
+                self.assertNotIn("audit", state.phase_run_completed_at)
+                self.assertNotIn("audit", state.analysis_input_attestations)
 
     async def test_invalid_json_without_cutoff_keeps_parse_diagnostic(self):
         state = make_audit_state("bad-json")

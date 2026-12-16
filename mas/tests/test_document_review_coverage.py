@@ -13,6 +13,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import UPLOAD_LAYER
+from explainability import build_phase_trace
+from extensions.connectors import CSVColumnMapping
 from exporters import _render_document_citations, export_project_profile_bytes
 from knowledge.file_parsers import UploadParseError, parse_upload_bytes
 from knowledge.files import ingest_uploaded_file
@@ -25,7 +27,7 @@ from orchestrator import (
     build_strategy_prompt, build_report_prompt, run_phase_node,
 )
 from report_quality import evidence_accounting_projection, evidence_maturity_projection
-from state import PhaseStatus
+from state import PhaseStatus, Signal
 from tests.test_decision_objects import make_state
 
 
@@ -182,6 +184,48 @@ class TestDocumentReviewCoverage(unittest.TestCase):
             with self.assertRaises(DocumentCoverageError):
                 build_report_prompt(self.state)
 
+    def test_navigable_document_plus_unrelated_signal_never_validates_the_report(self):
+        state = make_state("unlinked-signal")
+        item = upload(state, b"Single passage", "single.txt").knowledge_items[0]
+        state.imported_signals = [Signal(signal_id="unrelated", name="No source locator")]
+        for restricted in (False, True):
+            for citation in ("", f"[Evidence: {item.item_id} | chunk=1]"):
+                with self.subTest(restricted=restricted, citation=bool(citation)):
+                    item.sensitivity = "restricted" if restricted else "internal"
+                    state.report = f"# Findings\nA statement. {citation}"
+                    result = evidence_maturity_projection(state)
+                    self.assertEqual(result.maturity, "Partial evidence")
+                    self.assertEqual(result.client_use_status, "Validate before client delivery")
+
+    def test_only_an_exact_eligible_citation_to_the_imported_rows_can_validate(self):
+        state = make_state("structured-citation")
+        result = ingest_uploaded_file(
+            state, filename="results.csv", media_type="text/csv", content=b"label\nRetention\n",
+            actor="operator", import_mode="structured_import",
+            mapping=[CSVColumnMapping(column="label", target_type="evidence", target_field="title")],
+        )
+        item = result.knowledge_items[0]
+        self.assertEqual(len(state.imported_evidence), 1)
+        state.report = f"# Evidence Used\nResult [Evidence: {item.item_id} | row=1-1]."
+        before = state.model_dump_json()
+        self.assertEqual(evidence_maturity_projection(state).maturity, "Validated")
+        self.assertEqual(state.model_dump_json(), before)
+        for condition in ("different file", "different row", "restricted", "id only", "wrong row", "no citation"):
+            with self.subTest(condition=condition):
+                other = state.model_copy(deep=True)
+                if condition == "different file":
+                    other.imported_evidence[0].provenance.external_uri = "upload:elsewhere"
+                elif condition == "different row":
+                    other.imported_evidence[0].provenance.source_ref = "results.csv#row=3"
+                elif condition == "restricted":
+                    other.knowledge_layer.sources[0].sensitivity = "restricted"
+                elif condition == "no citation":
+                    other.report = "No markers."
+                else:
+                    replacement = "locator unavailable" if condition == "id only" else "row=2-3"
+                    other.report = state.report.replace("row=1-1", replacement)
+                self.assertEqual(evidence_maturity_projection(other).maturity, "Partial evidence")
+
     def test_readable_citations_survive_docx_export_without_upgrading_evidence_maturity(self):
         self.state.output_language = "es-MX"
         item = self.result.knowledge_items[0]
@@ -189,7 +233,7 @@ class TestDocumentReviewCoverage(unittest.TestCase):
         accounting = evidence_accounting_projection(self.state)
         self.assertEqual(accounting.citation_markers_resolved_count, 2)
         self.assertGreater(accounting.concrete_source_locator_count, 0)
-        self.assertNotEqual(evidence_maturity_projection(self.state).maturity, "Validated evidence")
+        self.assertEqual(evidence_maturity_projection(self.state).maturity, "Partial evidence")
         content, _, _ = export_project_profile_bytes(self.state, "report", "docx")
         document = Document(io.BytesIO(content))
         text = "\n".join(p.text for p in document.paragraphs)
@@ -216,6 +260,17 @@ class TestDocumentCoverageStopsProvider(unittest.IsolatedAsyncioTestCase):
         state = make_state("report-context")
         with tempfile.TemporaryDirectory() as folder, patch.object(UPLOAD_LAYER, "storage_dir", folder):
             upload(state, docx_bytes())
+            expected = {item.item_id for item in state.knowledge_layer.items}
+            old = upload(state, b"WITHHELD_OLD_TITLE", "disabled.txt")
+            private = ingest_uploaded_file(
+                state, filename="private.csv", content=b"label,value\nWITHHELD_ROW,99\n",
+                media_type="text/csv", actor="operator",
+            )
+            for source in state.knowledge_layer.sources:
+                if source.source_id == old.source.source_id:
+                    source.enabled = False
+                if source.source_id == private.source.source_id:
+                    source.sensitivity = "restricted"
         for phase in ("classify", "hypotheses", "gauntlet", "audit", "strategy", "sqi", "monitor"):
             state.phase_status[phase] = PhaseStatus.COMPLETED
         response = LLMResponse(text="# Review\nDocument analysis requires validation.", ok=True, model_used="test", input_tokens=1, output_tokens=1, cost_usd=0)
@@ -223,8 +278,13 @@ class TestDocumentCoverageStopsProvider(unittest.IsolatedAsyncioTestCase):
             await run_phase_node(state, "report")
         provider.assert_awaited()
         self.assertEqual(state.phase_status["report"], PhaseStatus.COMPLETED)
-        self.assertIn("FINAL_DECISION_MARKER", str(provider.call_args))
-        expected = {item.item_id for item in state.knowledge_layer.items}
+        prompt = provider.await_args.args[2]
+        self.assertIn("FINAL_DECISION_MARKER", prompt)
+        self.assertNotIn("WITHHELD_", prompt)
+        self.assertNotIn("private.csv", prompt)
+        self.assertNotIn("disabled.txt", prompt)
+        trace = build_phase_trace(state, "report")
+        self.assertEqual({item.item_id for item in trace.knowledge_usage}, expected)
         attestation = state.analysis_input_attestations["report"]["knowledge"]
         self.assertEqual({item["item_id"] for item in attestation["items"]}, expected)
         events = [event["details"] for event in state.policy_audit_log if event.get("event_type") == "knowledge_retrieval_used"]

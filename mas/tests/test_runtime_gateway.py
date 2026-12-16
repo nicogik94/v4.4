@@ -461,6 +461,31 @@ class TestProviderGateway(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.selection_reason, "phase_routing")
         self.assertFalse(response.cache_hit)
 
+    async def test_explicit_retry_never_replays_an_output_cutoff(self):
+        executor = AsyncMock(side_effect=[
+            SimpleNamespace(text="incomplete", stop_reason="max_tokens"),
+            SimpleNamespace(text="complete", stop_reason="end_turn"),
+        ])
+        gateway = DefaultProviderGateway(
+            anthropic_executor=executor, openai_executor=AsyncMock(),
+            cache=InMemorySemanticCache(), breaker=_BreakerStub(),
+            routing_config=RoutingConfig(cache_enabled=True, cache_ttl_seconds=60),
+            max_retries=1,
+        )
+        request = GatewayRequest(
+            phase="report", system_prompt="system", user_prompt="identical prompt",
+            routing_context=RoutingContext(phase="report"), allow_cache=True, project_id="retry",
+        )
+        first = await gateway.call(request)
+        second = await gateway.call(request)
+        third = await gateway.call(request)
+        self.assertEqual(first.stop_reason, "max_tokens")
+        self.assertFalse(second.cache_hit)
+        self.assertEqual(second.text, "complete")
+        self.assertTrue(third.cache_hit)
+        self.assertEqual(third.text, "complete")
+        self.assertEqual(executor.await_count, 2)
+
     async def test_gateway_logs_cache_hit_and_miss_metadata(self):
         async def fake_anthropic(model, system, prompt, max_tokens, temperature, thinking_budget):
             return SimpleNamespace(

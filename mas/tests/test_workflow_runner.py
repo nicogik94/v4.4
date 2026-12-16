@@ -57,6 +57,7 @@ from orchestrator import (
     run_workflow_sequence,
 )
 from report_quality import SPARSE_CONFIDENCE_RULE
+from knowledge.retrieval import PHASE_RETRIEVAL_POLICIES
 from state import (
     AuditOutput,
     ClassifyOutput,
@@ -79,6 +80,7 @@ from state import (
     Provenance,
     ProjectState,
     REPORT_MODE_DECISION_MEMO_PILOT_PLAN,
+    SourceRegistryEntry,
     SQIDimension,
     SQIOutput,
     StrategyAction,
@@ -1518,12 +1520,14 @@ class TestWorkflowHelpers(unittest.TestCase):
     def test_report_prompt_includes_parseable_evidence_locator_register(self):
         state = make_completed_state("report-locator-register")
         state.knowledge_layer = KnowledgeLayerState(
+            sources=[SourceRegistryEntry(source_id="src-market", last_success_at=datetime.now().isoformat())],
             items=[
                 KnowledgeItem(
+                    item_id="item-ev-market-note",
                     evidence_id="ev-market-note",
                     source_id="src-market",
                     source_ref="fixture://market-note",
-                    locator="upload:file-1:market-note.pdf#chunk=2",
+                    structured_payload={"chunk_index": 2},
                     title="Market note",
                     summary="RAW_EVIDENCE_BODY_SHOULD_NOT_APPEAR",
                     provenance=Provenance(external_uri="upload:file-1"),
@@ -1531,7 +1535,8 @@ class TestWorkflowHelpers(unittest.TestCase):
             ]
         )
 
-        prompt = build_report_prompt(state)
+        with patch.object(PHASE_RETRIEVAL_POLICIES["report"].prompt_exposure, "allowed_text_fields", ["title"]):
+            prompt = build_report_prompt(state)
 
         self.assertIn("PROJECT EVIDENCE LOCATORS:", prompt)
         header = "PHASE 5: Final report. Write a client-facing decision memo for non-technical business decision-makers."
@@ -1539,11 +1544,11 @@ class TestWorkflowHelpers(unittest.TestCase):
         self.assertLess(prompt.index("PROJECT EVIDENCE LOCATORS:"), prompt.index("MANDATORY REPORT CITATION DISCIPLINE:"))
         self.assertLess(prompt.index("MANDATORY REPORT CITATION DISCIPLINE:"), prompt.index("Report structure:"))
         self.assertLess(prompt.index("PROJECT EVIDENCE LOCATORS:"), prompt.index("DOMAIN:"))
-        self.assertIn("[Evidence: ev-market-note | upload:file-1:market-note.pdf#chunk=2]", prompt)
-        self.assertIn("source_ref=fixture://market-note", prompt)
+        self.assertIn("[Evidence: ev-market-note | chunk=2] source_id=src-market", prompt)
+        self.assertNotIn("fixture://market-note", prompt)
         self.assertIn("source_id=src-market", prompt)
         self.assertIn("title=Market note", prompt)
-        self.assertIn("external_uri=upload:file-1", prompt)
+        self.assertNotIn("upload:file-1", prompt)
         self.assertNotIn("RAW_EVIDENCE_BODY_SHOULD_NOT_APPEAR", prompt)
 
     def test_report_prompt_includes_citation_discipline_instructions(self):
@@ -2067,8 +2072,11 @@ class TestWorkflowHelpers(unittest.TestCase):
     def test_report_evidence_locator_helper_does_not_mutate_state(self):
         state = make_completed_state("report-locator-no-mutation")
         state.knowledge_layer = KnowledgeLayerState(
+            sources=[SourceRegistryEntry(source_id="src-preview", last_success_at=datetime.now().isoformat())],
             items=[
                 KnowledgeItem(
+                    item_id="item-ev-no-mutation",
+                    source_id="src-preview",
                     evidence_id="ev-no-mutation",
                     source_ref="fixture://no-mutation",
                     locator="fixture://no-mutation#row=1",
@@ -2085,10 +2093,13 @@ class TestWorkflowHelpers(unittest.TestCase):
     def test_report_evidence_locator_helper_excludes_raw_summaries(self):
         state = make_completed_state("report-locator-no-summary")
         state.knowledge_layer = KnowledgeLayerState(
+            sources=[SourceRegistryEntry(source_id="src-summary", last_success_at=datetime.now().isoformat())],
             items=[
                 KnowledgeItem(
+                    item_id="item-ev-no-summary",
+                    source_id="src-summary",
                     evidence_id="ev-no-summary",
-                    locator="fixture://summary#chunk=1",
+                    source_ref="fixture://summary#chunk=1",
                     title="Safe title",
                     summary="RAW_SUMMARY_SHOULD_NOT_APPEAR",
                     normalized_summary="RAW_NORMALIZED_SUMMARY_SHOULD_NOT_APPEAR",
@@ -2098,7 +2109,7 @@ class TestWorkflowHelpers(unittest.TestCase):
 
         register = _build_report_evidence_locator_register(state)
 
-        self.assertIn("[Evidence: ev-no-summary | fixture://summary#chunk=1]", register)
+        self.assertIn("[Evidence: ev-no-summary | chunk=1]", register)
         self.assertIn("title=Safe title", register)
         self.assertNotIn("RAW_SUMMARY_SHOULD_NOT_APPEAR", register)
         self.assertNotIn("RAW_NORMALIZED_SUMMARY_SHOULD_NOT_APPEAR", register)
