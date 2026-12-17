@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
 
 from config import UPLOAD_LAYER
 from exporters import _render_document_citations, export_project_profile_bytes
+from extensions.connectors import CSVColumnMapping
 from knowledge.files import ingest_uploaded_file
 from knowledge.retrieval import PHASE_RETRIEVAL_POLICIES
 from state import ProjectState, REPORT_MODE_DECISION_MEMO_PILOT_PLAN
@@ -88,6 +89,127 @@ class TestDocumentCitationExports(unittest.TestCase):
                     self.assertIn("[Source 1] notes.txt — chunk 1.", text)
                     self.assertNotIn("PRIVATE_PASSAGE", text)
 
+    def test_dossier_fallback_checks_current_permissions_without_markers(self):
+        document = Document()
+        document.add_paragraph("PrivateHeading")
+        document.add_table(rows=1, cols=1).cell(0, 0).text = "PrivateCell"
+        buf = BytesIO()
+        document.save(buf)
+        result = ingest_uploaded_file(
+            self.state, filename="private.docx", content=buf.getvalue(), actor="operator",
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        self.assertIn("PrivateCell", result.knowledge_items[0].summary)
+        self.upload("VisiblePassage", "allowed.txt")
+        for restriction, language, fmt in product(
+            ("disabled", "source", "item"), ("es-MX", "en"), ("docx", "pdf"),
+        ):
+            with self.subTest(restriction=restriction, language=language, fmt=fmt):
+                state = self.state.model_copy(deep=True)
+                state.report_output_language = language
+                heading = "Madurez de la evidencia" if language == "es-MX" else "Evidence maturity"
+                state.report = f"# {heading}\nReview pending."
+                source_id = result.knowledge_items[0].source_id
+                source = next(s for s in state.knowledge_layer.sources if s.source_id == source_id)
+                item = next(i for i in state.knowledge_layer.items if i.source_id == source_id)
+                if restriction == "disabled":
+                    source.enabled = False
+                elif restriction == "source":
+                    source.sensitivity = "restricted"
+                else:
+                    item.sensitivity = "restricted"
+                before = state.model_dump_json()
+                text = export_text(state, "client_dossier", fmt)
+                self.assertEqual(state.model_dump_json(), before)
+                for forbidden in ("PrivateCell", "PrivateHeading", "private.docx"):
+                    self.assertNotIn(forbidden, text)
+                self.assertIn("allowed.txt", text)
+                self.assertIn("VisiblePassage", text)
+
+    def test_fallback_does_not_recover_document_text_via_title_or_imported_rows(self):
+        self.upload("HiddenFirstLine", "notes.txt")
+        result = ingest_uploaded_file(
+            self.state, filename="private.csv", media_type="text/csv", actor="operator",
+            content=b"label\nHiddenImportedRow\n", import_mode="structured_import",
+            mapping=[CSVColumnMapping(column="label", target_type="evidence", target_field="title")],
+        )
+        self.assertEqual(self.state.imported_evidence[0].title, "HiddenImportedRow")
+        result.knowledge_items[0].sensitivity = "restricted"
+        self.state.report = "# Decision\nReview pending."
+        policy = PHASE_RETRIEVAL_POLICIES["report"].prompt_exposure
+        with patch.object(policy, "allowed_text_fields", ["title"]):
+            for fmt in ("docx", "pdf"):
+                text = export_text(self.state, "client_dossier", fmt)
+                self.assertIn("notes.txt", text)
+                for forbidden in ("HiddenFirstLine", "HiddenImportedRow", "private.csv"):
+                    self.assertNotIn(forbidden, text)
+
+    def test_pricing_placeholder_never_uses_a_disabled_source(self):
+        self.upload("Starter tier at $499/month", "pricing.txt")
+        self.state.report = "# Evidence Used\nStarter tier at provisional planning estimate"
+        source = self.state.knowledge_layer.sources[0]
+        for enabled, fmt in product((True, False), ("docx", "pdf")):
+            with self.subTest(enabled=enabled, fmt=fmt):
+                source.enabled = enabled
+                text = export_text(self.state, "client_dossier", fmt)
+                self.assertEqual("$499/month" in text, enabled)
+
+    def test_credential_excerpts_are_omitted_from_client_files_and_fallback(self):
+        examples = (
+            '{"password": "FakePassword here"}',
+            '{"api_key":"FakeKey"}',
+            "Authorization: Basic FakeAuthorization",
+        )
+        markers = []
+        for number, content in enumerate(examples):
+            item_id = self.upload(content, f"notes{number}.txt")
+            markers.append(f"[Evidence: {item_id} | chunk=1]")
+        safe = self.upload("PublicPassage", "safe.txt")
+        markers.append(f"[Evidence: {safe} | chunk=1]")
+        for profile, fmt in product(PROFILES, ("docx", "pdf")):
+            with self.subTest(profile=profile, fmt=fmt):
+                self.state.report = "# Evidence Used\nFindings " + " ".join(markers)
+                text = export_text(self.state, profile, fmt)
+                self.assertIn("«PublicPassage»", text)
+                self.assertEqual(text.count("«"), 1)
+                for number in range(len(examples)):
+                    self.assertIn(f"notes{number}.txt — chunk 1.", text)
+                self.assertNotIn("Fake", text)
+        self.state.report = "# Decision\nReview pending."
+        for fmt in ("docx", "pdf"):
+            text = export_text(self.state, "client_dossier", fmt)
+            self.assertIn("PublicPassage", text)
+            self.assertNotIn("Fake", text)
+
+    def test_split_credential_omits_the_entire_source_excerpt_but_keeps_the_locator(self):
+        prefix, boundary = '{"notes":"', '","password":"'
+        pad = "A" * (UPLOAD_LAYER.document_chunk_chars - len(prefix) - len(boundary))
+        self.upload(prefix + pad + boundary + 'SyntheticSplitValue"}', "split.txt")
+        second = next(i for i in self.state.knowledge_layer.items if i.structured_payload["chunk_index"] == 2)
+        self.assertTrue(second.summary.startswith("SyntheticSplitValue"))
+        marker = f"[Evidence: {second.item_id} | chunk=2]"
+        for profile, fmt in product(PROFILES, ("docx", "pdf")):
+            with self.subTest(profile=profile, fmt=fmt):
+                self.state.report = f"# Evidence Used\nFinding {marker}."
+                text = export_text(self.state, profile, fmt)
+                self.assertNotIn("SyntheticSplitValue", text)
+                self.assertIn("split.txt — chunk 2.", text)
+        self.state.report = "# Decision\nReview pending."
+        for fmt in ("docx", "pdf"):
+            text = export_text(self.state, "client_dossier", fmt)
+            self.assertNotIn("SyntheticSplitValue", text)
+            self.assertIn("split.txt — chunk 2.", text)
+
+    def test_safe_multichunk_quote_requires_complete_authorized_context(self):
+        self.upload("A" * UPLOAD_LAYER.document_chunk_chars + "VisibleTail", "safe.txt")
+        first, second = sorted(self.state.knowledge_layer.items, key=lambda i: i.structured_payload["chunk_index"])
+        marker = f"[Evidence: {second.item_id} | chunk=2]"
+        self.assertIn("«VisibleTail»", _render_document_citations(marker, self.state))
+        first.sensitivity = "restricted"
+        result = _render_document_citations(marker, self.state)
+        self.assertNotIn("VisibleTail", result)
+        self.assertIn("safe.txt — chunk 2.", result)
+
     def test_spreadsheet_citation_keeps_the_validated_sheet_and_row_range(self):
         workbook = Workbook()
         workbook.active.title = "Q1"
@@ -110,6 +232,14 @@ class TestDocumentCitationExports(unittest.TestCase):
             _render_document_citations(marker.replace("Q1", "Q2"), self.state),
             "[Referencia sin resolver]",
         )
+
+        for report in (f"# Evidence Used\nResult {marker}.", "# Decisión\nPor confirmar."):
+            self.state.report = report
+            for fmt in ("docx", "pdf"):
+                with self.subTest(explicit_marker=marker in report, fmt=fmt):
+                    text = export_text(self.state, "client_dossier", fmt)
+                    self.assertIn("[Fuente 1] metrics.xlsx — hoja Q1, filas 1-1.", text)
+                    self.assertNotIn("Headers:", text)
 
     def test_incorrect_or_restricted_table_citations_remain_unresolved(self):
         table = self.upload("team,rate\nblue,50\n", "rates.csv")

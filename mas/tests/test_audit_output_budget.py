@@ -62,6 +62,7 @@ class TestAuditCompactRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.phase_status["audit"], PhaseStatus.FAILED)
         self.assertIsNone(state.audit)
         self.assertEqual(state.audit_raw, text)
+        self.assertNotIn("audit", state.phase_summaries)
         self.assertEqual(state.phase_failure_details["audit"].category, "output_truncated")
 
     async def test_failed_repair_preserves_its_reason_and_only_the_new_raw_diagnostic(self):
@@ -91,6 +92,26 @@ class TestAuditCompactRecovery(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(state.audit)
                 self.assertEqual(state.audit_raw, truncated.text)
                 self.assertNotIn("audit", state.phase_run_completed_at)
+                self.assertNotIn("audit", state.analysis_input_attestations)
+
+    async def test_refusal_cannot_be_used_as_audit_or_trigger_another_attempt(self):
+        refused = response(json.dumps(make_audit_payload()), "refusal")
+        for repair in (False, True):
+            with self.subTest(repair=repair):
+                state = make_audit_state()
+                state.audit = AuditOutput(top_findings=["Previous result"])
+                attempts = [response("invalid JSON")] if repair else []
+                attempts.append(refused)
+                with (
+                    patch("orchestrator.call_llm", new_callable=AsyncMock, side_effect=attempts) as provider,
+                    patch("priors.get_prior_hint", new_callable=AsyncMock, return_value=""),
+                ):
+                    await run_phase_node(state, "audit")
+                self.assertEqual(provider.await_count, len(attempts))
+                self.assertEqual(state.phase_status["audit"], PhaseStatus.FAILED)
+                self.assertEqual(state.phase_failure_details["audit"].category, "incomplete_output")
+                self.assertIsNone(state.audit)
+                self.assertEqual(state.audit_raw, "invalid JSON" if repair else None)
                 self.assertNotIn("audit", state.analysis_input_attestations)
 
     async def test_invalid_json_without_cutoff_keeps_parse_diagnostic(self):

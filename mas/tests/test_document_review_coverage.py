@@ -124,10 +124,15 @@ class TestDocumentReviewCoverage(unittest.TestCase):
             with self.subTest(issue=issue):
                 state = self.state.model_copy(deep=True)
                 items = state.knowledge_layer.items
+                # Stored order depends on generated IDs, not document order.
+                doc = {i.structured_payload["chunk_index"]: i for i in items
+                       if i.structured_payload["filename"] == "technical.docx"}
                 if issue == "duplicate":
-                    items[1].structured_payload["chunk_index"] = 1
+                    doc[2].structured_payload["chunk_index"] = 1
+                elif issue == "tail":
+                    items.remove(doc[max(doc)])
                 else:
-                    items.pop(-2 if issue == "tail" else -1)
+                    items.remove(next(i for i in items if i.structured_payload["filename"] == "executive.txt"))
                 with self.assertRaisesRegex(DocumentCoverageError, "missing or duplicated"):
                     build_report_prompt(state)
 
@@ -135,8 +140,9 @@ class TestDocumentReviewCoverage(unittest.TestCase):
         for target in ("item", "source"):
             with self.subTest(target=target):
                 state = self.state.model_copy(deep=True)
-                item = state.knowledge_layer.items[0]
-                restricted = item if target == "item" else state.knowledge_layer.sources[0]
+                item = next(i for i in state.knowledge_layer.items if "START_MARKER" in i.summary)
+                source = next(s for s in state.knowledge_layer.sources if s.source_id == item.source_id)
+                restricted = item if target == "item" else source
                 restricted.sensitivity = "restricted"
                 before = state.model_dump_json()
                 result = _render_document_citations(f"[Evidence: {item.item_id} | chunk=1]", state)

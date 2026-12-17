@@ -1810,7 +1810,7 @@ SYSTEM_THRESHOLD_LABEL_EN = "System-proposed threshold, pending validation"
 SYSTEM_THRESHOLD_LABEL_ES = "Umbral propuesto por el sistema, pendiente de validación"
 
 
-def _decision_memo_proposed_threshold_labels(output_language: str) -> tuple[str, ...]:
+def _decision_memo_proposed_threshold_labels(output_language: str = "") -> tuple[str, ...]:
     # Historical reports can still contain operator-labelled proposals.
     return (
         SYSTEM_THRESHOLD_LABEL_EN, SYSTEM_THRESHOLD_LABEL_ES,
@@ -2375,6 +2375,16 @@ _DECISION_MEMO_CLAUSE_SPLIT = re.compile(
     r"|(?<![0-9]),|,(?![0-9])"
     r"|\s+[—–]\s+"
     r"|\.\s+"
+    r"|(?P<join>(?i:(?<!\S)(?:and|or|but|while|whereas|yet|y|e|o|u|pero|aunque|mientras que)\s+))"
+)
+
+# Ranges and lists of limits can share one threshold label, as in
+# "between 20% and 30%" or "at least 20% and at most 30%".
+_DECISION_MEMO_LIMIT_CONTINUATION = re.compile(
+    r"[*_`]*(?:[+−-]?[\d$€£<>≤≥=]|(?:at (?:least|most)|(?:no )?(?:less|more) than|"
+    r"above|below|under|over|up to|al menos|como m[ií]nimo|como m[aá]ximo|"
+    r"(?:no )?(?:m[aá]s|menos) del?|por (?:encima|debajo) del?|hasta)\b)",
+    re.I,
 )
 
 
@@ -2413,12 +2423,30 @@ def _decision_memo_claim_clauses(line: str) -> list[str]:
     # clause boundaries. Consume the whole marker before matching separators.
     from cdp.citation_format import EVIDENCE_CITATION_MARKER_REGEX
 
+    labels = tuple(_decision_memo_normalized_text(label) for label in _decision_memo_proposed_threshold_labels())
     clauses = []
     start = 0
     for match in re.finditer(EVIDENCE_CITATION_MARKER_REGEX + "|" + _DECISION_MEMO_CLAUSE_SPLIT.pattern, text):
-        if match.group("evidence_id") is None:
-            clauses.append(text[start:match.start()].strip())
-            start = match.end()
+        if match.group("evidence_id") is not None:
+            continue
+        clause = text[start:match.start()].strip()
+        if match.group("join"):
+            # Split only at a threshold boundary. A shared operator label or
+            # citation can still support multiple facts on the same side.
+            if not re.search(r"\d", clause):
+                continue
+            left = _decision_memo_normalized_text(clause)
+            right = text[match.end():]
+            if any(label in left for label in labels):
+                if _DECISION_MEMO_LIMIT_CONTINUATION.match(right):
+                    continue
+                # The article is optional in "entre el 10% y el 20%".
+                if re.search(r"\bentre\b", left) and re.match(r"el\s+\d", right, re.I):
+                    continue
+            elif not _decision_memo_normalized_text(right).startswith(labels):
+                continue
+        clauses.append(clause)
+        start = match.end()
     clauses.append(text[start:].strip())
     clauses = [clause for clause in clauses if clause]
     return clauses or [str(line or "")]
@@ -3776,8 +3804,12 @@ def _line_has_protected_export_reference(value: str) -> bool:
 
 
 def _protect_export_fragments(value: str) -> tuple[str, list[str]]:
+    from cdp.citation_format import EVIDENCE_CITATION_MARKER_REGEX
+
     fragments: list[str] = []
+    # Keep sheet/row separators intact until the exporter checks the locator.
     pattern = re.compile(
+        EVIDENCE_CITATION_MARKER_REGEX + "|"
         r"https?://[^\s)>\]]+|file://[^\s)>\]]+|upload:[^\s|)>\]]+|"
         r"storage:[^\s|)>\]]+|upload_store[\\/][^\n|)>\]]+|"
         r"\b[A-Za-z]:[\\/][^\n|)>\]]+|\\\\[^\n|)>\]]+"

@@ -33,7 +33,8 @@ from state import (
     validate_strategy_payload,
 )
 from config import PHASE_ORDER, GATE_CONFIGS, FRAMEWORKS_BY_PHASE
-from llm_client import call_llm, first_json_root, parse_json, LLMResponse
+from llm_client import call_llm, estimate_cost, first_json_root, parse_json, LLMResponse
+from runtime.provider_gateway import UsageAwareHook
 from cdp.citation_format import EVIDENCE_CITATION_MARKER_FORMAT
 from knowledge.citations import projected_citation
 from decision_objects import ensure_decision_objects
@@ -71,6 +72,7 @@ logger = logging.getLogger(__name__)
 
 PHASE_FAILURE_SUMMARY_MAX_LENGTH = 320
 CORE_STRUCTURED_VALIDATION_PHASES = frozenset(("classify", "gauntlet", "audit", "strategy", "monitor", "sqi"))
+GUARDED_OUTPUT_PHASES = frozenset({"audit", "monitor", "report"})
 POLICY_FAILURE_CATEGORIES = frozenset(("policy", "kill_switch", "budget", "breaker", "approval"))
 PROVIDER_QUOTA_DIAGNOSTIC_MESSAGE = "Provider quota prevented a usable phase response."
 PROVIDER_ERROR_DIAGNOSTIC_MESSAGE = "Provider call failed before usable phase output was returned."
@@ -2092,15 +2094,9 @@ def _record_prerequisite_failure(
     reason: str,
 ) -> None:
     """Fail one requested phase and stale any outputs that depend on it."""
-    _clear_phase_authoritative_output(state, phase)
-    downstream = invalidate_downstream(state, phase)
-    for dependent in downstream:
-        _clear_phase_authoritative_output(state, dependent)
-        _clear_invalidated_phase_lifecycle(state, dependent)
+    _invalidate_phase_outputs(state, phase)
     state.phase_status[phase] = PhaseStatus.FAILED
     state.phase_confidence[phase] = 0.0
-    state.phase_summaries.pop(phase, None)
-    state.phase_run_completed_at.pop(phase, None)
     _record_phase_failure(
         state,
         phase,
@@ -2706,6 +2702,11 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
         _record_prerequisite_failure(state, phase, prerequisite_reason)
         return state
 
+    # Replacements revoke the prior result before policy, evidence or
+    # configuration can block execution. Keep the generation log for history.
+    if phase in GUARDED_OUTPUT_PHASES:
+        _invalidate_phase_outputs(state, phase)
+
     # ═══ v4.3 POLICY GATE — runs BEFORE the LLM call ═══
     # Lazy import to avoid circular dependency if state.py changes
     from policy import (
@@ -2816,7 +2817,7 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
                 _phase_retrieval_context_with_attestation(state, phase)
             )
         except DocumentCoverageError as exc:
-            _invalidate_failed_phase_output(state, phase)
+            _invalidate_phase_outputs(state, phase)
             state.phase_status[phase] = PhaseStatus.FAILED
             state.phase_confidence[phase] = 0.0
             _record_phase_failure(state, phase, "document_coverage_incomplete", str(exc))
@@ -2860,16 +2861,31 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
 
     system = build_system_prompt(phase, json_mode=is_json, calibration_hint=calibration_hint)
 
-    async def _pre_attempt_governance(_config):
-        attempt_decision = policy_gate(state, phase, reversibility)
-        if attempt_decision.allowed:
-            return None
-        return {
-            "reason": attempt_decision.reason,
-            "category": attempt_decision.breach_category or "policy",
-        }
+    def _pre_attempt_governance(user_prompt: str) -> UsageAwareHook:
+        # Same conservative text estimate as evals/rejudge_budget.py: one
+        # token per UTF-8 byte plus room for framing. Only actual usage is billed.
+        input_tokens = len(system.encode()) + len(user_prompt.encode()) + 4096
 
-    def _log_llm_route(response: LLMResponse) -> None:
+        @UsageAwareHook
+        async def check(config, pending_tokens, pending_cost):
+            tokens, cost = pending_tokens, pending_cost
+            if config is not None:
+                planned = estimate_cost(config.model, input_tokens, config.max_tokens)
+                if planned <= 0:
+                    return {"reason": "No cost estimate for selected model", "category": "budget"}
+                tokens += input_tokens + config.max_tokens
+                cost += planned
+            decision = policy_gate(
+                state, phase, reversibility,
+                incremental_tokens=tokens, incremental_cost_usd=cost,
+            )
+            if not decision.allowed:
+                return {"reason": decision.reason, "category": decision.breach_category or "policy"}
+            return None
+
+        return check
+
+    def _record_call(response: LLMResponse) -> None:
         log_policy_event(state, "llm_route", {
             "phase": phase,
             "task_profile": getattr(response, "task_profile", ""),
@@ -2894,23 +2910,22 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
             "latency_ms": getattr(response, "latency_ms", 0) or 0,
         })
 
-    # Call LLM
+        # A blocked fallback may still carry billed usage from earlier
+        # attempts. Only a refusal before the first attempt consumes nothing.
+        if _is_policy_failure_response(response) and not response.attempt_count:
+            return
+        record_consumption_to_state(
+            state, response.total_tokens, response.cost_usd, success=response.ok,
+        )
+
     response: LLMResponse = await call_llm(
         phase,
         system,
         prompt,
         project_id=state.project_id,
-        before_attempt=_pre_attempt_governance,
+        before_attempt=_pre_attempt_governance(prompt),
     )
-    _log_llm_route(response)
-
-    # v4.3: record budget consumption regardless of success
-    try:
-        tokens = getattr(response, "total_tokens", 0) or 0
-        cost_usd = getattr(response, "cost_usd", 0.0) or 0.0
-        record_consumption_to_state(state, tokens, cost_usd, success=response.ok)
-    except Exception as e:
-        logger.debug(f"budget consumption recording failed ({e})")
+    _record_call(response)
 
     if _reject_phase_response(state, phase, response):
         return state
@@ -2988,16 +3003,10 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
             retry_response = await call_llm(
                 phase, system, retry_prompt,
                 project_id=state.project_id,
-                before_attempt=_pre_attempt_governance,
+                before_attempt=_pre_attempt_governance(retry_prompt),
             )
             repair_attempted = True
-            _log_llm_route(retry_response)
-            try:
-                rt_tokens = getattr(retry_response, "total_tokens", 0) or 0
-                rt_cost = getattr(retry_response, "cost_usd", 0.0) or 0.0
-                record_consumption_to_state(state, rt_tokens, rt_cost, success=retry_response.ok)
-            except Exception as e:
-                logger.debug(f"retry consumption recording failed ({e})")
+            _record_call(retry_response)
 
             if phase in {"audit", "monitor"} and _reject_phase_response(state, phase, retry_response):
                 if phase == "audit":
@@ -3109,16 +3118,10 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
                     retry_response = await call_llm(
                         phase, system, retry_prompt,
                         project_id=state.project_id,
-                        before_attempt=_pre_attempt_governance,
+                        before_attempt=_pre_attempt_governance(retry_prompt),
                     )
                     repair_attempted = True
-                    _log_llm_route(retry_response)
-                    try:
-                        rt_tokens = getattr(retry_response, "total_tokens", 0) or 0
-                        rt_cost = getattr(retry_response, "cost_usd", 0.0) or 0.0
-                        record_consumption_to_state(state, rt_tokens, rt_cost, success=retry_response.ok)
-                    except Exception as e:
-                        logger.debug(f"retry consumption recording failed ({e})")
+                    _record_call(retry_response)
 
                     initial_response_text = response.text
                     response = retry_response
@@ -3217,7 +3220,7 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
                     state.seal_date = date.today().isoformat()
         else:
             if phase in {"audit", "monitor"}:
-                _invalidate_failed_phase_output(state, phase)
+                _invalidate_phase_outputs(state, phase)
             if phase == "audit" and response.ok and response.stop_reason == "max_tokens":
                 failure_category = "output_truncated"
                 failure_message = (
@@ -3304,9 +3307,9 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
         state.phase_confidence[phase] = 1.0
         _clear_phase_failure(state, phase)
 
-    # Generate compressed summary for downstream context
-    state.phase_summaries[phase] = summarize_phase_output(phase, state)
+    # A failed replacement must not recreate a summary from raw diagnostics.
     if state.phase_status.get(phase) == PhaseStatus.COMPLETED:
+        state.phase_summaries[phase] = summarize_phase_output(phase, state)
         state.phase_run_completed_at[phase] = datetime.now().isoformat()
     ensure_decision_objects(state, trigger=f"phase:{phase}")
 
@@ -3423,8 +3426,8 @@ async def run_workflow_sequence(
     return state
 
 
-def _invalidate_failed_phase_output(state: ProjectState, phase: str) -> None:
-    """Discard a failed replacement and its dependents, retaining audit history."""
+def _invalidate_phase_outputs(state: ProjectState, phase: str) -> None:
+    """Revoke the current output and its dependents, retaining audit history."""
     for name in (phase, *invalidate_downstream(state, phase)):
         _clear_phase_authoritative_output(state, name)
         _clear_invalidated_phase_lifecycle(state, name)
@@ -3440,7 +3443,7 @@ def _reject_phase_response(
         EMPTY_PROVIDER_OUTPUT, OUTPUT_TOKEN_EXHAUSTED, classify_unusable_output,
     )
 
-    guarded = phase in {"audit", "monitor", "report"}
+    guarded = phase in GUARDED_OUTPUT_PHASES
     # An empty completion is a typed failure from the adapters. Preserve quota
     # or policy errors even when they also arrive without text.
     error_type = response.error_type
@@ -3461,6 +3464,11 @@ def _reject_phase_response(
     elif guarded and error_type == EMPTY_PROVIDER_OUTPUT:
         category = "empty_output"
         message = f"Phase {phase} returned empty output; no result was accepted."
+    elif response.ok and guarded and response.stop_reason not in {"", "end_turn", "max_tokens"}:
+        # Adapters normalize stop reasons. Historical responses may omit one.
+        # A refusal or a request to continue can include syntactically valid JSON.
+        category = "incomplete_output"
+        message = f"Phase {phase} stopped before completion ({response.stop_reason}). No result was accepted."
     elif response.ok:
         return False
     elif _is_policy_failure_response(response):
@@ -3468,7 +3476,7 @@ def _reject_phase_response(
     else:
         category, message = _provider_failure_diagnostic(response)
     if guarded:
-        _invalidate_failed_phase_output(state, phase)
+        _invalidate_phase_outputs(state, phase)
     elif phase == "strategy" and response.text:
         state.strategy_raw = response.text
     logger.error("Phase %s failed: %s", phase, category)

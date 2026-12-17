@@ -173,13 +173,74 @@ class TestCompletionGuard(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(assess_report_freshness(state, current_version="test-build").status, "no_report")
                 self.assertTrue(any(e["event_type"] == "report_generated" for e in state.policy_audit_log))
 
-    async def test_kill_switch_still_blocks_provider(self):
+    async def test_blocked_replacement_revokes_current_report_and_preserves_generation_history(self):
+        import api
+
+        for phase in ("audit", "monitor", "report"):
+            for block in ("kill_switch", "budget"):
+                with self.subTest(phase=phase, block=block):
+                    state = state_for(phase)
+                    event = {
+                        "event_type": "report_generated",
+                        "details": build_report_generation_metadata(state.report, code_version="test-build"),
+                    }
+                    state.policy_audit_log.append(event)
+                    self.assertTrue(assess_report_freshness(state, current_version="test-build").is_fresh)
+                    if block == "kill_switch":
+                        state.kill_switch_active = True
+                    else:
+                        state.budget_consumed["llm_call_count"] = state.budget_caps["max_llm_calls"]
+                    with patch("orchestrator.call_llm", new_callable=AsyncMock) as provider:
+                        await run_phase_node(state, phase)
+                    provider.assert_not_awaited()
+                    self.assertEqual(state.phase_status[phase], PhaseStatus.FAILED)
+                    self.assertEqual(state.phase_failure_details[phase].category, "policy_blocked")
+                    self.assert_output_cleared(state, phase)
+                    self.assert_output_cleared(state, "report")
+                    if phase != "report":
+                        self.assertEqual(state.phase_status["report"], PhaseStatus.STALE)
+                    self.assertEqual(assess_report_freshness(state, current_version="test-build").status, "no_report")
+                    self.assertIn(event, state.policy_audit_log)
+                    with patch.object(api.store, "load", new_callable=AsyncMock, return_value=state):
+                        with self.assertRaises(api.HTTPException) as missing:
+                            await api.get_report(state.project_id)
+                    self.assertEqual(missing.exception.status_code, 404)
+
+    async def test_prerequisite_rejection_clears_previous_report_attestation(self):
         state = state_for("report")
-        state.kill_switch_active = True
+        state.phase_status["monitor"] = PhaseStatus.FAILED
         with patch("orchestrator.call_llm", new_callable=AsyncMock) as provider:
             await run_phase_node(state, "report")
         provider.assert_not_awaited()
-        self.assertEqual(state.phase_status["report"], PhaseStatus.FAILED)
+        self.assertEqual(state.phase_failure_details["report"].category, "prerequisite_failed")
+        self.assert_output_cleared(state, "report")
+
+    async def test_report_rejects_partial_text_with_non_completion_stop(self):
+        for reason in ("refusal", "content_filter", "pause_turn", "tool_use", "stop_sequence", "unknown-reason"):
+            with self.subTest(reason=reason):
+                partial = response("Visible fragment from provider", reason)
+                state, provider = await self.invoke("report", [partial])
+                self.assertEqual(provider.await_count, 1)
+                self.assertEqual(state.phase_status["report"], PhaseStatus.FAILED)
+                detail = state.phase_failure_details["report"]
+                self.assertEqual(detail.category, "incomplete_output")
+                self.assertIn(partial.stop_reason, detail.message)
+                self.assertNotIn(partial.text, detail.message)
+                self.assertNotIn("unknown-reason", detail.message)
+                self.assert_output_cleared(state, "report")
+                self.assertFalse(any(e["event_type"] == "report_generated" for e in state.policy_audit_log))
+
+    async def test_monitor_rejects_valid_json_on_refusal_even_during_repair(self):
+        payload = state_for("monitor").monitor.model_dump_json()
+        for repair in (False, True):
+            with self.subTest(repair=repair):
+                attempts = [response("bad JSON")] if repair else []
+                attempts.append(response(payload, "refusal"))
+                state, provider = await self.invoke("monitor", attempts)
+                self.assertEqual(provider.await_count, len(attempts))
+                self.assertEqual(state.phase_failure_details["monitor"].category, "incomplete_output")
+                self.assert_output_cleared(state, "monitor")
+                self.assert_output_cleared(state, "report")
 
 
 if __name__ == "__main__":

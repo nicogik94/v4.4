@@ -539,6 +539,58 @@ class TestReportQualityHelpers(unittest.TestCase):
             )
             self.assertEqual(findings, [])
 
+    def test_conjunction_separates_observed_figures_from_a_proposed_threshold(self):
+        marker = "[Evidence: metric | sheet=Research and Design;row=1-3]"
+        for language, label, join, fact, claim in (
+            ("es-MX", report_quality.SYSTEM_THRESHOLD_LABEL_ES, "y",
+             "Hecho proporcionado por el operador", "la conversión fue del 73%"),
+            ("en", report_quality.SYSTEM_THRESHOLD_LABEL_EN, "and",
+             "Operator-supplied fact", "conversion was 73%"),
+            ("es-MX", "Umbral propuesto por el operador", "pero",
+             "Hecho proporcionado por el operador", "la conversión fue del 73,5%"),
+            ("en", "Proposed operator threshold", "while",
+             "Operator-supplied fact", "conversion was 73.5%"),
+        ):
+            threshold = f"{label}: 20%"
+            for line in (f"{threshold} {join} {claim}", f"{claim} {join} {threshold}"):
+                with self.subTest(line=line):
+                    findings = []
+                    report_quality._decision_memo_check_unsupported_numeric_claims(findings, line, set(), language)
+                    self.assertEqual([f.excerpt for f in findings], [claim])
+            for supported in (f"{fact}: {claim}", f"{claim} {marker}"):
+                line = f"{threshold} {join} {supported}"
+                with self.subTest(line=line):
+                    findings = []
+                    report_quality._decision_memo_check_unsupported_numeric_claims(findings, line, {marker}, language)
+                    self.assertEqual(findings, [])
+
+    def test_conjunction_preserves_ranges_lists_and_shared_support(self):
+        for language, line in (
+            ("es-MX", f"{report_quality.SYSTEM_THRESHOLD_LABEL_ES}: entre 10,5% y 20,5%"),
+            ("es-MX", f"{report_quality.SYSTEM_THRESHOLD_LABEL_ES}: entre el 10% y el 20%"),
+            ("en", f"{report_quality.SYSTEM_THRESHOLD_LABEL_EN}: between -20% and -10%"),
+            ("en", f"{report_quality.SYSTEM_THRESHOLD_LABEL_EN}: between $1,200 and $2,400"),
+            ("es-MX", "Umbral propuesto por el operador: más de 10% y menos de 20%"),
+            ("en", "Proposed operator threshold: at least 20% and at most 30%"),
+            ("en", "Proposed operator threshold: conversion and retention above 20%"),
+            ("en", "Proposed operator threshold: 20% for A and 30% for B"),
+            ("en", "Proposed operator threshold: 20% and Operator-supplied fact: conversion 73% and retention 50%"),
+        ):
+            with self.subTest(line=line):
+                findings = []
+                report_quality._decision_memo_check_unsupported_numeric_claims(findings, line, set(), language)
+                self.assertEqual(findings, [])
+
+    def test_joined_derived_period_is_not_covered_by_the_threshold(self):
+        for language, line, claim in (
+            ("es-MX", "Umbral propuesto por el operador: 20% y ", "el período de recuperación es de 6,4 meses"),
+            ("en", "Proposed operator threshold: 20% but ", "current payback is 8 months"),
+        ):
+            with self.subTest(claim=claim):
+                findings = []
+                report_quality._decision_memo_check_derived_financial_claims(findings, line + claim, language)
+                self.assertEqual([f.excerpt for f in findings], [claim])
+
     def test_decision_memo_threshold_label_still_exempts_its_own_period(self):
         state = _english_decision_memo_state(
             _english_decision_memo_report(

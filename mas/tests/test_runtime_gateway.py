@@ -13,7 +13,7 @@ if str(ROOT) not in sys.path:
 
 import llm_client  # noqa: E402
 from config import MODEL_ROUTING, ModelConfig, Provider  # noqa: E402
-from extensions.runtime import GatewayRequest, ProviderSelection, RoutingConfig, RoutingContext  # noqa: E402
+from extensions.runtime import GatewayRequest, GatewayResponse, ProviderSelection, RoutingConfig, RoutingContext  # noqa: E402
 from runtime.cache import InMemorySemanticCache, NoOpSemanticCache  # noqa: E402
 from runtime.provider_gateway import (  # noqa: E402
     AUTH_ERROR,
@@ -461,25 +461,38 @@ class TestProviderGateway(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.selection_reason, "phase_routing")
         self.assertFalse(response.cache_hit)
 
-    async def test_explicit_retry_never_replays_an_output_cutoff(self):
+    async def test_explicit_retry_never_replays_an_incomplete_response(self):
+        for phase in ("audit", "monitor", "report"):
+            for reason in ("max_tokens", "refusal", "content_filter", "pause_turn", "tool_use", "other"):
+                with self.subTest(phase=phase, reason=reason):
+                    await self._assert_incomplete_not_cached(phase, reason)
+
+    async def _assert_incomplete_not_cached(self, phase, reason):
         executor = AsyncMock(side_effect=[
-            SimpleNamespace(text="incomplete", stop_reason="max_tokens"),
+            SimpleNamespace(text="incomplete", stop_reason=reason),
             SimpleNamespace(text="complete", stop_reason="end_turn"),
         ])
+        cache = InMemorySemanticCache()
+        cache.put("legacy", GatewayResponse(text="old fragment", stop_reason=reason))
         gateway = DefaultProviderGateway(
             anthropic_executor=executor, openai_executor=AsyncMock(),
-            cache=InMemorySemanticCache(), breaker=_BreakerStub(),
+            cache=cache, breaker=_BreakerStub(),
             routing_config=RoutingConfig(cache_enabled=True, cache_ttl_seconds=60),
             max_retries=1,
         )
         request = GatewayRequest(
-            phase="report", system_prompt="system", user_prompt="identical prompt",
-            routing_context=RoutingContext(phase="report"), allow_cache=True, project_id="retry",
+            phase=phase, system_prompt="system", user_prompt="identical prompt",
+            routing_context=RoutingContext(phase=phase), allow_cache=True, project_id="retry",
+            cache_key="legacy",
         )
         first = await gateway.call(request)
+        self.assertFalse(first.cache_hit)
+        self.assertEqual(first.text, "incomplete")
+        stored = cache.get("legacy").response
+        self.assertTrue(stored is None or stored.text != "incomplete")
         second = await gateway.call(request)
         third = await gateway.call(request)
-        self.assertEqual(first.stop_reason, "max_tokens")
+        self.assertEqual(first.stop_reason, reason)
         self.assertFalse(second.cache_hit)
         self.assertEqual(second.text, "complete")
         self.assertTrue(third.cache_hit)
@@ -1826,6 +1839,72 @@ class TestUnusableOutputGatewayContract(unittest.IsolatedAsyncioTestCase):
 
 class _ExecutorMustNotRun(BaseException):
     """Raised by a test double for a candidate that must never be executed."""
+
+
+class TestProjectAttemptBudget(unittest.IsolatedAsyncioTestCase):
+    """Exercise the real routing and budget checks with local executors only."""
+
+    async def _report(self, *, cap=25.0, spent=0.0, token_cap=2_000_000,
+                      first=None, data="", retries=1):
+        from orchestrator import run_phase_node
+        from tests.test_monitor_report_output_budget import state_for
+
+        state = state_for("report")
+        state.data = data
+        state.budget_caps.update(max_total_cost_usd=cap, max_total_tokens=token_cap)
+        state.budget_consumed["total_cost_usd"] = spent
+        done = SimpleNamespace(text="Complete.", stop_reason="end_turn",
+                               input_tokens=20, output_tokens=10, cost_usd=0.001)
+        executor = AsyncMock(side_effect=[first, done] if first else [done])
+        gateway = DefaultProviderGateway(
+            anthropic_executor=executor, openai_executor=AsyncMock(),
+            cache=NoOpSemanticCache(), breaker=_BreakerStub(),
+            routing_config=RoutingConfig(task_profile_candidates={
+                "report_synthesis": ["phase_default", "anthropic:claude-opus-4-6"],
+            }),
+            provider_availability={"anthropic": True}, max_retries=retries,
+            sleep=AsyncMock(),
+        )
+        with (
+            patch("llm_client._get_provider_gateway", return_value=gateway),
+            patch("llm_client.run_shadow_evaluation"),
+            patch("priors.get_prior_hint", new_callable=AsyncMock, return_value=""),
+        ):
+            await run_phase_node(state, "report")
+        return state, executor.await_count
+
+    async def test_exhausted_or_insufficient_budget_never_starts_an_attempt(self):
+        for kwargs in ({"spent": 25.0}, {"spent": 24.99}, {"token_cap": 12000},
+                       {"cap": 0.40, "data": "á" * 50000}):
+            with self.subTest(params=tuple(kwargs)):
+                state, attempts = await self._report(**kwargs)
+                self.assertEqual(attempts, 0)
+                self.assertEqual(state.phase_failure_details["report"].category, "policy_blocked")
+                self.assertEqual(state.budget_consumed["llm_call_count"], 0)
+                self.assertEqual(state.budget_consumed["total_cost_usd"], kwargs.get("spent", 0.0))
+
+    async def test_fallback_checks_price_of_new_model_and_usage_pending_settlement(self):
+        # An unusable response can be billed. The more expensive fallback
+        # must fit *in addition to* that bill, even before call_llm returns.
+        first = SimpleNamespace(text="", stop_reason="max_tokens", input_tokens=1000,
+                                output_tokens=12000, cost_usd=0.183)
+        for cap in (0.29, 0.48):
+            with self.subTest(cap=cap):
+                state, attempts = await self._report(cap=cap, first=first)
+                self.assertEqual(attempts, 1)
+                self.assertEqual(state.phase_failure_details["report"].category, "policy_blocked")
+                self.assertEqual(state.budget_consumed["llm_call_count"], 1)
+                self.assertEqual(state.budget_consumed["total_tokens"], 13000)
+                self.assertAlmostEqual(state.budget_consumed["total_cost_usd"], 0.183)
+
+    async def test_reservation_is_not_billed_or_carried_across_free_retries(self):
+        transient = SimpleNamespace(text="", error="retry", error_type=RATE_LIMITED)
+        state, attempts = await self._report(cap=0.29, first=transient, retries=2)
+        self.assertEqual(attempts, 2)
+        self.assertEqual(state.report, "Complete.")
+        self.assertEqual(state.budget_consumed["llm_call_count"], 1)
+        self.assertEqual(state.budget_consumed["total_tokens"], 30)
+        self.assertAlmostEqual(state.budget_consumed["total_cost_usd"], 0.001)
 
 
 class TestLogicalCallUsageAccounting(unittest.IsolatedAsyncioTestCase):
