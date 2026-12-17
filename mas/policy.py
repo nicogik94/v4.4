@@ -202,7 +202,8 @@ def check_budget(consumed: BudgetConsumed, caps: BudgetCaps,
     Returns allowed=False if the call should be blocked.
     """
     # Token cap
-    if consumed.total_tokens + incremental_tokens > caps.max_total_tokens:
+    if (consumed.total_tokens >= caps.max_total_tokens
+            or consumed.total_tokens + incremental_tokens > caps.max_total_tokens):
         return BudgetCheckResult(
             allowed=False,
             breach_reason=f"would exceed max_total_tokens cap ({caps.max_total_tokens})",
@@ -210,7 +211,8 @@ def check_budget(consumed: BudgetConsumed, caps: BudgetCaps,
         )
 
     # Cost cap
-    if consumed.total_cost_usd + incremental_cost_usd > caps.max_total_cost_usd:
+    if (consumed.total_cost_usd >= caps.max_total_cost_usd
+            or consumed.total_cost_usd + incremental_cost_usd > caps.max_total_cost_usd):
         return BudgetCheckResult(
             allowed=False,
             breach_reason=f"would exceed max_total_cost_usd cap (${caps.max_total_cost_usd:.2f})",

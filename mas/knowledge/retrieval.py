@@ -30,7 +30,12 @@ PHASE_SEQUENCE = (
     "monitor",
     "report",
 )
-PROMPT_FACING_RETRIEVAL_PHASES = ("audit", "strategy")
+PROMPT_FACING_RETRIEVAL_PHASES = ("audit", "strategy", "report")
+
+
+class DocumentCoverageError(ValueError):
+    """Document context is incomplete; do not run a document audit on excerpts."""
+
 
 TRUST_TIER_RANK = {
     "untrusted": 0,
@@ -72,6 +77,8 @@ class PromptExposurePolicy(BaseModel):
     max_summary_chars: int = 420
     max_fact_value_chars: int = 120
     max_facts_per_item: int = 6
+    max_document_items: int = 160
+    max_document_context_chars: int = 160_000
     note: str = "Whitelisted projection only; no raw payload dumps."
 
 
@@ -137,6 +144,7 @@ class PhaseKnowledgeRetrievalView(BaseModel):
     policy: PhaseRetrievalPolicy
     eligible_items: list[RetrievalEligibleItem] = Field(default_factory=list)
     blocked_items: list[RetrievalBlockedItem] = Field(default_factory=list)
+    document_coverage_errors: list[str] = Field(default_factory=list)
     overview: str = ""
 
 
@@ -264,10 +272,26 @@ def evaluate_phase_retrieval(
 
     ranked_eligible: list[tuple[tuple[str, str], RetrievalEligibleItem]] = []
     blocked: list[RetrievalBlockedItem] = []
+    document_order: dict[str, tuple[str, str, int]] = {}
+    document_lengths: dict[str, int] = {}
+    document_indices: dict[str, list[int]] = {}
+    coverage_errors: list[str] = []
     for item in (state.knowledge_layer.items if state.knowledge_layer else []) or []:
         source = get_source_entry(state, item.source_id)
+        document_context = (
+            policy.phase in PROMPT_FACING_RETRIEVAL_PHASES
+            and source is not None
+            and source.source_kind == "uploaded_file"
+            and (item.structured_payload or {}).get("category") == "uploaded_document"
+        )
         source_status = evaluate_source_status(state, item.source_id, now=now)
         blocked_reasons = _blocked_reasons(state, item, source_status, source, policy)
+        if document_context:
+            index = item.structured_payload.get("chunk_index")
+            if type(index) is not int or index < 1 or not item.summary.strip():
+                blocked_reasons.append("invalid_document_chunk")
+            else:
+                document_indices.setdefault(item.source_id, []).append(index)
         projection = None
         if not blocked_reasons and source is not None:
             projection = project_knowledge_item(
@@ -276,7 +300,10 @@ def evaluate_phase_retrieval(
                 allowed_text_fields=policy.prompt_exposure.allowed_text_fields,
                 allowed_structured_keys=policy.prompt_exposure.allowed_structured_keys,
                 max_title_chars=policy.prompt_exposure.max_title_chars,
-                max_summary_chars=policy.prompt_exposure.max_summary_chars,
+                max_summary_chars=(
+                    policy.prompt_exposure.max_document_context_chars
+                    if document_context else policy.prompt_exposure.max_summary_chars
+                ),
                 max_fact_value_chars=policy.prompt_exposure.max_fact_value_chars,
                 max_facts=policy.prompt_exposure.max_facts_per_item,
             )
@@ -284,6 +311,8 @@ def evaluate_phase_retrieval(
                 blocked_reasons.append("prompt_exposure_policy_filtered_all_fields")
 
         if blocked_reasons or projection is None:
+            if document_context and source.enabled:
+                coverage_errors.append(f"{source.name}: document context is blocked ({', '.join(blocked_reasons)}).")
             blocked.append(
                 RetrievalBlockedItem(
                     item_id=item.item_id,
@@ -299,6 +328,21 @@ def evaluate_phase_retrieval(
             )
             continue
 
+        if document_context:
+            payload = item.structured_payload or {}
+            document_lengths[item.item_id] = len(item.summary.strip())
+            if projection.summary != item.summary.strip():
+                coverage_errors.append(f"{source.name}: document text was clipped or excluded by the prompt policy.")
+            if payload.get("extraction_version") != "complete-document-v1":
+                coverage_errors.append(
+                    f"{source.name}: the earlier extraction may omit tables or the document tail. "
+                    f"Disable the old source ({source.source_id}) and re-upload the original document "
+                    "before running analysis."
+                )
+            document_order[item.item_id] = (
+                source.name.casefold(), source.last_checksum_sha256,
+                int(payload.get("chunk_index") or 0),
+            )
         ranked_eligible.append(
             (
                 _retrieval_ordering_key(item, projection),
@@ -316,21 +360,59 @@ def evaluate_phase_retrieval(
             )
         )
 
+    # Include documents whose last remaining chunk disappeared from stored state.
+    if policy.phase in PROMPT_FACING_RETRIEVAL_PHASES and state.knowledge_layer:
+        for manifest in state.knowledge_layer.uploaded_files:
+            if manifest.parser_kind not in {"pdf", "docx", "md", "txt"}:
+                continue
+            source = get_source_entry(state, manifest.source_id)
+            if source is not None and not source.enabled:
+                continue
+            indices = document_indices.get(manifest.source_id, [])
+            expected = manifest.parse_summary.chunk_count
+            if not indices or len(indices) != expected or sorted(indices) != list(range(1, expected + 1)):
+                coverage_errors.append(
+                    f"{manifest.filename}: document chunks are missing or duplicated. "
+                    f"Disable the old source ({manifest.source_id}) and re-upload the original document "
+                    "before running analysis."
+                )
+
     ranked_eligible.sort(key=lambda entry: entry[0], reverse=True)
     eligible = [record for _, record in ranked_eligible]
     blocked.sort(key=lambda record: (record.source_id, record.item_id))
 
-    limited_eligible = eligible[: policy.prompt_exposure.max_items]
+    documents = sorted(
+        (record for record in eligible if record.item_id in document_order),
+        key=lambda record: document_order[record.item_id],
+    )
+    other_items = [record for record in eligible if record.item_id not in document_order]
+    document_chars = sum(document_lengths[record.item_id] for record in documents)
+    if (
+        len(documents) > policy.prompt_exposure.max_document_items
+        or document_chars > policy.prompt_exposure.max_document_context_chars
+    ):
+        coverage_errors.append(
+            f"Complete document context needs {len(documents)} chunks / {document_chars:,} characters; "
+            f"the limit is {policy.prompt_exposure.max_document_items} chunks / "
+            f"{policy.prompt_exposure.max_document_context_chars:,} characters. "
+            "Split this review into smaller projects; partial document analysis was not allowed."
+        )
+        documents = []
+    limited_eligible = documents + other_items[: policy.prompt_exposure.max_items]
+    coverage_errors = list(dict.fromkeys(coverage_errors))
     overview = (
         f"{len(limited_eligible)} eligible item(s), {len(blocked)} blocked item(s). "
         f"Only fresh, allowed, whitelisted projections are eligible for {policy.phase}."
     )
+    if coverage_errors:
+        overview += " Document analysis blocked: " + " ".join(coverage_errors)
     return PhaseKnowledgeRetrievalView(
         project_id=state.project_id,
         phase=policy.phase,
         policy=policy,
         eligible_items=limited_eligible,
         blocked_items=blocked,
+        document_coverage_errors=coverage_errors,
         overview=overview,
     )
 
@@ -343,7 +425,7 @@ def build_phase_retrieval_impact(
 ) -> RetrievalPhaseImpactSummary:
     normalized_phase = (phase or "").strip().lower()
     view = evaluate_phase_retrieval(state, normalized_phase, now=now)
-    used_items = _used_items_for_phase(state, normalized_phase)
+    used_items = used_items_for_phase(state, normalized_phase)
     blocked_summary = _blocked_reason_summary(view.blocked_items)
     overview = (
         f"{normalized_phase.title()} retrieval {'used' if used_items else 'not used'}; "
@@ -398,7 +480,8 @@ def _blocked_reasons(
     item_status = _status_value(item.freshness_status)
     if item_status not in policy.freshness_required:
         reasons.append(f"freshness_{item_status}")
-    if (item.sensitivity or "").lower() not in {value.lower() for value in policy.allowed_sensitivities}:
+    allowed_sensitivities = {value.lower() for value in policy.allowed_sensitivities}
+    if any((entry.sensitivity or "").lower() not in allowed_sensitivities for entry in (source, item)):
         reasons.append("sensitivity_disallowed")
     if _trust_rank(item.trust_tier) < _trust_rank(policy.min_trust_tier):
         reasons.append("trust_tier_below_minimum")
@@ -468,14 +551,22 @@ def _status_value(value) -> str:
     return value.value if hasattr(value, "value") else str(value)
 
 
-def _used_items_for_phase(state: ProjectState, phase: str) -> list[RetrievalUsedItemSummary]:
+def used_items_for_phase(state: ProjectState, phase: str) -> list[RetrievalUsedItemSummary]:
+    """Return actual phase usage, including legacy runs without attestations."""
     normalized_phase = (phase or "").strip().lower()
+    # An empty rerun emits no usage event. An older event would overstate its inputs.
+    knowledge = state.analysis_input_attestations.get(normalized_phase, {}).get("knowledge") or {}
+    if knowledge.get("status") in {"empty", "unavailable"}:
+        return []
     for event in reversed(state.policy_audit_log or []):
-        if str(event.get("event_type") or "") != "knowledge_retrieval_used":
+        event_type = event.get("event_type")
+        if event_type not in {"knowledge_retrieval_used", "knowledge_retrieval_blocked"}:
             continue
         details = event.get("details", {}) or {}
         if str(details.get("phase") or event.get("phase") or "").strip().lower() != normalized_phase:
             continue
+        if event_type == "knowledge_retrieval_blocked":
+            return []
         items = details.get("used_items", []) or []
         used: list[RetrievalUsedItemSummary] = []
         for item in items:

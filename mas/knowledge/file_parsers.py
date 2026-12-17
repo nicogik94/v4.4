@@ -137,8 +137,7 @@ def _parse_docx(filename: str, media_type: str, content: bytes) -> ParsedUpload:
 
     try:
         document = Document(io.BytesIO(content))
-        paragraphs = [(paragraph.text or "").strip() for paragraph in document.paragraphs]
-        combined = "\n".join(text for text in paragraphs if text).strip()
+        combined = "\n\n".join(_docx_block_text(document.element.body, document)).strip()
     except Exception as exc:
         raise UploadParseError(f"Malformed or unreadable DOCX: {exc}") from exc
 
@@ -149,6 +148,36 @@ def _parse_docx(filename: str, media_type: str, content: bytes) -> ParsedUpload:
         file_kind="document",
         chunks=chunks,
     )
+
+
+def _docx_block_text(element, parent) -> list[str]:
+    """Read paragraphs and tables, including nested tables, in document order."""
+    from docx.oxml.ns import qn
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    blocks: list[str] = []
+    for child in element:
+        if child.tag == qn("w:p"):
+            text = Paragraph(child, parent).text.strip()
+            if text:
+                blocks.append(text)
+        elif child.tag == qn("w:tbl"):
+            table = Table(child, parent)
+            rows: list[str] = []
+            for row in table.rows:
+                cells: list[str] = []
+                seen = set()
+                for cell in row.cells:
+                    # A horizontally merged cell is exposed once per grid column.
+                    if cell._tc in seen:
+                        continue
+                    seen.add(cell._tc)
+                    cells.append(" / ".join(_docx_block_text(cell._tc, cell)))
+                rows.append(" | ".join(cells))
+            if rows:
+                blocks.append("[Table]\n" + "\n".join(rows) + "\n[/Table]")
+    return blocks
 
 
 def _parse_text(filename: str, media_type: str, content: bytes, *, parser_kind: str) -> ParsedUpload:
@@ -274,40 +303,40 @@ def _chunk_document_text(filename: str, text: str) -> list[ParsedChunk]:
     normalized = (text or "").replace("\r\n", "\n").strip()
     if not normalized:
         raise UploadParseError("No readable text could be extracted from the uploaded file.")
-    clipped = normalized[: UPLOAD_LAYER.max_document_chars]
-    paragraphs = [paragraph.strip() for paragraph in clipped.split("\n\n") if paragraph.strip()]
+    if len(normalized) > UPLOAD_LAYER.max_document_chars:
+        raise UploadParseError(
+            f"Document has {len(normalized):,} text characters, exceeding "
+            f"UPLOAD_MAX_DOCUMENT_CHARS={UPLOAD_LAYER.max_document_chars:,}. "
+            "No partial document was accepted. Split the document or increase the limit."
+        )
+    paragraphs = [paragraph.strip() for paragraph in normalized.split("\n\n") if paragraph.strip()]
     chunks: list[ParsedChunk] = []
     buffer = ""
-    chunk_index = 1
-    for paragraph in paragraphs or [clipped]:
-        candidate = f"{buffer}\n\n{paragraph}".strip() if buffer else paragraph
-        if buffer and len(candidate) > UPLOAD_LAYER.document_chunk_chars:
-            chunks.append(_make_chunk(filename, buffer, chunk_index))
-            chunk_index += 1
-            buffer = paragraph
-            if len(chunks) >= UPLOAD_LAYER.max_document_chunks:
-                break
+    limit = UPLOAD_LAYER.document_chunk_chars
+
+    def flush(text: str) -> None:
+        if len(chunks) >= UPLOAD_LAYER.max_document_chunks:
+            raise UploadParseError(
+                f"Document exceeds UPLOAD_MAX_DOCUMENT_CHUNKS={UPLOAD_LAYER.max_document_chunks}. "
+                "No partial document was accepted. Split the document or increase the limit."
+            )
+        chunks.append(_make_chunk(filename, text, len(chunks) + 1))
+
+    for paragraph in paragraphs:
+        candidate = f"{buffer}\n\n{paragraph}" if buffer else paragraph
+        if len(candidate) <= limit:
+            buffer = candidate
             continue
-        if len(paragraph) > UPLOAD_LAYER.document_chunk_chars:
-            for offset in range(0, len(paragraph), UPLOAD_LAYER.document_chunk_chars):
-                piece = paragraph[offset : offset + UPLOAD_LAYER.document_chunk_chars].strip()
-                if not piece:
-                    continue
-                if buffer:
-                    chunks.append(_make_chunk(filename, buffer, chunk_index))
-                    chunk_index += 1
-                    buffer = ""
-                chunks.append(_make_chunk(filename, piece, chunk_index))
-                chunk_index += 1
-                if len(chunks) >= UPLOAD_LAYER.max_document_chunks:
-                    break
-            if len(chunks) >= UPLOAD_LAYER.max_document_chunks:
-                break
-            continue
-        buffer = candidate
-    if buffer and len(chunks) < UPLOAD_LAYER.max_document_chunks:
-        chunks.append(_make_chunk(filename, buffer, chunk_index))
-    return chunks[: UPLOAD_LAYER.max_document_chunks]
+        if buffer:
+            flush(buffer)
+            buffer = ""
+        while len(paragraph) > limit:
+            flush(paragraph[:limit])
+            paragraph = paragraph[limit:]
+        buffer = paragraph
+    if buffer:
+        flush(buffer)
+    return chunks
 
 
 def _make_chunk(filename: str, text: str, chunk_index: int) -> ParsedChunk:

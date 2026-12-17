@@ -941,8 +941,14 @@ def evidence_maturity_projection(
             **_evidence_accounting_kwargs(accounting),
         )
 
-    if not context.sparse_evidence and has_locators and (
-        imported_evidence_count > 0 or imported_signal_count > 0
+    # Navigable passages are useful even in an unvalidated document. Neither
+    # their presence nor an unrelated imported signal proves a cited fact.
+    if (
+        not context.sparse_evidence
+        and has_locators
+        and (imported_evidence_count or imported_signal_count)
+        and accounting.citation_markers_resolved
+        and _has_eligible_cited_import(state)
     ):
         return EvidenceMaturityProjection(
             maturity="Validated",
@@ -965,6 +971,50 @@ def evidence_maturity_projection(
         has_concrete_locators=has_locators,
         **_evidence_accounting_kwargs(accounting),
     )
+
+
+def _has_eligible_cited_import(state: Any) -> bool:
+    """Require exact, currently allowed citations and a linked imported record."""
+    from cdp.citation_resolvability import build_defense_pass_result
+    from knowledge.citations import projected_citation
+    from knowledge.retrieval import evaluate_phase_retrieval
+
+    if not getattr(state, "knowledge_layer", None):
+        return False
+    resolutions = build_defense_pass_result(state).resolutions
+    if not resolutions or any(r.status != "resolved_exact" for r in resolutions):
+        return False
+    view = evaluate_phase_retrieval(state.model_copy(deep=True), "report")
+    if view.document_coverage_errors:
+        return False
+    allowed = {(r.source_id, r.item_id): r for r in view.eligible_items}
+    cited = {(r.evidence_id, r.locator) for r in resolutions}
+    imports = [*state.imported_evidence, *state.imported_signals]
+    linked = False
+    for item in state.knowledge_layer.items:
+        record = allowed.get((item.source_id, item.item_id))
+        if record is None:
+            continue
+        marker = projected_citation(item, record)
+        if marker is None or marker not in cited:
+            continue
+        cited.remove(marker)
+        if item.structured_payload.get("category") == "uploaded_table":
+            # The CSV connector counts the header as row 1. Table locators
+            # count data rows, starting at 1, within the very same upload.
+            first = item.structured_payload["row_start"]
+            last = item.structured_payload["row_end"]
+            uri = item.provenance.external_uri
+            for entry in imports:
+                if not uri or entry.provenance.external_uri != uri:
+                    continue
+                row = re.search(r"#row=([1-9][0-9]*)$", entry.provenance.source_ref)
+                if row and first <= int(row.group(1)) - 1 <= last:
+                    linked = True
+                    break
+        elif any(e.evidence_id == marker[0] for e in state.imported_evidence):
+            linked = True
+    return linked and not cited
 
 
 def _evidence_accounting_kwargs(accounting: EvidenceAccountingProjection) -> dict[str, Any]:
@@ -1756,8 +1806,16 @@ def _decision_memo_source_supported_labels(output_language: str) -> tuple[str, .
     return ("Source-supported claim", "Afirmación respaldada por fuente")
 
 
-def _decision_memo_proposed_threshold_labels(output_language: str) -> tuple[str, ...]:
-    return ("Proposed operator threshold", "Umbral propuesto por el operador")
+SYSTEM_THRESHOLD_LABEL_EN = "System-proposed threshold, pending validation"
+SYSTEM_THRESHOLD_LABEL_ES = "Umbral propuesto por el sistema, pendiente de validación"
+
+
+def _decision_memo_proposed_threshold_labels(output_language: str = "") -> tuple[str, ...]:
+    # Historical reports can still contain operator-labelled proposals.
+    return (
+        SYSTEM_THRESHOLD_LABEL_EN, SYSTEM_THRESHOLD_LABEL_ES,
+        "Proposed operator threshold", "Umbral propuesto por el operador",
+    )
 
 
 def _decision_memo_heading_key(value: str) -> str:
@@ -2105,21 +2163,31 @@ def _decision_memo_check_unsupported_numeric_claims(
     exact_markers: set[str],
     output_language: str,
 ) -> None:
+    thresholds = _decision_memo_proposed_threshold_labels(output_language)
+    operator_facts = _decision_memo_operator_fact_labels(output_language)
     for line_number, line in _decision_memo_review_lines(main_text):
         if not _decision_memo_numeric_claim_pattern(line):
             continue
-        if _decision_memo_line_has_any_label(line, _decision_memo_operator_fact_labels(output_language)):
-            continue
-        if _decision_memo_line_has_any_label(line, _decision_memo_proposed_threshold_labels(output_language)):
-            continue
-        if _decision_memo_line_has_exact_marker(line, exact_markers):
+        # Scope threshold exemptions to a single claim. Preserve the existing
+        # handling of ordinary rows, where a source can support several values.
+        clauses = [line]
+        if _decision_memo_line_has_any_label(line, thresholds):
+            clauses = _decision_memo_claim_clauses(line)
+        unsupported = next((
+            clause for clause in clauses
+            if _decision_memo_numeric_claim_pattern(clause)
+            and not _decision_memo_line_has_any_label(clause, operator_facts)
+            and not _decision_memo_line_has_any_label(clause, thresholds)
+            and not _decision_memo_line_has_exact_marker(clause, exact_markers)
+        ), None)
+        if unsupported is None:
             continue
         _decision_memo_add_finding(
             findings,
             "unsupported_numeric_claim",
             "Main memo contains numeric precision or diagnostic scoring without an operator fact, proposed threshold, or concrete source locator label.",
             location=f"line {line_number}",
-            excerpt=line,
+            excerpt=unsupported,
         )
 
 
@@ -2127,7 +2195,7 @@ def _decision_memo_numeric_claim_pattern(line: str) -> bool:
     text = str(line or "")
     if re.search(r"\b(?:BF|DQ|RPN|rho|H_norm|FMEA|SQI|p\s*=|confidence interval|correlation|probability|probabilidad)\b|ρ", text, re.I):
         return True
-    if re.search(r"\$\s*\d|\b\d+(?:\.\d+)?\s*(?:%|pp|x)\b", text, re.I):
+    if re.search(r"\$\s*\d|\b\d+(?:\.\d+)?\s*(?:%|(?:pp|x)\b)", text, re.I):
         return True
     if _decision_memo_has_unsupported_numeric_range(text):
         return True
@@ -2304,9 +2372,19 @@ def _decision_memo_check_derived_financial_claims(
 # whole-line detection had already made.
 _DECISION_MEMO_CLAUSE_SPLIT = re.compile(
     r"\s*[;|]\s*"
-    r"|\s*(?<![0-9]),(?![0-9])\s*"
+    r"|(?<![0-9]),|,(?![0-9])"
     r"|\s+[—–]\s+"
-    r"|(?<![0-9])\.\s+"
+    r"|\.\s+"
+    r"|(?P<join>(?i:(?<!\S)(?:and|or|but|while|whereas|yet|y|e|o|u|pero|aunque|mientras que)\s+))"
+)
+
+# Ranges and lists of limits can share one threshold label, as in
+# "between 20% and 30%" or "at least 20% and at most 30%".
+_DECISION_MEMO_LIMIT_CONTINUATION = re.compile(
+    r"[*_`]*(?:[+−-]?[\d$€£<>≤≥=]|(?:at (?:least|most)|(?:no )?(?:less|more) than|"
+    r"above|below|under|over|up to|al menos|como m[ií]nimo|como m[aá]ximo|"
+    r"(?:no )?(?:m[aá]s|menos) del?|por (?:encima|debajo) del?|hasta)\b)",
+    re.I,
 )
 
 
@@ -2337,8 +2415,40 @@ def _decision_memo_unexempt_claim_clause(
 
 def _decision_memo_claim_clauses(line: str) -> list[str]:
     """Split a review line into independently-labelled claim clauses."""
-    parts = _DECISION_MEMO_CLAUSE_SPLIT.split(str(line or ""))
-    clauses = [part.strip() for part in parts if part and part.strip()]
+    # Keep the comma inside the system label attached to its own clause.
+    text = str(line or "")
+    for label in (SYSTEM_THRESHOLD_LABEL_EN, SYSTEM_THRESHOLD_LABEL_ES):
+        text = re.sub(re.escape(label), label.replace(",", ""), text, flags=re.IGNORECASE)
+    # The pipe in a marker and the semicolon in a sheet locator are not
+    # clause boundaries. Consume the whole marker before matching separators.
+    from cdp.citation_format import EVIDENCE_CITATION_MARKER_REGEX
+
+    labels = tuple(_decision_memo_normalized_text(label) for label in _decision_memo_proposed_threshold_labels())
+    clauses = []
+    start = 0
+    for match in re.finditer(EVIDENCE_CITATION_MARKER_REGEX + "|" + _DECISION_MEMO_CLAUSE_SPLIT.pattern, text):
+        if match.group("evidence_id") is not None:
+            continue
+        clause = text[start:match.start()].strip()
+        if match.group("join"):
+            # Split only at a threshold boundary. A shared operator label or
+            # citation can still support multiple facts on the same side.
+            if not re.search(r"\d", clause):
+                continue
+            left = _decision_memo_normalized_text(clause)
+            right = text[match.end():]
+            if any(label in left for label in labels):
+                if _DECISION_MEMO_LIMIT_CONTINUATION.match(right):
+                    continue
+                # The article is optional in "entre el 10% y el 20%".
+                if re.search(r"\bentre\b", left) and re.match(r"el\s+\d", right, re.I):
+                    continue
+            elif not _decision_memo_normalized_text(right).startswith(labels):
+                continue
+        clauses.append(clause)
+        start = match.end()
+    clauses.append(text[start:].strip())
+    clauses = [clause for clause in clauses if clause]
     return clauses or [str(line or "")]
 
 
@@ -3694,8 +3804,12 @@ def _line_has_protected_export_reference(value: str) -> bool:
 
 
 def _protect_export_fragments(value: str) -> tuple[str, list[str]]:
+    from cdp.citation_format import EVIDENCE_CITATION_MARKER_REGEX
+
     fragments: list[str] = []
+    # Keep sheet/row separators intact until the exporter checks the locator.
     pattern = re.compile(
+        EVIDENCE_CITATION_MARKER_REGEX + "|"
         r"https?://[^\s)>\]]+|file://[^\s)>\]]+|upload:[^\s|)>\]]+|"
         r"storage:[^\s|)>\]]+|upload_store[\\/][^\n|)>\]]+|"
         r"\b[A-Za-z]:[\\/][^\n|)>\]]+|\\\\[^\n|)>\]]+"
@@ -3738,8 +3852,8 @@ def _is_concrete_locator(value: Any) -> bool:
         return False
     if re.search(r"unavailable|unknown|none|missing|\.\.\.", text, re.I):
         return False
-    if re.fullmatch(r"chunk\s*=\s*[^;\s]+", text, re.I):
-        return False
+    if re.fullmatch(r"chunk\s*=\s*[1-9]\d*", text, re.I):
+        return True
     if re.match(r"(?i)^(upload:|source[_ -]?chunk|knowledge[_ -]?id)", text):
         return False
     return bool(re.search(r"(row=|page=|sheet=|fixture://|http://|https://)", text, re.I))

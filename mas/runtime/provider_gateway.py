@@ -60,6 +60,17 @@ AnthropicExecutor = Callable[[str, str, str, int, float, int], Awaitable[Any]]
 OpenAIExecutor = Callable[[str, str, str, int, float], Awaitable[Any]]
 BeforeAttemptHook = Callable[[ModelConfig], Any]
 
+
+class UsageAwareHook:
+    """Opt into the usage incurred so far in a single call, before settlement."""
+
+    def __init__(self, check: Callable[[ModelConfig, int, float], Any]):
+        self.check = check
+
+    def __call__(self, config: ModelConfig):
+        return self.check(config, 0, 0.0)
+
+
 AUTH_ERROR = "auth_error"
 QUOTA_EXCEEDED = "quota_exceeded"
 RATE_LIMITED = "rate_limited"
@@ -110,6 +121,7 @@ FALLBACK_ELIGIBLE_ERRORS = RETRYABLE_PROVIDER_ERRORS | UNUSABLE_OUTPUT_ERRORS | 
 GOVERNANCE_ERROR_TYPES = {"kill_switch", "budget", "breaker", "approval", "policy"}
 
 _NORMALIZED_STOP_REASONS = {
+    "": "",
     "end_turn": "end_turn",
     "stop": "end_turn",
     "max_tokens": "max_tokens",
@@ -131,6 +143,14 @@ def normalize_stop_reason(value) -> str:
     if value is None:
         return ""
     return _NORMALIZED_STOP_REASONS.get(str(value).strip().lower(), "other")
+
+
+def _cacheable_completion(phase: str, response: GatewayResponse) -> bool:
+    # Older entries may predate the guard. A partial response must not
+    # become the answer to the next explicit retry.
+    return phase not in {"audit", "monitor", "report"} or normalize_stop_reason(
+        response.stop_reason
+    ) in {"", "end_turn"}
 
 
 def has_usable_visible_text(text: Any) -> bool:
@@ -625,7 +645,8 @@ class DefaultProviderGateway:
         if cache_allowed:
             cache_status = "miss"
             lookup = self._cache.get(cache_key)
-            if lookup.hit and lookup.response is not None:
+            if (lookup.hit and lookup.response is not None
+                    and _cacheable_completion(request.phase, lookup.response)):
                 cached = lookup.response
                 cached.cache_hit = True
                 cached.cache_status = "hit"
@@ -648,7 +669,7 @@ class DefaultProviderGateway:
             self._log_runtime_event(request, selection, response)
             self._record_shadow(request, cache_key, response, lookup_started_at)
             return response
-        if cache_allowed:
+        if cache_allowed and _cacheable_completion(request.phase, response):
             self._cache.put(cache_key, response, ttl_seconds=self._routing_config.cache_ttl_seconds)
         self._log_runtime_event(request, selection, response)
         self._record_shadow(request, cache_key, response, lookup_started_at)
@@ -774,7 +795,7 @@ class DefaultProviderGateway:
                 continue
 
             for retry_index in range(self._max_retries):
-                governance_response = await self._run_before_attempt(before_attempt, config)
+                governance_response = await self._run_before_attempt(before_attempt, config, usage)
                 if governance_response is not None:
                     # A governance refusal is an *authorized* no-call outcome,
                     # and reconciliation can only treat it as one if it is
@@ -1081,10 +1102,16 @@ class DefaultProviderGateway:
         self,
         before_attempt: BeforeAttemptHook | None,
         config: ModelConfig,
+        usage: _UsageLedger,
     ) -> GatewayResponse | None:
         if before_attempt is None:
             return None
-        result = before_attempt(config)
+        if isinstance(before_attempt, UsageAwareHook):
+            result = before_attempt.check(
+                config, usage.input_tokens + usage.output_tokens, usage.cost_usd,
+            )
+        else:
+            result = before_attempt(config)
         if inspect.isawaitable(result):
             result = await result
         if result is None:

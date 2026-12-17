@@ -414,11 +414,12 @@ def _document_knowledge_items(
                 source_id=source_id,
                 source_ref=f"upload:{file_id}:{chunk.source_ref}",
                 title=chunk.title[:240],
-                summary=chunk.text[:2000],
+                summary=chunk.text,
                 structured_payload={
                     "category": "uploaded_document",
                     "chunk_index": index,
                     "filename": Path(filename).name,
+                    "extraction_version": "complete-document-v1",
                 },
                 observed_at=captured_at,
                 captured_at=captured_at,

@@ -142,11 +142,9 @@ Uploads do **not** auto-rerun the workflow. They update files, knowledge visibil
 
 Imported CSV evidence/signals appear in **Workspace** immediately, but they do **not** automatically rewrite prior analysis. If Workspace shows a notice that imported evidence is pending analysis, rerun the relevant analysis/report path before treating recommendations as updated.
 
-Knowledge sources and synced knowledge items also appear as a separate **knowledge freshness** signal in Workspace and Queue. That layer tells you whether current-awareness inputs are configured, current, stale, expired, or sync-failed. It does **not** automatically rerun phases. Prompt-facing use is still tightly bounded: only the **audit** and **strategy** phases may consume approved structured retrieval projections.
+Workspace and Queue show **knowledge freshness**. Only **Audit**, **Strategy**, and **Report** can use approved knowledge in their prompts. Workspace and **Decision trace** show current eligibility, blocked reasons and recorded usage for those phases.
 
-Controlled retrieval visibility is now available through the knowledge API routes. Eligibility is backend-computed, phase-specific, and whitelist-based. In the current bounded slice, only the **audit** and **strategy** phases may consume approved structured projections, and **Decision trace** will show which approved knowledge items were used. This still does **not** auto-rerun phases or expose raw prompt dumps.
-
-Workspace and **Decision trace** also show simple retrieval visibility for audit/strategy: whether retrieval was used, current eligible vs blocked counts, and the top blocked reasons. Those are operator visibility signals, not proof that retrieval changed the result in a measurable way.
+If an earlier extraction or missing fragments block a review, [disable the old source and upload the original document again](docs/v4.4-FILE-UPLOADS-OVERVIEW.md#replacing-an-incomplete-document). Uploading the same filename creates a separate source.
 
 Three status axes stay separate on purpose:
 
