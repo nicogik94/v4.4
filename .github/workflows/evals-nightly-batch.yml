@@ -1,23 +1,26 @@
 name: evals-nightly-batch
 
+# Manual dispatch only. The daily 06:00 UTC schedule was removed on purpose:
+# every execution bills the Anthropic key in `secrets.ANTHROPIC_API_KEY`, and
+# `run_evals_batch.py` has no `--spend` / `--max-usd` guard yet. A schedule meant
+# that re-enabling the workflow in the Actions UI would resume a paid run every
+# night with no spending ceiling. Restore a `schedule:` trigger only together
+# with such a guard, by an explicit owner decision.
 on:
-  schedule:
-    - cron: '0 6 * * *'   # 06:00 UTC daily (00:00 CDMX)
   workflow_dispatch:
 
 # ── Single-observation safety ──
 #
-# This workflow spends real provider money on every execution, and it has two
-# triggers that know nothing about each other: the 06:00 schedule and manual
-# dispatch. Without a concurrency boundary a dispatched nightly can run while a
-# scheduled one is mid-batch, producing two simultaneous paid observations of
-# the same thing.
+# This workflow spends real provider money on every execution. Manual dispatches
+# know nothing about each other: without a concurrency boundary a second
+# dispatch can start while an earlier one is mid-batch, producing two
+# simultaneous paid observations of the same thing.
 #
 # The group is a *literal* string rather than an expression, deliberately: any
 # `github.ref` / `github.sha` component would give a dispatch on a different ref
-# its own group and let it overlap the scheduled run, which is precisely the
-# case this exists to prevent. One constant group means one in-flight nightly,
-# whatever triggered it.
+# its own group and let it overlap a run already in flight, which is precisely
+# the case this exists to prevent. One constant group means one in-flight
+# nightly, whichever ref it was dispatched on.
 #
 # `cancel-in-progress: false` is the other half. A nightly that is already
 # talking to the provider has already been paid for; cancelling it to start a
