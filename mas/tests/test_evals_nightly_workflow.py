@@ -6,14 +6,15 @@ Nothing here dispatches a workflow, reads a secret or makes a provider call.
 Two things are proved:
 
 1.  *Single-observation safety.*  The nightly spends provider money on every
-    execution and has two mutually ignorant triggers (a 06:00 schedule and
-    manual dispatch).  The workflow must declare one concurrency boundary that
-    both share, and it must never cancel work that has already been paid for.
+    execution, and manual dispatches know nothing about each other.  The
+    workflow must declare one concurrency boundary that every dispatch shares,
+    and it must never cancel work that has already been paid for.
 
-2.  *The frozen surface.*  Schedule, dispatch availability, the 90-minute
-    timeout, and the Anthropic-only provider posture are all explicitly
-    unchanged by this remediation, and the issue-creation side effect is gone
-    without any GitHub write replacing it or any permission widening.
+2.  *The frozen surface.*  Manual-only triggering (no schedule: the harness has
+    no spending ceiling yet), dispatch availability, the 90-minute timeout, and
+    the Anthropic-only provider posture are pinned, and the issue-creation side
+    effect is gone without any GitHub write replacing it or any permission
+    widening.
 
 The concurrency assertions live in a helper that is applied to the real parse
 *and* to deliberately mutated copies, so weakening the policy in the YAML — by
@@ -35,7 +36,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "evals-nightly-batch.yml"
 
 NIGHTLY_JOB = "nightly-batch"
-NIGHTLY_SCHEDULE = "0 6 * * *"
 NIGHTLY_TIMEOUT_MINUTES = 90
 
 # The concurrency group must be a constant: any `github.*` interpolation gives a
@@ -96,7 +96,7 @@ def assert_single_observation_concurrency(parsed: dict) -> None:
     group = concurrency.get("group")
     assert isinstance(group, str) and group.strip(), "nightly concurrency group is empty"
 
-    # A shared boundary: schedule and workflow_dispatch resolve to the same
+    # A shared boundary: every dispatch resolves to the same
     # group only if the group interpolates nothing about the run.
     assert not _EXPRESSION_RE.search(group), (
         "nightly concurrency group interpolates run context, so differently "
@@ -122,14 +122,13 @@ def test_real_workflow_declares_single_observation_concurrency():
     assert_single_observation_concurrency(workflow())
 
 
-def test_schedule_and_manual_dispatch_share_one_concurrency_boundary():
+def test_every_dispatch_shares_one_concurrency_boundary():
     parsed = workflow()
     declared = triggers(parsed)
 
-    assert "schedule" in declared
     assert "workflow_dispatch" in declared
     # One workflow-level group, no per-trigger override anywhere: whichever
-    # trigger fires, GitHub resolves the same group name.
+    # ref a run is dispatched on, GitHub resolves the same group name.
     assert parsed["concurrency"]["group"] == "evals-nightly-batch"
     assert not _EXPRESSION_RE.search(parsed["concurrency"]["group"])
     assert all("concurrency" not in job for job in parsed["jobs"].values())
@@ -178,7 +177,7 @@ def test_mutation_cancel_in_progress_true_is_caught():
 
 
 def test_mutation_ref_scoped_group_is_caught():
-    """A per-ref group would let a dispatch overlap the scheduled nightly."""
+    """A per-ref group would let a dispatch overlap a nightly already in flight."""
 
     mutated = workflow()
     mutated["concurrency"]["group"] = "${{ github.workflow }}-${{ github.ref }}"
@@ -206,10 +205,14 @@ def test_mutation_empty_group_is_caught():
 # ═══════════════ the frozen surface ═══════════════
 
 
-def test_daily_schedule_is_unchanged():
-    schedule = triggers(workflow())["schedule"]
+def test_no_schedule_triggers_paid_runs():
+    """Manual only: every execution bills the provider and the harness has no
+    `--spend` / `--max-usd` ceiling, so no trigger may start one unattended."""
 
-    assert schedule == [{"cron": NIGHTLY_SCHEDULE}]
+    declared = triggers(workflow())
+
+    assert "schedule" not in declared
+    assert set(declared) == {"workflow_dispatch"}
 
 
 def test_workflow_dispatch_remains_available():
