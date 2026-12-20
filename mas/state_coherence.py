@@ -285,24 +285,19 @@ async def abandon_candidate(pool: Any, generation_id: str, *, failed: bool) -> N
                 raise StateCoherenceError("generation is not an active candidate")
 
 
-async def promote_candidate(
-    pool: Any,
-    generation_id: str,
-    *,
-    expected_base_generation_id: str | None,
+async def promote_on_connection(
+    conn: Any, generation_id: str, expected_base_generation_id: str | None,
 ) -> None:
-    """Atomically promote a validated candidate using compare-and-swap currentness."""
+    """Use the caller's transaction so acceptance and snapshot binding commit together."""
     try:
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                from runtime.run_state import lock_active_workflow
+        from runtime.run_state import lock_active_workflow
 
-                await lock_active_workflow(conn)
-                await conn.execute(
-                    "SELECT promote_analysis_generation($1::uuid, $2::uuid)",
-                    generation_id,
-                    expected_base_generation_id,
-                )
+        await lock_active_workflow(conn)
+        await conn.execute(
+            "SELECT promote_analysis_generation($1::uuid, $2::uuid)",
+            generation_id,
+            expected_base_generation_id,
+        )
     except Exception as exc:
         message = str(exc)
         if "expected-base" in message or "current analysis changed" in message:
@@ -310,6 +305,17 @@ async def promote_candidate(
         if "has not been validated" in message:
             raise CandidateNotValidatedError(message) from exc
         raise StateCoherenceError(message) from exc
+
+
+async def promote_candidate(
+    pool: Any,
+    generation_id: str,
+    *,
+    expected_base_generation_id: str | None,
+) -> None:
+    """Compare-and-swap for callers without a mutable working snapshot."""
+    async with pool.acquire() as conn, conn.transaction():
+        await promote_on_connection(conn, generation_id, expected_base_generation_id)
 
 
 async def bootstrap_current_analysis(pool: Any, state: ProjectState) -> str:
@@ -351,6 +357,30 @@ async def bootstrap_current_analysis(pool: Any, state: ProjectState) -> str:
     return _uuid_text(result) or ""
 
 
+def matches_interrupted_promotion(
+    current: dict[str, Any], state: ProjectState, receipt: dict,
+) -> bool:
+    """Recover bindings left by the older two-transaction acceptance path."""
+    if (
+        str(current["effective_input_snapshot_id"]) != receipt["snapshot"]
+        or current["workflow_fingerprint"] != receipt["workflow"]
+        or _uuid_text(current["expected_base_generation_id"]) != receipt["base"]
+        or current["lifecycle_status"] != "accepted"
+        or current["validated_at"] is None
+    ):
+        return False
+    if current["analysis_state_sha256"] == receipt.get("digest"):
+        return True
+    # A retry could already have used a newer budget and regenerated the
+    # decision-object cache. Compare the actual accepted payload with the
+    # reloaded checkpoint, ignoring only that rebuildable cache.
+    accepted = _load_json(current["analysis_state_json"])
+    expected = analysis_state_payload(state)
+    accepted["state"].pop("decision_objects", None)
+    expected["state"].pop("decision_objects", None)
+    return accepted == expected
+
+
 async def current_generation(pool: Any, project_id: str, decision_id: str) -> dict[str, Any] | None:
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -360,7 +390,7 @@ async def current_generation(pool: Any, project_id: str, decision_id: str) -> di
                    generation.workflow_fingerprint, generation.lifecycle_status,
                    generation.analysis_state_sha256, generation.analysis_state_json,
                    generation.validated_at, generation.promoted_at,
-                   generation.bootstrap_kind
+                   generation.bootstrap_kind, generation.expected_base_generation_id
             FROM current_analysis_generations current_generation
             JOIN analysis_generations generation
               ON generation.id = current_generation.generation_id

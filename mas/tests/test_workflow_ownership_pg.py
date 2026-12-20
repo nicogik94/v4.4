@@ -52,6 +52,87 @@ class TestWorkflowOwnershipPostgres(unittest.IsolatedAsyncioTestCase):
         self.job = await work_queue.claim_next_workflow_job()
         await run_state.mark_run_running(run.run_id)
 
+    async def _age_run(self, run_id):
+        await self.writer.execute(
+            "UPDATE workflow_runs SET heartbeat_at = NOW() - INTERVAL '2 hours' WHERE run_id = $1::uuid",
+            run_id,
+        )
+
+    async def test_live_manual_phase_survives_all_remote_recovery_paths(self):
+        self.enterContext(patch("store.DATABASE_URL", os.environ["TEST_EVIDENCE_PG_DSN"]))
+        run_id = self.job.run_id
+        other = (await run_state.create_workflow_run(str(uuid.uuid4()))).run
+        # The lease uses a separate session. Simulate a stalled heartbeat
+        # and another API process with no knowledge of local running IDs.
+        async with run_state.manual_phase_lease(run_id, self.project):
+            self.assertFalse(run_state._manual_session.get().is_in_transaction())
+            with self.assertRaises(run_state.WorkflowRunStateError):
+                async with run_state.manual_phase_lease(run_id, self.project):
+                    self.fail("two holders acquired the same reservation")
+            await self._age_run(run_id)
+            await self._age_run(other.run_id)
+            posture = await run_state.get_run_state_posture()
+            self.assertEqual(posture["status"], "ok")
+            self.assertEqual(posture["recovered_count"], 1)
+            self.assertEqual((await run_state.get_workflow_run(other.run_id)).status, "failed")
+            recovery = await run_state.recover_stale_project_run(self.project, stale_after_seconds=300)
+            self.assertEqual(recovery.status, "ok")
+            self.assertEqual(recovery.recovered_count, 0)
+            duplicate = await run_state.create_workflow_run(self.project)
+            self.assertFalse(duplicate.created)
+            self.assertEqual(duplicate.run.run_id, run_id)
+            self.assertEqual((await work_queue.get_workflow_job(self.job.job_id)).status, "running")
+
+        # An abandoned owner must not permanently disable replacement.
+        await self._age_run(run_id)
+        replacement = await run_state.create_workflow_run(self.project)
+        self.assertTrue(replacement.created)
+        self.assertNotEqual(replacement.run.run_id, run_id)
+        self.assertEqual((await work_queue.get_workflow_job(self.job.job_id)).status, "failed")
+        with self.assertRaises(run_state.WorkflowRunStateError):
+            async with run_state.manual_phase_lease(run_id, self.project):
+                self.fail("late acquisition revived a terminal run")
+
+    async def test_manual_phase_heartbeat_renews_the_durable_row(self):
+        self.enterContext(patch("store.DATABASE_URL", os.environ["TEST_EVIDENCE_PG_DSN"]))
+        self.enterContext(patch.object(run_state, "_MANUAL_HEARTBEAT_SECONDS", 0.02))
+        async with run_state.manual_phase_lease(self.job.run_id, self.project):
+            await self._age_run(self.job.run_id)
+            async with asyncio.timeout(4):
+                while not await self.writer.fetchval(
+                    "SELECT heartbeat_at > NOW() - INTERVAL '1 minute' FROM workflow_runs "
+                    "WHERE run_id = $1::uuid", self.job.run_id
+                ):
+                    await asyncio.sleep(0.01)
+        self.assertIsNone(run_state._manual_session.get())
+
+    async def test_manual_session_loss_blocks_another_attempt(self):
+        self.enterContext(patch("store.DATABASE_URL", os.environ["TEST_EVIDENCE_PG_DSN"]))
+        async with run_state.manual_phase_lease(self.job.run_id, self.project):
+            run_state.require_manual_phase_lease()
+            await run_state._manual_session.get().close(timeout=5)
+            with self.assertRaises(run_state.WorkflowRunStateError):
+                run_state.require_manual_phase_lease()
+        run_state.require_manual_phase_lease()
+
+    async def test_cancellation_releases_manual_lease_for_recovery(self):
+        self.enterContext(patch("store.DATABASE_URL", os.environ["TEST_EVIDENCE_PG_DSN"]))
+        ready = asyncio.Event()
+
+        async def waiting():
+            async with run_state.manual_phase_lease(self.job.run_id, self.project):
+                ready.set()
+                await asyncio.Event().wait()
+
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            task = tasks.create_task(waiting())
+            await ready.wait()
+            task.cancel()
+        self.assertTrue(task.cancelled())
+        await self._age_run(self.job.run_id)
+        recovery = await run_state.recover_stale_project_run(self.project, stale_after_seconds=300)
+        self.assertEqual(recovery.recovered_count, 1)
+
     async def _assert_rejected_failure_is_atomic(self, error):
         import api
 

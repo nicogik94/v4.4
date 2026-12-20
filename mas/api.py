@@ -605,7 +605,10 @@ async def get_full_state(project_id: str):
     if not state:
         raise HTTPException(404, "Project not found")
     ensure_decision_objects(state, trigger="api.state")
-    return state.model_dump(mode="json")
+    payload = state.model_dump(mode="json")
+    if _report_awaits_acceptance(state):
+        payload["report"] = None
+    return payload
 
 
 @app.get("/projects/{project_id}/evidence-review", response_model=EvidenceReviewPayload)
@@ -1130,23 +1133,42 @@ async def _reserve_manual_phase(project_id: str, phase: str):
 @app.post("/projects/{project_id}/phase", dependencies=[Depends(require_operator_auth)])
 async def run_single_phase_endpoint(project_id: str, req: RunPhaseRequest):
     state, run_id = await _reserve_manual_phase(project_id, req.phase)
+    project_id = state.project_id
+    usage = {"run_id": run_id, "total_tokens": 0, "total_cost_usd": 0.0, "llm_call_count": 0}
+    state._manual_usage = usage
+    running.add(project_id)
     try:
-        if not await workflow_run_state.mark_run_running(run_id, current_phase=req.phase):
-            raise HTTPException(409, "Manual phase reservation expired.")
-        async with workflow_run_state.workflow_owner(run_id, state.project_id):
-            result = await _execute_manual_phase(state, req)
+        async with workflow_run_state.manual_phase_lease(run_id, project_id):
+            if not await workflow_run_state.mark_run_running(run_id, current_phase=req.phase):
+                raise HTTPException(409, "Manual phase reservation expired.")
+            async with workflow_run_state.workflow_owner(run_id, project_id):
+                result = await _execute_manual_phase(state, req)
+            if result["status"] == PhaseStatus.COMPLETED.value:
+                terminal = await workflow_run_state.mark_run_succeeded(run_id, current_phase=req.phase)
+            else:
+                terminal = await workflow_run_state.mark_run_failed(
+                    run_id, current_phase=req.phase, error="Manual phase did not complete."
+                )
+            if terminal is None:
+                raise HTTPException(409, "Manual phase reservation expired.")
+            return result
     except BaseException:
+        # Even if the lease was lost, a response may already have incurred
+        # usage. Never give an expired writer authority over phase outputs.
+        if usage["llm_call_count"]:
+            try:
+                await store.reconcile_manual_usage(project_id, usage)
+            except Exception:
+                # An acknowledgement can be lost after the transaction commits.
+                # Retry only settlement, never the provider request.
+                await store.reconcile_manual_usage(project_id, usage)
         await _safe_mark_workflow_run(
             workflow_run_state.mark_run_failed, run_id, error="Manual phase interrupted."
         )
         raise
-    if result["status"] == PhaseStatus.COMPLETED.value:
-        await workflow_run_state.mark_run_succeeded(run_id, current_phase=req.phase)
-    else:
-        await workflow_run_state.mark_run_failed(
-            run_id, current_phase=req.phase, error="Manual phase did not complete."
-        )
-    return result
+    finally:
+        state._manual_usage = None
+        running.discard(project_id)
 
 
 async def _execute_manual_phase(state: ProjectState, req: RunPhaseRequest):
@@ -1181,6 +1203,9 @@ async def _execute_manual_phase(state: ProjectState, req: RunPhaseRequest):
     ):
         with observability.trace_phase(project_id, req.phase, {"trigger": "manual"}):
             updated = await run_phase_node(state, req.phase)
+    if state._manual_usage and state._manual_usage["llm_call_count"]:
+        from policy import log_policy_event
+        log_policy_event(updated, "manual_usage_saved", dict(state._manual_usage))
     await _save_checkpoint(updated, expected_base_generation_id)
     if is_workflow_complete(updated):
         await _accept_completed_analysis(updated, expected_base_generation_id)
@@ -1365,11 +1390,27 @@ async def check_phase_gate(project_id: str, phase: str):
     return check_gate(state, phase)
 
 
-@app.get("/projects/{project_id}/report")
-async def get_report(project_id: str):
+def _report_awaits_acceptance(state: ProjectState) -> bool:
+    # A risk change can revoke a pending receipt while the old report is
+    # still in the checkpoint. Keep that evidence for review, not delivery.
+    return bool(
+        state.effective_input_snapshot_id and not state.analysis_generation_id
+        and state_coherence.is_complete_analysis(state)
+    )
+
+
+async def _load_delivery_state(project_id: str) -> ProjectState:
     state = await store.load(project_id)
     if not state:
         raise HTTPException(404, "Project not found")
+    if _report_awaits_acceptance(state):
+        raise HTTPException(409, "Analysis not accepted for this input. Review before delivery.")
+    return state
+
+
+@app.get("/projects/{project_id}/report")
+async def get_report(project_id: str):
+    state = await _load_delivery_state(project_id)
     if not state.report:
         raise HTTPException(404, "Report not generated yet")
     return {
@@ -1380,9 +1421,7 @@ async def get_report(project_id: str):
 
 @app.get("/projects/{project_id}/export/{fmt}")
 async def export_project(project_id: str, fmt: str):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
+    state = await _load_delivery_state(project_id)
 
     fmt = fmt.strip().lower()
     if fmt == "docx":
@@ -1404,9 +1443,7 @@ async def export_project(project_id: str, fmt: str):
 
 @app.get("/projects/{project_id}/export")
 async def export_project_profile(project_id: str, profile: str = "report", format: str | None = None):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
+    state = await _load_delivery_state(project_id)
     if not format:
         raise HTTPException(400, "format is required")
 
@@ -2355,7 +2392,7 @@ async def _save_checkpoint(state: ProjectState, expected_base: str | None) -> No
             "workflow": state_coherence.workflow_fingerprint(state, code_version=APP_VERSION),
         })
     else:
-        await store.save(state)
+        await store.save(state, checkpoint=True)
 
 
 async def _retry_completed_analysis(state: ProjectState) -> None:
@@ -2372,11 +2409,11 @@ async def _retry_completed_analysis(state: ProjectState) -> None:
     current = await state_coherence.current_generation(
         pool, state.project_id, state_coherence.primary_decision_id(state)
     )
-    if current and current["analysis_state_sha256"] == receipt["digest"]:
+    if current and state_coherence.matches_interrupted_promotion(current, state, receipt):
         # Promotion committed but saving the working copy failed. Rebind
         # the exact accepted result instead of creating a duplicate.
         state.analysis_generation_id = str(current["id"])
-        await store.save(state)
+        await store.save(state, rebind=True)
     elif (str(current["id"]) if current else None) == receipt["base"]:
         await _accept_completed_analysis(state, receipt["base"])
     else:
@@ -2412,25 +2449,20 @@ async def _accept_completed_analysis(
     )
     try:
         await state_coherence.validate_candidate(pool, candidate.generation_id)
-        await state_coherence.promote_candidate(
-            pool,
-            candidate.generation_id,
-            expected_base_generation_id=expected_base_generation_id,
-        )
+        state.analysis_generation_id = candidate.generation_id
+        state.effective_input_snapshot_id = candidate.snapshot_id
+        await store.save(state, promotion=candidate)
     except Exception:
         try:
             await state_coherence.abandon_candidate(
                 pool, candidate.generation_id, failed=True
             )
         except state_coherence.StateCoherenceError:
-            # Promotion may already have committed before a later persistence
-            # failure; accepted generations are intentionally immutable.
+            # A lost commit acknowledgement may hide a successful transaction.
+            # Never demote an already accepted generation.
             pass
         state.analysis_generation_id = ""
         raise
-    state.analysis_generation_id = candidate.generation_id
-    state.effective_input_snapshot_id = candidate.snapshot_id
-    await store.save(state)
 
 
 async def _run_workflow_sequence_for_run(project_id: str, run_id: str | None = None):

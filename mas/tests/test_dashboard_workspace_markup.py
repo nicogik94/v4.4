@@ -432,7 +432,7 @@ const apiGet = async path => {
         self._exercise_dashboard((
             "onHashChange", "parseHash", "normalizeWorkspaceTab", "renderMain", "renderInspector",
             "refresh", "refreshNow", "loadProject", "formProjectId", "onBriefSave",
-            "onRunProject", "openKillModal", "closeKillModal", "confirmKill",
+            "onRunProject", "openKillModal", "closeKillModal", "confirmKill", "killSwitchView",
         ), r"""
 const assert = require('node:assert/strict');
 const location = {hash: '#/project/B/evidence'};
@@ -528,7 +528,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
     def test_stalled_knowledge_cannot_hide_emergency_stop_or_block_refresh(self):
         self._exercise_dashboard((
             "apiGet", "loadProject", "renderMain", "formProjectId", "paletteBuildItems",
-            "openKillModal", "closeKillModal", "confirmKill",
+            "openKillModal", "closeKillModal", "confirmKill", "killSwitchView",
         ), r"""
 const assert = require('node:assert/strict');
 const state = {selectedProjectId:'B', projects:[]};
@@ -593,6 +593,162 @@ const fetch = async (path, options) => {
   assert.deepEqual(writes, ['/projects/B/kill']);
   console.log('done');
 })().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_kill_status_is_conservative_across_dashboard_and_run_handler(self):
+        self._exercise_dashboard((
+            "killSwitchView", "renderHero", "renderInputContractTags", "renderNextAction",
+            "renderInspectorAudit", "renderInspectorDecide", "renderAuditStub", "paletteBuildItems",
+            "onRunProject", "openKillModal", "loadProject",
+        ), r"""
+const assert = require('node:assert/strict');
+const state = {selectedProjectId:'A', projects:[], dp:{events:[],approvals:[],policyDecisions:[]}};
+const elements = {}, $ = id => elements[id] ??= {focus(){}};
+const escapeHtml = String, fmtInt = String, WORKSPACE_TABS = [];
+const renderMain = () => {}, parseHash = () => ({}), toast = () => {};
+const writes = [], confirm = () => true, apiPost = async path => writes.push(path);
+let expire;
+const setTimeout = fn => { expire = fn; }, clearTimeout = () => {};
+const apiGet = async path => path.endsWith('/policy-audit') ? new Promise(()=>{}) :
+  (path.endsWith('/state') ? {project_id:'A', kill_switch_active:true, kill_switch_reason:'Halted'} : {});
+(async () => {
+  const load = loadProject('A');
+  expire();
+  assert.equal(await load, true);
+  assert.ok(state.project.auditError);
+  assert.equal(state.project.audit, null);
+  assert.match(renderInspectorAudit(), /Halted/);
+  for (const [flag, audit, status] of [
+    [true, null, 'active'], [true, false, 'active'], [false, true, 'active'],
+    [undefined, null, 'unknown'], [false, null, 'inactive'],
+  ]) {
+    const project = {project_id:'A', kill_switch_active:flag};
+    state.project = {fullState: project, audit:audit === null ? null :
+      {project_id:'A',kill_switch_active:audit}};
+    const hero = renderHero(project, null, state.project.audit);
+    const disabled = status !== 'inactive';
+    assert.equal(/id="btn-run"[^>]*disabled/.test(hero), disabled);
+    assert.equal(/id="btn-kill"[^>]*disabled/.test(hero), status === 'active');
+    for (const panel of [renderInspectorDecide(),renderInspectorAudit(),renderAuditStub()]) {
+      assert.ok(panel.includes(status === 'active' ? 'ACTIVE' : status));
+    }
+    const actions = paletteBuildItems();
+    assert.equal(actions.find(item => item.title.startsWith('Run project')).disabled, disabled);
+    if (disabled) {
+      // A stale enabled button or an earlier action suggestion cannot authorize a run.
+      $('btn-run').disabled = false;
+      await onRunProject();
+      assert.deepEqual(writes, []);
+      assert.doesNotMatch(renderNextAction(project,null,state.project.audit,
+        {next_operator_action:'Proceed now'}), /Proceed now/);
+    }
+    if (status === 'active') {
+      openKillModal();
+      assert.ok(!state.killModal);
+    }
+  }
+  console.log('done');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_pending_kill_does_not_own_another_modal_or_another_project(self):
+        self._exercise_dashboard((
+            "killSwitchView", "openKillModal", "closeKillModal", "confirmKill", "onRunProject",
+        ), r"""
+const assert = require('node:assert/strict');
+const state = {}, elements = {}, $ = id => elements[id] ??= {focus(){}};
+const messages = [], toast = msg => messages.push(msg);
+const writes = [], apiPost = path => new Promise((resolve,reject)=>writes.push({path,resolve,reject}));
+const confirm = () => true;
+function select(pid) {
+  closeKillModal();
+  state.selectedProjectId = pid;
+  state.project = {fullState:{project_id:pid,kill_switch_active:false}};
+}
+function start() {
+  openKillModal();
+  assert.equal($('kill-confirm').disabled,false);
+  $('kill-reason').value = 'Synthetic reason';
+  return confirmKill();
+}
+(async () => {
+  select('A');
+  const first = start();
+  await confirmKill();
+  assert.equal(writes.length,1);
+  $('btn-run').disabled = false;
+  await onRunProject();
+  assert.equal(writes.length,1);
+  select('B');
+  const second = start();
+  assert.deepEqual(writes.map(w=>w.path),['/projects/A/kill','/projects/B/kill']);
+  writes[0].resolve({project_id:'A', kill_switch_active:true});
+  await first;
+  assert.equal(state.killModal.pid,'B');
+  assert.equal($('kill-confirm').disabled,true);
+  assert.deepEqual(messages,[]);
+  writes[1].reject(Error('simulated timeout'));
+  await second;
+  assert.equal($('kill-confirm').disabled,false);
+  assert.equal(killSwitchView().status,'unknown');
+  assert.equal(messages.length,1);
+  const retry = confirmKill();
+  assert.equal(writes.length,3);
+  select('C');
+  const third = start();
+  select('B');
+  writes[2].resolve({project_id:'B',kill_switch_active:true});
+  await retry;
+  assert.equal(killSwitchView().status, 'active');
+  assert.equal($('btn-run').disabled,true);
+  assert.equal(state.killModal,null);
+  assert.equal(messages.length,1);
+  select('D');
+  openKillModal();
+  writes[3].reject(Error('stale failure'));
+  await third;
+  assert.equal(state.killModal.pid,'D');
+  assert.equal($('kill-confirm').disabled,false);
+  assert.equal(messages.length,1);
+  console.log('done');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_manual_server_change_keeps_old_forms_on_the_original_origin(self):
+        self._exercise_dashboard(("applyApiBaseInput",), r"""
+const assert = require('node:assert/strict');
+let API_BASE='https://old.invalid', apiConfig={}, reloads=0;
+const input = {value:'https://new.invalid'}, $ = () => input;
+const API_BASE_STORAGE_KEY = 'test', normalizeApiBase = String;
+const saved = {}, localStorage = {setItem(k,v){saved[k]=v;}};
+const window={location:{href:'https://ui.invalid/?api=old#/project/A',reload(){reloads++;}},
+  history:{replaceState(a,b,url){window.location.href=url;}}};
+const state = {killModal:{pid:'A'}, killRequests:new Map([['B',{status:'pending'}]])};
+let accepted = false, prompts = 0;
+const confirm = message => {
+  prompts++;
+  assert.match(message,/discards unsaved drafts/);
+  assert.equal(input.value, 'https://new.invalid');
+  assert.deepEqual(saved, {});
+  return accepted;
+};
+applyApiBaseInput();
+assert.equal(input.value, API_BASE);
+assert.equal(state.killModal.pid, 'A');
+assert.equal(state.killRequests.get('B').status, 'pending');
+assert.deepEqual(saved, {});
+assert.equal(window.location.href,'https://ui.invalid/?api=old#/project/A');
+assert.equal(reloads,0);
+accepted = true;
+input.value = 'https://new.invalid';
+applyApiBaseInput();
+applyApiBaseInput(); // blur after Enter, while the new page is loading
+assert.equal(prompts,2);
+assert.equal(API_BASE,'https://old.invalid');
+assert.equal(reloads,1);
+assert.equal(saved.test,'https://new.invalid');
+assert.equal(window.location.href,'https://ui.invalid/#/project/A');
+console.log('done');
 """)
 
     def test_late_responses_cannot_cross_projects_or_replace_a_newer_report(self):

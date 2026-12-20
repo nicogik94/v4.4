@@ -4120,7 +4120,7 @@ const resolveApiBase = () => {
 };
 
 let apiConfig = resolveApiBase();
-let API_BASE = normalizeApiBase(apiConfig.url);
+const API_BASE = normalizeApiBase(apiConfig.url);
 const apiUrl = () => API_BASE;
 
 let currentConnState = 'connecting';
@@ -4152,13 +4152,29 @@ function updateConnStatus(stateStr) {
 }
 function applyApiBaseInput(refreshAfter = true) {
   const input = $('api-url');
+  if (input?.disabled) return;
   const next = normalizeApiBase(input?.value);
   if (!next) {
     if (input) input.value = API_BASE;
     toast('API base URL is required.', 'err');
     return;
   }
-  API_BASE = next;
+  if (next !== API_BASE) {
+    if (!confirm('Switch API server? This reloads the dashboard and discards unsaved drafts.')) {
+      input.value = API_BASE;
+      return;
+    }
+    // Switch servers in a fresh document. A form, draft or late response
+    // from this server must never acquire a new origin, even for the same ID.
+    const url = new URL(window.location.href);
+    url.searchParams.delete('api');
+    localStorage.setItem(API_BASE_STORAGE_KEY, next);
+    // Avoid a second change event if Enter also moves focus off the input.
+    if (url.href !== window.location.href) window.history.replaceState(null, '', url.href);
+    input.disabled = true;
+    window.location.reload();
+    return;
+  }
   apiConfig = { url: next, source: 'manual' };
   localStorage.setItem(API_BASE_STORAGE_KEY, next);
   if (input) input.value = next;
@@ -4195,8 +4211,9 @@ async function apiGet(path, signal) {
 }
 async function apiPost(path, body, extraHeaders) {
   try {
+    const signal = path.endsWith('/kill') ? AbortSignal.timeout?.(15000) : undefined;
     const r = await fetch(apiUrl() + path, {
-      method: 'POST',
+      method: 'POST', signal,
       headers: { 'Content-Type': 'application/json', ...(extraHeaders || {}) },
       body: JSON.stringify(body || {}),
     });
@@ -4318,7 +4335,8 @@ const state = {
   refreshTimer: null,
   refreshRequest: null,
   projectRequest: null,
-  killProjectId: null,
+  killModal: null,
+  killRequests: new Map(),
   // Project-scoped data, loaded when a project is selected.
   project: null,                 // { fullState, budget, workspace, audit }
   // Decision plane state.
@@ -4594,10 +4612,11 @@ async function onHashChange() {
 
   if (projectChanged) {
     // Reset project-scoped state whenever project changes.
+    state.selection = Symbol('selection');
     state.project = null;
     state.projectRequest = null;
     state.refreshRequest = null;
-    if (state.killProjectId) closeKillModal();
+    if (state.killModal) closeKillModal();
     if (state.palette?.open) closePalette();
     state.dp = { events: [], filter: 'all', selectedEventId: null, cursorFrom: null, cursorTo: null, diff: null, approvals: [], policyDecisions: [] };
     state.roi = freshRoiState();
@@ -5111,6 +5130,7 @@ function renderLearningEngineFallback(priors, deltas) {
 async function loadProject(pid) {
   if (!pid || pid !== state.selectedProjectId) return false;
   const request = Symbol('project');
+  const stopAtStart = state.killRequests?.get(pid);
   state.projectRequest = request;
   const isCurrent = () => pid === state.selectedProjectId && state.projectRequest === request;
   // Give the optional reads a shared deadline shorter than one refresh cycle.
@@ -5158,6 +5178,14 @@ async function loadProject(pid) {
       optionalGet(`/projects/${pid}/overview`),
     ]);
     if (!isCurrent()) return false;
+    // A read started before a failed POST cannot resolve its outcome.
+    if (stopAtStart?.status === 'unknown' && state.killRequests?.get(pid) === stopAtStart) {
+      state.killRequests.delete(pid);
+    }
+    if (auditRes.data?.project_id && auditRes.data.project_id !== pid) {
+      auditRes.data = null;
+      auditRes.error = new Error('Policy audit project identity mismatch');
+    }
     state.project = {
       fullState,
       budget: budgetRes.data,
@@ -5308,11 +5336,12 @@ function renderMain() {
   }
 
   if (state.project?.loadingDetails) {
+    const stop = killSwitchView();
     main.innerHTML = `
       <div class="empty-state" data-workspace-project="${escapeHtml(proj.project_id)}">
         <h2>${escapeHtml(proj.project_name || proj.project_id)}</h2>
         <p><span class="loading-dots">Loading project details</span></p>
-        <button class="btn btn-danger" id="btn-kill" aria-label="Fire kill switch">■ Emergency Stop</button>
+        <button class="btn btn-danger" id="btn-kill" aria-label="Fire kill switch" ${stop.stopBlocked ? 'disabled' : ''}>■ ${stop.stopLabel}</button>
       </div>`;
     $('btn-kill')?.addEventListener('click', openKillModal);
     renderInspector();
@@ -5503,8 +5532,32 @@ function renderInputContractTags(workspace) {
   return `<span class="sep">·</span>${tags.map(t => `<span>${t}</span>`).join('<span class="sep">·</span>')}`;
 }
 
+// A positive signal takes precedence over an older negative read. Missing
+// evidence must not enable Run or prevent the operator from stopping.
+function killSwitchView(proj = state.project?.fullState, audit = state.project?.audit) {
+  const pid = proj?.project_id;
+  const local = state.killRequests?.get(pid)?.status;
+  const auditFlag = audit?.project_id && audit.project_id !== pid ? undefined : audit?.kill_switch_active;
+  const active = local === 'active' || proj?.kill_switch_active === true || auditFlag === true;
+  const pending = !active && local === 'pending';
+  const unknown = !active && !pending &&
+    (local === 'unknown' || (proj?.kill_switch_active !== false && auditFlag !== false));
+  const status = active ? 'active' : pending ? 'pending' : unknown ? 'unknown' : 'inactive';
+  return {
+    active, status,
+    runBlocked: status !== 'inactive',
+    stopBlocked: active || pending,
+    stopLabel: active ? 'Already killed' : pending ? 'Stop pending' : 'Emergency Stop',
+    runLabel: active ? 'Killed' : pending ? 'Stop pending' : unknown ? 'Check stop status' : 'Run',
+    badge: active ? '<strong style="color: var(--bad);">ACTIVE</strong>' : status,
+    notice: active ? 'Kill switch active — review policy audit before resuming.' :
+      pending ? 'Waiting for the server to confirm the stop.' :
+      unknown ? 'Stop status unavailable. Refresh before running.' : '',
+  };
+}
+
 function renderHero(proj, workspace, audit) {
-  const killActive = !!(audit?.kill_switch_active);
+  const stop = killSwitchView(proj, audit);
   const templateLabel = workspace?.template_label || proj.project_type || 'strategic_audit';
   const risk = proj.risk_classification || 'minimal_risk';
   return `
@@ -5530,11 +5583,11 @@ function renderHero(proj, workspace, audit) {
               <button data-fmt="pdf" role="menuitem">Download PDF</button>
             </div>
           </div>
-          <button class="btn btn-success" id="btn-run" aria-label="Run project" ${killActive ? 'disabled title="Killed — cannot run"' : ''}>
-            ${killActive ? '▶ Killed' : '▶ Run'}
+          <button class="btn btn-success" id="btn-run" aria-label="Run project" ${stop.runBlocked ? 'disabled' : ''}>
+            ▶ ${stop.runLabel}
           </button>
-          <button class="btn btn-danger" id="btn-kill" aria-label="Fire kill switch" ${killActive ? 'disabled' : ''}>
-            ${killActive ? '■ Already killed' : '■ Emergency Stop'}
+          <button class="btn btn-danger" id="btn-kill" aria-label="Fire kill switch" ${stop.stopBlocked ? 'disabled' : ''}>
+            ■ ${stop.stopLabel}
           </button>
         </div>
       </div>
@@ -5545,7 +5598,7 @@ function renderHero(proj, workspace, audit) {
 function renderNextAction(proj, workspace, audit, overview) {
   // Dashboard Tranche 1 — compact operator-guidance panel.
   // Read-only: derives from already-fetched state/workspace/overview. No control paths.
-  const killActive = !!(audit?.kill_switch_active);
+  const stop = killSwitchView(proj, audit);
   const currentPhase = proj?.current_phase || 'idle';
   const projectStatus = workspace?.project_status || proj?.status || '';
   const blockers = Array.isArray(workspace?.blocking_reasons) ? workspace.blocking_reasons.slice() : [];
@@ -5565,10 +5618,9 @@ function renderNextAction(proj, workspace, audit, overview) {
   }
 
   // Server already computes a good one when /overview is available.
-  let nextAction = overview?.next_operator_action || '';
+  let nextAction = stop.notice || overview?.next_operator_action || '';
   if (!nextAction) {
-    if (killActive) nextAction = 'Kill switch active — review policy audit before resuming.';
-    else if (gateReasons.length) nextAction = 'Convergence gate blocked — add more context to the brief and re-run.';
+    if (gateReasons.length) nextAction = 'Convergence gate blocked — add more context to the brief and re-run.';
     else if (blockers.length) nextAction = `Resolve blocker: ${blockers[0]}`;
     else if (requiresApproval) nextAction = 'Review and resolve pending approvals before proceeding.';
     else if (importedPendingMsg) nextAction = importedPendingMsg;
@@ -5588,7 +5640,7 @@ function renderNextAction(proj, workspace, audit, overview) {
   if (workspace?.audit_refresh_needed_from_uploads) missing.push('Audit refresh needed from uploads');
   if (workspace?.strategy_refresh_needed_from_uploads) missing.push('Strategy refresh needed from uploads');
 
-  const tone = killActive || blockers.length || gateReasons.length ? 'bad' : (requiresApproval || missing.length || hasStaleDownstream ? 'warn' : 'info');
+  const tone = stop.runBlocked || blockers.length || gateReasons.length ? 'bad' : (requiresApproval || missing.length || hasStaleDownstream ? 'warn' : 'info');
   const icon = tone === 'bad' ? '■' : (tone === 'warn' ? '▲' : '→');
 
   return `
@@ -7818,7 +7870,7 @@ function renderMarkdownBasic(src) {
 function renderAuditStub() {
   const pAudit = state.project?.audit;
   const events = state.dp.events || [];
-  const killActive = !!pAudit?.kill_switch_active;
+  const stop = killSwitchView();
   const logs = Array.isArray(pAudit?.audit_log) ? pAudit.audit_log.slice().reverse() : [];
 
   const eventsReversed = events.slice().reverse();
@@ -7829,13 +7881,13 @@ function renderAuditStub() {
         <div class="ev-kpi"><div class="ev-kpi-label">Policy entries</div><div class="ev-kpi-value mono">${fmtInt(logs.length)}</div></div>
         <div class="ev-kpi"><div class="ev-kpi-label">Decision events</div><div class="ev-kpi-value mono">${fmtInt(events.length)}</div></div>
         <div class="ev-kpi"><div class="ev-kpi-label">Approvals</div><div class="ev-kpi-value mono">${fmtInt(state.dp.approvals.length)}</div></div>
-        <div class="ev-kpi"><div class="ev-kpi-label">Kill switch</div><div class="ev-kpi-value">${killActive ? '<span style="color: var(--bad); font-weight: 700;">ACTIVE</span>' : 'inactive'}</div></div>
+        <div class="ev-kpi"><div class="ev-kpi-label">Kill switch</div><div class="ev-kpi-value">${stop.badge}</div></div>
       </div>
 
       <div class="dp-panel">
         <div class="dp-panel-head">
           <h4>Policy audit log</h4>
-          <span class="meta">${logs.length} entries · kill switch: ${killActive ? '<strong style="color: var(--bad);">active</strong>' : 'inactive'}</span>
+          <span class="meta">${logs.length} entries · kill switch: ${stop.badge}</span>
         </div>
         ${logs.length === 0 ? `<div class="dp-tl-empty">No policy actions recorded.</div>` : `
           <div class="dp-table-wrap audit-events-scroll">
@@ -7991,7 +8043,7 @@ function renderInspectorDecide() {
   const caps = budget.caps || {};
   const recent = state.dp.events.slice().reverse().slice(0, 8);
   const phaseConf = fs?.phase_confidence || {};
-  const killActive = !!state.project.audit?.kill_switch_active;
+  const stop = killSwitchView();
 
   return `
     <div class="ins-section">
@@ -8000,7 +8052,7 @@ function renderInspectorDecide() {
         <div class="ins-kv">
           <div class="k">phase</div><div class="v plain">${escapeHtml(fs?.current_phase || 'idle')}</div>
           <div class="k">risk</div><div class="v plain">${escapeHtml((fs?.risk_classification || 'minimal_risk').replace('_', ' '))}</div>
-          <div class="k">kill</div><div class="v plain">${killActive ? '<span style="color: var(--bad); font-weight: 700;">ACTIVE</span>' : 'inactive'}</div>
+          <div class="k">kill</div><div class="v plain">${stop.badge}</div>
           <div class="k">tokens</div><div class="v">${fmtInt(consumed.total_tokens)} / ${fmtInt(caps.max_total_tokens)}</div>
           <div class="k">cost</div><div class="v">$${Number(consumed.total_cost_usd || 0).toFixed(2)} / $${Number(caps.max_total_cost_usd || 0).toFixed(2)}</div>
           <div class="k">llm calls</div><div class="v">${fmtInt(consumed.llm_call_count)} / ${fmtInt(caps.max_llm_calls)}</div>
@@ -8244,8 +8296,8 @@ function renderInspectorReport() {
 function renderInspectorAudit() {
   const events = state.dp.events;
   const approvals = state.dp.approvals;
-  const killActive = !!state.project.audit?.kill_switch_active;
-  const killReason = state.project.audit?.kill_switch_reason || '';
+  const stop = killSwitchView();
+  const killReason = state.project.fullState?.kill_switch_reason || state.project.audit?.kill_switch_reason || '';
 
   // Local chain verification (client-side): check prev_event_id chain.
   let chainOK = true;
@@ -8273,13 +8325,13 @@ function renderInspectorAudit() {
       </div>
     </div>
     <div class="ins-section">
-      <div class="ins-section-head"><h5>Kill switch</h5><span class="meta">${killActive ? '<strong style="color: var(--bad);">ACTIVE</strong>' : 'inactive'}</span></div>
+      <div class="ins-section-head"><h5>Kill switch</h5><span class="meta">${stop.badge}</span></div>
       <div class="ins-section-body">
-        ${killActive ? `
+        ${stop.active ? `
           <div class="ins-kv">
             <div class="k">reason</div><div class="v plain">${escapeHtml(killReason || '—')}</div>
-            <div class="k">by</div><div class="v plain">${escapeHtml(state.project.audit?.kill_switch_triggered_by || '—')}</div>
-          </div>` : `<div style="font-size: var(--fs-sm); color: var(--mute);">No kill switch active. Fire from the workstation header if needed.</div>`}
+            <div class="k">by</div><div class="v plain">${escapeHtml(state.project.fullState?.kill_switch_triggered_by || state.project.audit?.kill_switch_triggered_by || '—')}</div>
+          </div>` : `<div style="font-size: var(--fs-sm); color: var(--mute);">${stop.notice || 'No kill switch active. Fire from the workstation header if needed.'}</div>`}
       </div>
     </div>
     <div class="ins-section">
@@ -8669,63 +8721,101 @@ async function markClarificationUnavailable(pid, questionId) {
    ═══════════════════════════════════════════════════════════════════════ */
 async function onRunProject(event) {
   const pid = event ? formProjectId(event) : state.selectedProjectId;
-  if (!pid || state.project?.loadingDetails || pid !== state.project?.fullState?.project_id) return;
+  if (!pid || state.project?.loadingDetails || pid !== state.project?.fullState?.project_id ||
+      killSwitchView().runBlocked) return;
+  const selection = state.selection;
+  const isCurrent = () => selection === state.selection && pid === state.selectedProjectId;
   const btn = $('btn-run');
   if (!btn || btn.disabled) return;
   if (!confirm('Run the project? The orchestrator will advance through pending phases until it hits a gate, budget cap, or completes.')) return;
-  if (pid !== state.selectedProjectId) return;
+  if (!isCurrent() || killSwitchView().runBlocked) return;
   btn.disabled = true;
   btn.textContent = '▶ Starting…';
   try {
     const result = await apiPost(`/projects/${pid}/run`, {});
-    if (pid !== state.selectedProjectId) return;
+    if (!isCurrent()) return;
     const message = result?.status === 'accepted' ? 'Completed analysis accepted.' :
       result?.status === 'already_complete' ? 'Project already complete.' : 'Run started.';
     toast(message, 'ok');
     if (!(await loadProject(pid))) return;
     await loadDecisionPlane(pid);
-    renderMain();
+    if (isCurrent()) renderMain();
   } catch (e) {
+    if (!isCurrent()) return;
     toast('Run failed: ' + e.message, 'err');
-    btn.disabled = false;
-    btn.textContent = '▶ Run';
+    const stop = killSwitchView();
+    btn.disabled = stop.runBlocked;
+    btn.textContent = '▶ ' + stop.runLabel;
   }
 }
 
 function openKillModal(event) {
   const pid = event ? formProjectId(event) : state.selectedProjectId;
-  if (!pid || pid !== state.project?.fullState?.project_id) return;
-  state.killProjectId = pid;
+  if (!pid || pid !== state.project?.fullState?.project_id || killSwitchView().stopBlocked) return;
+  // Each opening owns its button. An older request must never settle a
+  // different modal, even when the operator has returned to the same ID.
+  state.killModal = { pid };
+  $('kill-confirm').disabled = false;
+  $('kill-confirm').textContent = 'Fire kill switch';
   $('kill-modal').hidden = false;
   $('kill-reason').value = '';
   $('kill-reason').focus();
 }
 function closeKillModal() {
-  state.killProjectId = null;
+  state.killModal = null;
   $('kill-modal').hidden = true;
   $('kill-reason').value = '';
 }
 async function confirmKill() {
-  const pid = state.killProjectId;
-  if (!pid || pid !== state.selectedProjectId || pid !== state.project?.fullState?.project_id) return;
+  const modal = state.killModal;
+  const pid = modal?.pid;
+  if (!pid || pid !== state.selectedProjectId || pid !== state.project?.fullState?.project_id ||
+      killSwitchView().stopBlocked) return;
   const reason = $('kill-reason').value.trim();
   if (!reason) { toast('A reason is required to fire the kill switch.', 'err'); return; }
   const btn = $('kill-confirm');
+  const requests = state.killRequests ??= new Map();
+  requests.set(pid, { status: 'pending' });
   btn.disabled = true;
   btn.textContent = 'Firing…';
+  const run = $('btn-run');
+  if (run) run.disabled = true;
   try {
-    await apiPost(`/projects/${pid}/kill`, { reason, triggered_by: 'operator-console-v5' });
-    if (pid !== state.selectedProjectId) return;
-    toast('Kill switch fired. Project halted.', 'ok');
-    closeKillModal();
-    if (!(await loadProject(pid))) return;
-    await loadDecisionPlane(pid);
-    renderMain();
+    const result = await apiPost(`/projects/${pid}/kill`, { reason, triggered_by: 'operator-console-v5' });
+    if (result?.project_id !== pid || result.kill_switch_active !== true) {
+      throw new Error('The server did not confirm this stop.');
+    }
+    requests.set(pid, { status: 'active' });
   } catch (e) {
-    toast('Kill failed: ' + e.message, 'err');
-  } finally {
+    // A timeout does not prove the server rejected the stop. Require a
+    // fresh read before Run and keep an explicit stop retry available.
+    requests.set(pid, { status: 'unknown' });
+  }
+  if (pid !== state.selectedProjectId || pid !== state.project?.fullState?.project_id) return;
+  const stop = killSwitchView();
+  if (state.palette?.open) renderPalette();
+  if (modal !== state.killModal) {
+    // A → B → A or a dismissed dialog. Reflect the stop in the controls,
+    // without disturbing new forms, reopening a modal or issuing stale reads.
+    const run = $('btn-run'), kill = $('btn-kill');
+    if (run) { run.disabled = stop.runBlocked; run.textContent = '▶ ' + stop.runLabel; }
+    if (kill) { kill.disabled = stop.stopBlocked; kill.textContent = '■ ' + stop.stopLabel; }
+    return;
+  }
+  if (!stop.active) {
+    toast('Stop not confirmed. Refresh the status or retry the stop.', 'err');
     btn.disabled = false;
-    btn.textContent = 'Fire kill switch';
+    btn.textContent = 'Retry stop';
+    return;
+  }
+  toast('Kill switch confirmed.', 'ok');
+  closeKillModal();
+  renderMain();
+  if (await loadProject(pid)) {
+    renderMain();
+    const project = state.project;
+    await loadDecisionPlane(pid);
+    if (project === state.project) renderMain();
   }
 }
 
@@ -9658,16 +9748,16 @@ function paletteBuildItems() {
   const items = [];
   const canStop = !!state.selectedProjectId && state.project?.fullState?.project_id === state.selectedProjectId;
   const hasProject = canStop && !state.project.loadingDetails;
-  const killActive = !!(state.project?.audit?.kill_switch_active ?? state.project?.fullState?.kill_switch_active);
+  const stop = killSwitchView();
 
   // Actions — depend on project + tab
   items.push({ group: 'Actions', icon: '+', title: 'New project', sub: 'Open the create-project modal', run: () => { closePalette(); openNewProjectModal(); } });
   items.push({ group: 'Actions', icon: '↻', title: 'Refresh now', sub: 'Reload health, queue, learning engine, and current project', run: () => { closePalette(); refreshNow(); } });
   if (hasProject) {
-    items.push({ group: 'Actions', icon: '▶', title: killActive ? 'Run project (blocked — kill switch active)' : 'Run project', sub: 'Advance through pending phases', disabled: killActive, run: () => { closePalette(); onRunProject(); } });
+    items.push({ group: 'Actions', icon: '▶', title: stop.runBlocked ? `Run project (blocked — stop ${stop.status})` : 'Run project', sub: stop.notice || 'Advance through pending phases', disabled: stop.runBlocked, run: () => { closePalette(); onRunProject(); } });
   }
   if (canStop) {
-    items.push({ group: 'Actions', icon: '■', title: killActive ? 'Kill switch already active' : 'Fire kill switch', sub: 'Halt immediately; reason required', disabled: killActive, run: () => { closePalette(); openKillModal(); } });
+    items.push({ group: 'Actions', icon: '■', title: stop.stopBlocked ? stop.stopLabel : 'Fire kill switch', sub: 'Halt immediately; reason required', disabled: stop.stopBlocked, run: () => { closePalette(); openKillModal(); } });
   }
   if (hasProject) {
     const reportExists = typeof state.project?.report === 'string' && state.project.report.length > 0;

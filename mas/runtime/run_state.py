@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import asyncio
 import logging
 import os
 import re
@@ -76,6 +77,82 @@ async def workflow_owner(run_id: str | None, project_id: str):
         yield
     finally:
         _owner.reset(token)
+
+
+# Keep the advisory lock on a dedicated session, never on a borrowed
+# connection or in an open transaction across a provider call. A process
+# failure closes the session, restoring normal stale-run recovery.
+_MANUAL_HEARTBEAT_SECONDS = 60
+_manual_session: ContextVar[Any] = ContextVar("manual_phase_session", default=None)
+
+
+def require_manual_phase_lease() -> None:
+    """Stop new attempts on lease loss. In-flight usage can still be saved."""
+    session = _manual_session.get()
+    if session is not None and session.is_closed():
+        raise WorkflowRunStateError("Manual phase lease lost.")
+
+
+async def _touch_manual_phase(session, run_id: str, project_id: str) -> bool:
+    result = await session.execute(
+        """
+        UPDATE workflow_runs SET heartbeat_at = NOW()
+        WHERE run_id = $1::uuid AND project_id = $2 AND status IN ('queued', 'running')
+        """,
+        run_id, project_id,
+    )
+    return result == "UPDATE 1"
+
+
+async def _renew_manual_phase(session, run_id: str, project_id: str) -> None:
+    while not session.is_closed():
+        await asyncio.sleep(_MANUAL_HEARTBEAT_SECONDS)
+        try:
+            if not await _touch_manual_phase(session, run_id, project_id):
+                return
+        except Exception as exc:
+            # A transient SQL timeout does not release the session lock.
+            # Do not cancel an already dispatched, potentially billed call.
+            logger.warning("Manual phase heartbeat failed (%s)", type(exc).__name__)
+
+
+@asynccontextmanager
+async def manual_phase_lease(run_id: str, project_id: str):
+    """Keep a live manual phase out of stale recovery in every API process."""
+    if not store.DATABASE_URL:
+        # The in-memory backend never reclaims runs by age.
+        yield
+        return
+
+    import asyncpg
+
+    pool = await _get_ready_pool()
+    async with pool.acquire() as conn:
+        search_path = await conn.fetchval("SHOW search_path")
+    session = await asyncpg.connect(
+        store.DATABASE_URL, server_settings={"search_path": search_path},
+        timeout=10, command_timeout=10,
+    )
+    try:
+        held = await session.fetchval(
+            "SELECT pg_try_advisory_lock(hashtextextended('manual-phase:' || $1::uuid::text, 0))",
+            run_id,
+        )
+        # Recovery might already have committed while this connection opened.
+        if not held or not await _touch_manual_phase(session, run_id, project_id):
+            raise WorkflowRunStateError("Manual phase reservation unavailable.")
+        token = _manual_session.set(session)
+        heartbeat = asyncio.create_task(_renew_manual_phase(session, run_id, project_id))
+        try:
+            yield
+        finally:
+            _manual_session.reset(token)
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+    finally:
+        # This is not a pool connection. Closing it also drops the lock on
+        # cancellation, including a cancellation during the acquisition.
+        await session.close(timeout=5)
 
 
 async def lock_active_workflow(conn, project_id: str | None = None) -> None:
@@ -292,6 +369,10 @@ async def recover_stale_active_runs(
                     error_summary = $4
                 FROM stale
                 WHERE wr.run_id = stale.run_id
+                  -- Only take transaction locks for the bounded candidate set.
+                  AND pg_try_advisory_xact_lock(
+                      hashtextextended('manual-phase:' || stale.run_id::text, 0)
+                  )
                 RETURNING wr.run_id
                 """,
                 threshold,
@@ -649,6 +730,9 @@ async def _recover_stale_project_run_with_conn(conn, project_id: str, threshold:
               AND status IN ('queued', 'running')
               AND COALESCE(heartbeat_at, started_at, created_at)
                     < NOW() - ($2::int * INTERVAL '1 second')
+              AND pg_try_advisory_xact_lock(
+                  hashtextextended('manual-phase:' || run_id::text, 0)
+              )
             RETURNING run_id
             """,
             project_id,

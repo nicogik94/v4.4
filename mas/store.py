@@ -15,10 +15,14 @@ from contextlib import asynccontextmanager
 from typing import Optional
 from datetime import datetime
 
-from state import ProjectState
+from state import PhaseStatus, ProjectState
 from decision_objects import ensure_decision_objects
 from state_coherence import (
+    AnalysisGenerationIdentity,
     analysis_state_sha256,
+    effective_input_identity,
+    primary_decision_id,
+    promote_on_connection,
     bind_effective_input,
     bootstrap_current_analysis,
     is_complete_analysis,
@@ -102,12 +106,24 @@ def _merge_operator_controls(state: ProjectState, current: dict) -> None:
     events = current.get("policy_audit_log", [])
     if seen is None or len(events) < seen or len(state.policy_audit_log) < seen:
         raise RuntimeError("Project policy history is inconsistent.")
+    # A risk edit is both a live control and a change to the analysis input.
+    # Keep the control immediately, but never attribute older output to it.
+    risk = (state.risk_classification, state.risk_classification_rationale)
+    for event in events[seen:]:
+        if event.get("event_type") == "risk_classification_set":
+            detail = event["details"]
+            if (detail["classification"], detail["rationale"]) != risk:
+                state._analysis_input_changed = True
     for key in _OPERATOR_FIELDS:
         if key in current:
             setattr(state, key, current[key])
+    if (state.risk_classification, state.risk_classification_rationale) != risk:
+        state._analysis_input_changed = True
     if len(events) == seen:
         return
     for event in events[seen:]:
+        if event.get("event_type") == "manual_usage_reconciled":
+            _add_usage(state, event["details"])
         if event.get("event_type") == "circuit_breaker_reset":
             details = event["details"]
             if details["reset_budget_failures"]:
@@ -122,7 +138,7 @@ def _merge_operator_controls(state: ProjectState, current: dict) -> None:
     ensure_decision_objects(state, trigger="store.operator_controls")
 
 
-async def _sync_controls(state: ProjectState, conn=None) -> None:
+async def _sync_controls(state: ProjectState, conn=None) -> dict | None:
     if state._stored_policy_events is None:
         return
     if conn is None:
@@ -141,22 +157,26 @@ async def _sync_controls(state: ProjectState, conn=None) -> None:
             raise RuntimeError("Project controls unavailable.")
         fields = json.loads(row["state_json"])
     _merge_operator_controls(state, fields)
+    return fields
 
 
 async def refresh_operator_controls(state: ProjectState) -> None:
     """Read the latest controls before authorizing a phase or provider attempt."""
     if state._stored_policy_events is None:
         return  # Offline phase inputs have no backing project.
-    from runtime.run_state import lock_active_workflow
+    from runtime.run_state import lock_active_workflow, require_manual_phase_lease
 
+    require_manual_phase_lease()
     pool = await _project_pool()
     if pool is None:
         await lock_active_workflow(None, state.project_id)
         await _sync_controls(state)
-        return
-    async with pool.acquire() as conn, _transaction(conn):
-        await lock_active_workflow(conn, state.project_id)
-        await _sync_controls(state, conn)
+    else:
+        async with pool.acquire() as conn, _transaction(conn):
+            await lock_active_workflow(conn, state.project_id)
+            await _sync_controls(state, conn)
+    if state._analysis_input_changed:
+        raise ProjectWriteConflict("Analysis input changed during execution.")
 
 
 async def _write_snapshot(
@@ -229,17 +249,61 @@ async def edit_operator_controls(project_id: str):
     _mem.pop(project_id, None)
 
 
-async def save(state: ProjectState, *, pending_acceptance: dict | None = None) -> None:
+def _add_usage(state: ProjectState, usage: dict) -> None:
+    for key in ("total_tokens", "total_cost_usd", "llm_call_count"):
+        state.budget_consumed[key] = state.budget_consumed.get(key, 0) + usage[key]
+
+
+async def reconcile_manual_usage(project_id: str, usage: dict) -> None:
+    """Settle an interrupted run once, without installing its obsolete outputs."""
+    if not usage["llm_call_count"]:
+        return
+    from policy import log_policy_event
+
+    async with edit_operator_controls(project_id) as current:
+        if current is None:
+            raise ProjectWriteConflict("Cannot reconcile a missing project.")
+        if any(
+            event.get("event_type") in ("manual_usage_saved", "manual_usage_reconciled")
+            and event["details"]["run_id"] == usage["run_id"]
+            for event in current.policy_audit_log
+        ):
+            return
+        _add_usage(current, usage)
+        log_policy_event(current, "manual_usage_reconciled", dict(usage))
+
+
+def _interrupted_checkpoint(current: ProjectState, attempt: ProjectState) -> ProjectState:
+    """Retain charges and audit facts, never relabel a result with a later input."""
+    current.policy_audit_log = attempt.policy_audit_log
+    current.budget_consumed = attempt.budget_consumed
+    phase = current.current_phase
+    if current.phase_status.get(phase) == PhaseStatus.RUNNING:
+        current.phase_status[phase] = PhaseStatus.FAILED
+    current.analysis_generation_id = ""
+    current._pending_acceptance = None
+    return current
+
+
+async def save(
+    state: ProjectState, *, pending_acceptance: dict | None = None,
+    promotion: AnalysisGenerationIdentity | None = None, checkpoint: bool = False, rebind: bool = False,
+) -> None:
     from runtime.run_state import lock_active_workflow
 
     pool = await _project_pool()
     if pool is None:
         await lock_active_workflow(None, state.project_id)
         await _sync_controls(state)
-        state._stored_policy_events = len(state.policy_audit_log)
-        state._pending_failure_times.clear()
-        state._edit_revision += 1
-        _mem[state.project_id] = state.model_copy(deep=True)
+        changed = checkpoint and state._analysis_input_changed
+        result = _interrupted_checkpoint(_mem[state.project_id].model_copy(deep=True), state) if changed else state
+        result._stored_policy_events = len(result.policy_audit_log)
+        result._pending_failure_times.clear()
+        result._edit_revision += 1
+        _mem[state.project_id] = result.model_copy(deep=True)
+        _mem[state.project_id]._manual_usage = None
+        if changed:
+            raise ProjectWriteConflict("Analysis input changed before checkpoint.")
         return
     async with pool.acquire() as conn:
         async with _transaction(conn):
@@ -257,8 +321,38 @@ async def save(state: ProjectState, *, pending_acceptance: dict | None = None) -
             """, state.project_id, state.project_name, state.brief,
                  state.data, state.current_phase,
                  state.created_at)
-            await _sync_controls(state, conn)
-            await _write_snapshot(conn, state, pending_acceptance=pending_acceptance)
+            fields = await _sync_controls(state, conn)
+            if rebind:
+                generation = await conn.fetchval(
+                    "SELECT generation_id FROM current_analysis_generations "
+                    "WHERE project_id = $1::uuid AND decision_id = $2 FOR UPDATE",
+                    state.project_id, primary_decision_id(state),
+                )
+                if state._analysis_input_changed or str(generation) != state.analysis_generation_id:
+                    raise ProjectWriteConflict("Acceptance changed during recovery.")
+            if promotion is not None:
+                # The parent row above serializes all snapshot writers. Check
+                # BOTH identities before changing currentness, in the very
+                # transaction that persists the working copy's new binding.
+                if (
+                    not fields or state._analysis_input_changed
+                    or promotion.project_id != state.project_id
+                    or promotion.generation_id != state.analysis_generation_id
+                    or promotion.snapshot_id != fields.get("effective_input_snapshot_id")
+                    or promotion.snapshot_id != effective_input_identity(state).snapshot_id
+                ):
+                    raise ProjectWriteConflict("Analysis input changed before acceptance.")
+                await promote_on_connection(
+                    conn, promotion.generation_id, promotion.expected_base_generation_id
+                )
+            changed = (checkpoint or pending_acceptance is not None) and state._analysis_input_changed
+            if changed:
+                current = _interrupted_checkpoint(_read_snapshot(fields), state)
+                await _write_snapshot(conn, current)
+            else:
+                await _write_snapshot(conn, state, pending_acceptance=pending_acceptance)
+    if changed:
+        raise ProjectWriteConflict("Analysis input changed before checkpoint.")
     state._edit_revision += 1
     state._pending_failure_times.clear()
     state._pending_acceptance = None

@@ -1498,6 +1498,10 @@ class ProjectState(BaseModel):
     # Only full snapshot saves advance this revision. Operator-only changes
     # can still be reconciled into a working copy of the same revision.
     _edit_revision: int = PrivateAttr(default=0)
+    # Sticky on a detached copy, including changes observed between attempts.
+    _analysis_input_changed: bool = PrivateAttr(default=False)
+    # Usage of this manual phase only, independent of other writers' charges.
+    _manual_usage: dict | None = PrivateAttr(default=None)
     # Local suffix only. An operator can reset failures during an attempt.
     _pending_failure_times: list[float] = PrivateAttr(default_factory=list)
     # Storage-only receipt, never part of the public state or generation hash.

@@ -1208,49 +1208,55 @@ def _citation_appendix_markdown(blocks: _CitationBlocks) -> str:
 
 
 _MAX_DOCUMENT_EXCERPT_CHARS = 220
-# Check parameter names before selecting a passage. Delimiters can include
-# HTML-escaped ampersands, and a signature can occur anywhere in the query.
-_ACCESS_PARAMETER = re.compile(
-    r"[?&#;]\s*(?:[\w.-]+[-_.])?"
-    r"(?:sig(?:nature)?|credential|token|api[-_]?key|auth|access[-_]?key(?:id)?|"
-    r"awsaccesskeyid|googleaccessid|key-pair-id)\s*=",
-    re.I,
-)
-
-# Do not mistake a padded value ending in "=" for an empty assignment.
-_PENDING_ACCESS_VALUE = re.compile(_ACCESS_PARAMETER.pattern + r"(?:Basic|Bearer)?$", re.I)
-
-# Apostrophes are valid in paths. Immediately after "=" an apostrophe
-# can instead open a quoted value, just like a double quote.
-_LINK_PART = re.compile(r"""(?:[^\s<>"'|()\[\]]|(?<!=)')+""")
+# Only values in a small public navigation grammar may pass through intact.
+# A list of credential names cannot cover opaque vendor-specific query keys.
+_URL_QUERY_START = re.compile(r"[?#](?=[^?#])")
+_QUERY_FIELD = re.compile(r"[?&#;][^?&#;\s=]+=")
+_PUBLIC_FIELD = r"(?:page=[0-9]{1,6}|lang=[a-z]{2}(?:-[a-z]{2})?|(?:chunk|row)=[0-9]{1,9}(?:-[0-9]{1,9})?)"
+_PUBLIC_QUERY = re.compile(rf"(?:[?&#;]{_PUBLIC_FIELD})+", re.I)
+_PENDING_VALUE = re.compile(_QUERY_FIELD.pattern + r"(?:Basic|Bearer)?\Z", re.I)
+_SPACED_EQUALS = re.compile(r"\s+=")
+_SPACED_FIELD = re.compile(r"\s+([\w.%\[\]-]+)\s*=")
+_VALUE_OPENERS = ("(", "[", "<", '"', "'")
+_LINK_PART = re.compile(r"""(?:[^\s<>"'|()\[\]]|(?<!=)'|(?<!=)\[[\w.-]*\](?=\s*=))+""")
+# A pasted value may be wrapped, quoted, or start on the following line.
+# Stop at the next field so a later, separately wrapped value is checked too.
 _LINK_VALUE = re.compile(
     r"""\s*(?:(?:Basic|Bearer)\s+)?"""
-    r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\([^()\r\n]*\)|\[[^\]\r\n]*\])?"""
-    r"""[^\s<>|]*""",
+    r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|<[^<>\r\n]*>|\([^()\r\n]*\)|\[[^\]\r\n]*\])?"""
+    r"""[^\s|&;#?]*""",
     re.I,
 )
 
 
 def _redact_private_links(text: str) -> str:
-    """Remove a signed link and its entire value before masking other credentials."""
+    """Filter query assignments and userinfo before generic secret redaction."""
     pieces = []
-    cursor = 0
-    for part in _LINK_PART.finditer(text):
-        if part.start() < cursor:
-            continue
-        url = unquote(part.group())
-        signed = _ACCESS_PARAMETER.search(url)
-        if not signed and not re.search(r"(?:https?:)?//[^/?#\s]+@", url, re.I):
-            continue
+    cursor = scan = 0
+    while part := _LINK_PART.search(text, scan):
+        url = unquote(part.group()).replace("&amp;", "&")
+        scan = part.end()
+        # Pasted or wrapped queries can have whitespace on either side of
+        # the key. Track offsets in the input, not in its decoded version.
+        if url.endswith(("?", "#", "&", ";")) and (field := _SPACED_FIELD.match(text, scan)):
+            url += field.group(1) + "="
+            scan = field.end()
+        elif (equals := _SPACED_EQUALS.match(text, scan)) and re.search(r"[?&#;][^?&#;\s=]+\Z", url):
+            url += "="
+            scan = equals.end()
+        # Treat opaque URL query strings as private too. A bare question
+        # mark or a Markdown heading in prose is not a URL.
+        query = (_URL_QUERY_START.search(url) if "/" in url else None) or _QUERY_FIELD.search(url)
+        opener = text[scan:scan + 1] in _VALUE_OPENERS
+        if not re.search(r"(?:https?:)?//[^/?#\s]+@", url, re.I):
+            if not query or (not opener and _PUBLIC_QUERY.fullmatch(url[query.start():].rstrip(".,"))):
+                continue
         pieces.extend((text[cursor:part.start()], REDACTED))
-        cursor = part.end()
-        # The first token can end at "=" or partway through a value.
-        # Discarding the key alone would hide it from downstream filters.
-        if signed and (
-            _PENDING_ACCESS_VALUE.search(url)
-            or text[cursor:cursor + 1] in ("(", "[", '"')
-        ):
-            cursor = _LINK_VALUE.match(text, cursor).end()
+        if query and (opener or _PENDING_VALUE.search(url)):
+            # Resume exactly where this value ends. The same token can
+            # continue with another "&field=" and a second wrapped value.
+            scan = _LINK_VALUE.match(text, scan).end()
+        cursor = scan
     pieces.append(text[cursor:])
     return "".join(pieces)
 
@@ -1261,7 +1267,7 @@ def _safe_document_text(summary: str) -> str:
     text = " ".join(summary.split())
     if (
         _redact_unsafe_string(text) != text
-        or _ACCESS_PARAMETER.search(unquote(text))  # relative links and file labels
+        or re.search(r"[?&#;]\s+[^?&#;\s=]+\s*=", unquote(text))
         or _suppress_client_internal_locator_tokens(text) != text
         or re.search(r"[\x00-\x1f]|\b[\w.+-]+@[\w.-]+\.[\w-]+", text)
         # Absolute and explicitly relative paths can have arbitrary roots.
@@ -1279,26 +1285,36 @@ def _safe_document_excerpt(summary: str) -> str:
     return text
 
 
+# A sentence fragment after a period may still be governed by a prohibition,
+# condition or exception preceding a title. Veto such cuts regardless of the
+# title's spelling. This never edits an intact, short paragraph.
+_QUALIFIED_PREFIX = re.compile(
+    r"\b(?:no|not|never|without|unless|except|only|cannot|"
+    r"forbid\w*|prohibit\w*|nunca|jamás|ning[uú]n\w*|nadie|sin|salvo|excepto|"
+    r"si|s[oó]lo|[uú]nicamente|proh[ií]b\w*|impid\w*|deneg\w*)\b",
+    re.I,
+)
+
+
 def _passage_boundary(before: str, after: str) -> bool:
-    """A period may be part of a name, title or abbreviation, even before a capital."""
     if not before or not after:
         return True  # document edge
     if not before.endswith((".", "!", "?")) or not after[0].isupper():
         return False
     if not before.endswith("."):
         return True
-    # A finite list of titles misses local and professional abbreviations.
-    # At either edge, reject short words, names, initials and dotted forms.
-    # A whole paragraph containing such a title can still be quoted intact.
-    ending = re.search(r"\b(\w+)\.$", before)
-    if not ending or (ending.start() and before[ending.start() - 1] == "."):
+    clause = re.split(r"(?<=[.!?])\s+", before)[-1]
+    ending = re.search(r"\b(\w+)\.$", clause)
+    if not ending or (ending.start() and clause[ending.start() - 1] == "."):
         return False
     word = ending.group(1)
-    # A single long word can be a complete heading such as "Antecedentes."
-    # Accept its initial capital only at the start of the sentence.
-    if word.istitle() and len(word) > 6:
-        return not ending.start() or before[:ending.start()].rstrip().endswith((".", "!", "?"))
-    return len(word) > 3 and word.islower() and word not in {"srta", "prof", "corp"}
+    if _QUALIFIED_PREFIX.search(clause):
+        return False
+    # A period after a determiner and a single word is ambiguous even when
+    # the word is long and lowercase. Prefer the locator to guessing a title.
+    if re.search(r"\b(?:el|la|los|las|al|del|the|to|by|of)\s+$", clause[:ending.start()], re.I):
+        return False
+    return len(word) > 3 and (word.islower() or (not ending.start() and len(word) > 6))
 
 
 def _citation_excerpt(chunks: list[str], index: int, claim: str) -> str:
@@ -1330,28 +1346,31 @@ def _citation_excerpt(chunks: list[str], index: int, claim: str) -> str:
         return ""
     exact = re.compile(r"\b" + re.escape(literal) + r"\b")
     suffix = re.compile(r"\b" + re.escape(ending.group()) + r"(?=[.!?](?:\s|$)|$)")
-    # Include both neighbours for context only. Never match outside the
-    # cited chunk or quote a continuation left behind by a hard cut.
-    passages = [previous]
+    # A three-word suffix is useful for finding a complete paragraph, but
+    # does not justify cutting a sentence out of a longer one. For such cuts
+    # require the full literal claim *and* enough original context to tell
+    # the match apart from a bare continuation after an abbreviation.
+    passages = [(previous, False)]
     for block in re.split(r"\n\s*\n", summary):
         paragraph = " ".join(block.split())
         if len(paragraph) <= _MAX_DOCUMENT_EXCERPT_CHARS:
-            passages.append(paragraph)
+            passages.append((paragraph, False))
         else:
-            passages.extend(re.split(r"(?<=[.!?])\s+", paragraph))
-    passages.append(following)
+            passages.extend((part, True) for part in re.split(r"(?<=[.!?])\s+", paragraph))
+    passages.append((following, False))
     match = ""
     for i in range(1, len(passages) - 1):
-        passage = passages[i]
+        passage, split = passages[i]
         folded = passage.casefold()
-        if not (exact.search(folded) or suffix.search(folded)):
+        anchor = exact.search(folded)
+        if not (anchor or suffix.search(folded)):
             continue
         if match or len(passage) > _MAX_DOCUMENT_EXCERPT_CHARS:
             return ""
-        if not (
-            _passage_boundary(passages[i - 1], passage)
-            and _passage_boundary(passage, passages[i + 1])
-        ):
+        left, right = passages[i - 1][0], passages[i + 1][0]
+        if split and (not anchor or (left.endswith(".") and anchor.start() == 0)):
+            return ""
+        if not (_passage_boundary(left, passage) and _passage_boundary(passage, right)):
             return ""
         match = passage
     return _safe_document_text(match)
