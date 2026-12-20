@@ -1218,7 +1218,15 @@ _PENDING_VALUE = re.compile(_QUERY_FIELD.pattern + r"(?:Basic|Bearer)?\Z", re.I)
 _SPACED_EQUALS = re.compile(r"\s+=")
 _SPACED_FIELD = re.compile(r"\s+([\w.%\[\]-]+)\s*=")
 _VALUE_OPENERS = ("(", "[", "<", '"', "'")
-_LINK_PART = re.compile(r"""(?:[^\s<>"'|()\[\]]|(?<!=)'|(?<!=)\[[\w.-]*\](?=\s*=))+""")
+# Closing punctuation can occur *inside* a value. Only opening delimiters
+# require special handling, because a wrapped value can contain whitespace.
+_LINK_PART = re.compile(r"""(?:[^\s<"'|(\[]|(?<!=)'|(?<!=)\[[\w.-]*\](?=\s*=))+""")
+# A compact token copied from a wrapped line can continue across either dot.
+# Only look at a private assignment, never reflow surrounding report prose.
+_COMPACT_VALUE = re.compile(
+    r"\s*(?:(?:Basic|Bearer)\s+)?(?:[A-Za-z0-9_-]+\s*\.\s*){2}[A-Za-z0-9_-]+[^\s|&;#?]*",
+    re.I,
+)
 # A pasted value may be wrapped, quoted, or start on the following line.
 # Stop at the next field so a later, separately wrapped value is checked too.
 _LINK_VALUE = re.compile(
@@ -1246,13 +1254,21 @@ def _redact_private_links(text: str) -> str:
             scan = equals.end()
         # Treat opaque URL query strings as private too. A bare question
         # mark or a Markdown heading in prose is not a URL.
-        query = (_URL_QUERY_START.search(url) if "/" in url else None) or _QUERY_FIELD.search(url)
+        link = "/" in url or re.search(r"\.\w+[?#]|\?[\w%+~-]", url)
+        query = (_URL_QUERY_START.search(url) if link else None) or _QUERY_FIELD.search(url)
         opener = text[scan:scan + 1] in _VALUE_OPENERS
-        if not re.search(r"(?:https?:)?//[^/?#\s]+@", url, re.I):
-            if not query or (not opener and _PUBLIC_QUERY.fullmatch(url[query.start():].rstrip(".,"))):
+        # A delimiter inside a private value does not turn its suffix into
+        # public prose, even if that suffix resembles a navigation field.
+        continuation = bool(pieces) and part.start() == cursor
+        if not continuation and not re.search(r"(?:https?:)?//[^/?#\s]+@", url, re.I):
+            if not query or (not opener and _PUBLIC_QUERY.fullmatch(url[query.start():].rstrip(".,)>]"))):
                 continue
         pieces.extend((text[cursor:part.start()], REDACTED))
-        if query and (opener or _PENDING_VALUE.search(url)):
+        equals = text.rfind("=", part.start(), scan)
+        compact = _COMPACT_VALUE.match(text, equals + 1) if equals >= 0 else None
+        if compact and compact.end() > scan:
+            scan = compact.end()
+        elif opener or _PENDING_VALUE.search(url):
             # Resume exactly where this value ends. The same token can
             # continue with another "&field=" and a second wrapped value.
             scan = _LINK_VALUE.match(text, scan).end()
@@ -1290,7 +1306,7 @@ def _safe_document_excerpt(summary: str) -> str:
 # title's spelling. This never edits an intact, short paragraph.
 _QUALIFIED_PREFIX = re.compile(
     r"\b(?:no|not|never|without|unless|except|only|cannot|"
-    r"forbid\w*|prohibit\w*|nunca|jamás|ning[uú]n\w*|nadie|sin|salvo|excepto|"
+    r"forbid\w*|prohibit\w*|ni|nor|nunca|jamás|ning[uú]n\w*|nadie|sin|salvo|excepto|"
     r"si|s[oó]lo|[uú]nicamente|proh[ií]b\w*|impid\w*|deneg\w*)\b",
     re.I,
 )
@@ -1303,7 +1319,9 @@ def _passage_boundary(before: str, after: str) -> bool:
         return False
     if not before.endswith("."):
         return True
-    clause = re.split(r"(?<=[.!?])\s+", before)[-1]
+    # A hard chunk boundary or a blank line can follow an abbreviation.
+    # Never discard the start of a condition by splitting at earlier dots.
+    clause = re.split(r"\n\s*\n", before)[-1]
     ending = re.search(r"\b(\w+)\.$", clause)
     if not ending or (ending.start() and clause[ending.start() - 1] == "."):
         return False
@@ -1314,7 +1332,10 @@ def _passage_boundary(before: str, after: str) -> bool:
     # the word is long and lowercase. Prefer the locator to guessing a title.
     if re.search(r"\b(?:el|la|los|las|al|del|the|to|by|of)\s+$", clause[:ending.start()], re.I):
         return False
-    return len(word) > 3 and (word.islower() or (not ending.start() and len(word) > 6))
+    # Standalone words such as section headings may start with a capital.
+    # Assess the final word locally only after checking the full qualifier.
+    standalone = not ending.start() or re.search(r"[.!?]\s+\Z", clause[:ending.start()]) is not None
+    return len(word) > 3 and (word.islower() or (standalone and len(word) > 6))
 
 
 def _citation_excerpt(chunks: list[str], index: int, claim: str) -> str:
@@ -1346,31 +1367,20 @@ def _citation_excerpt(chunks: list[str], index: int, claim: str) -> str:
         return ""
     exact = re.compile(r"\b" + re.escape(literal) + r"\b")
     suffix = re.compile(r"\b" + re.escape(ending.group()) + r"(?=[.!?](?:\s|$)|$)")
-    # A three-word suffix is useful for finding a complete paragraph, but
-    # does not justify cutting a sentence out of a longer one. For such cuts
-    # require the full literal claim *and* enough original context to tell
-    # the match apart from a bare continuation after an abbreviation.
-    passages = [(previous, False)]
-    for block in re.split(r"\n\s*\n", summary):
-        paragraph = " ".join(block.split())
-        if len(paragraph) <= _MAX_DOCUMENT_EXCERPT_CHARS:
-            passages.append((paragraph, False))
-        else:
-            passages.extend((part, True) for part in re.split(r"(?<=[.!?])\s+", paragraph))
-    passages.append((following, False))
+    # Punctuation inside a paragraph is not a structural boundary. An
+    # abbreviation or a chain of titles can leave an apparently literal
+    # match that reverses the original meaning. Keep the complete paragraph
+    # or retain only the locator, even for a unique exact match.
+    paragraphs = [" ".join(block.split()) for block in re.split(r"\n\s*\n", summary)]
+    passages = [previous, *paragraphs, following]
     match = ""
-    for i in range(1, len(passages) - 1):
-        passage, split = passages[i]
+    for i, passage in enumerate(paragraphs, 1):
         folded = passage.casefold()
-        anchor = exact.search(folded)
-        if not (anchor or suffix.search(folded)):
+        if not (exact.search(folded) or suffix.search(folded)):
             continue
         if match or len(passage) > _MAX_DOCUMENT_EXCERPT_CHARS:
             return ""
-        left, right = passages[i - 1][0], passages[i + 1][0]
-        if split and (not anchor or (left.endswith(".") and anchor.start() == 0)):
-            return ""
-        if not (_passage_boundary(left, passage) and _passage_boundary(passage, right)):
+        if not (_passage_boundary(passages[i - 1], passage) and _passage_boundary(passage, passages[i + 1])):
             return ""
         match = passage
     return _safe_document_text(match)

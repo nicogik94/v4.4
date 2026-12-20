@@ -119,10 +119,15 @@ def _merge_operator_controls(state: ProjectState, current: dict) -> None:
             setattr(state, key, current[key])
     if (state.risk_classification, state.risk_classification_rationale) != risk:
         state._analysis_input_changed = True
+    if state._analysis_input_changed:
+        # Even an unrelated edit must not restore a generation revoked
+        # while this detached writer was open, including a change back.
+        state.analysis_generation_id = ""
+        state._accepted_history = False
     if len(events) == seen:
         return
     for event in events[seen:]:
-        if event.get("event_type") == "manual_usage_reconciled":
+        if event.get("event_type") in ("manual_usage_reconciled", "workflow_usage_reconciled"):
             _add_usage(state, event["details"])
         if event.get("event_type") == "circuit_breaker_reset":
             details = event["details"]
@@ -179,16 +184,41 @@ async def refresh_operator_controls(state: ProjectState) -> None:
         raise ProjectWriteConflict("Analysis input changed during execution.")
 
 
+def _keeps_accepted_history(state: ProjectState, previous: dict | None) -> bool:
+    """Carry provenance across presentation-only edits, never reconstruct it from STALE."""
+    if (
+        not previous or not state.report or state.analysis_generation_id or state._analysis_input_changed
+        or state.phase_status.get("report") != PhaseStatus.STALE
+        or previous.get("report") != state.report
+        or not (previous.get("analysis_generation_id") or previous.get("_accepted_history") is True)
+    ):
+        return False
+    # Compare with the authoritative row under the project lock. Language and
+    # report mode are the only input differences allowed for a historical view.
+    prior_display = state.model_copy(update={
+        key: previous.get(key, getattr(state, key)) for key in ("output_language", "report_mode")
+    })
+    return effective_input_identity(prior_display).snapshot_id == previous.get("effective_input_snapshot_id")
+
+
 async def _write_snapshot(
     conn, state: ProjectState, *, controls_only: bool = False,
-    pending_acceptance: dict | None = None,
+    pending_acceptance: dict | None = None, previous: dict | None = None,
+    run_id: str | None = None,
 ) -> None:
     coherence_ready = await schema_available_conn(conn)
     if DATABASE_URL and not coherence_ready:
         raise RuntimeError("v64 decision-state coherence migration is required")
-    if coherence_ready and not (controls_only and _legacy_analysis(state)):
+    if coherence_ready and not (controls_only and _legacy_analysis(state) and not state._analysis_input_changed):
         await bind_effective_input(conn, state)
     payload = state.model_dump(mode="json")
+    if controls_only and previous:
+        run_id = previous.get("_running_run_id")
+    if run_id and state.phase_status.get(state.current_phase) == PhaseStatus.RUNNING:
+        payload["_running_run_id"] = run_id
+    state._accepted_history = _keeps_accepted_history(state, previous)
+    if state._accepted_history:
+        payload["_accepted_history"] = True
     # The table version advances on every write including kill switches.
     # Keep the revision for conflicting full edits separate in the envelope.
     payload["_edit_revision"] = state._edit_revision + (0 if controls_only else 1)
@@ -242,9 +272,16 @@ async def edit_operator_controls(project_id: str):
             return
         fields = json.loads(raw)
         state = _read_snapshot(fields)
+        prior_risk = (state.risk_classification, state.risk_classification_rationale)
         yield state
+        # Leave legacy bootstrap available for a pure stop/budget edit, but
+        # never let a first risk edit bootstrap the old report under new inputs.
+        state._analysis_input_changed = prior_risk != (
+            state.risk_classification, state.risk_classification_rationale
+        )
         await _write_snapshot(
-            conn, state, controls_only=True, pending_acceptance=fields.get("_pending_acceptance")
+            conn, state, controls_only=True, previous=fields,
+            pending_acceptance=fields.get("_pending_acceptance"),
         )
     _mem.pop(project_id, None)
 
@@ -254,8 +291,8 @@ def _add_usage(state: ProjectState, usage: dict) -> None:
         state.budget_consumed[key] = state.budget_consumed.get(key, 0) + usage[key]
 
 
-async def reconcile_manual_usage(project_id: str, usage: dict) -> None:
-    """Settle an interrupted run once, without installing its obsolete outputs."""
+async def reconcile_usage(project_id: str, usage: dict) -> None:
+    """Settle only an unacknowledged batch, never an obsolete writer's outputs."""
     if not usage["llm_call_count"]:
         return
     from policy import log_policy_event
@@ -263,14 +300,17 @@ async def reconcile_manual_usage(project_id: str, usage: dict) -> None:
     async with edit_operator_controls(project_id) as current:
         if current is None:
             raise ProjectWriteConflict("Cannot reconcile a missing project.")
+        kind = "workflow" if "batch" in usage else "manual"
+        receipts = (f"{kind}_usage_saved", f"{kind}_usage_reconciled")
         if any(
-            event.get("event_type") in ("manual_usage_saved", "manual_usage_reconciled")
+            event.get("event_type") in receipts
             and event["details"]["run_id"] == usage["run_id"]
-            for event in current.policy_audit_log
+            and event["details"].get("batch") == usage.get("batch")
+            for event in reversed(current.policy_audit_log)
         ):
             return
         _add_usage(current, usage)
-        log_policy_event(current, "manual_usage_reconciled", dict(usage))
+        log_policy_event(current, f"{kind}_usage_reconciled", dict(usage))
 
 
 def _interrupted_checkpoint(current: ProjectState, attempt: ProjectState) -> ProjectState:
@@ -301,13 +341,13 @@ async def save(
         result._pending_failure_times.clear()
         result._edit_revision += 1
         _mem[state.project_id] = result.model_copy(deep=True)
-        _mem[state.project_id]._manual_usage = None
+        _mem[state.project_id]._phase_usage = None
         if changed:
             raise ProjectWriteConflict("Analysis input changed before checkpoint.")
         return
     async with pool.acquire() as conn:
         async with _transaction(conn):
-            await lock_active_workflow(conn, state.project_id)
+            run_id = await lock_active_workflow(conn, state.project_id)
             # Ensure the FK-parent row in projects exists so that outcomes,
             # decision_events, approvals, and policy_decisions INSERTs succeed.
             await conn.execute("""
@@ -350,7 +390,9 @@ async def save(
                 current = _interrupted_checkpoint(_read_snapshot(fields), state)
                 await _write_snapshot(conn, current)
             else:
-                await _write_snapshot(conn, state, pending_acceptance=pending_acceptance)
+                await _write_snapshot(
+                    conn, state, pending_acceptance=pending_acceptance, previous=fields, run_id=run_id
+                )
     if changed:
         raise ProjectWriteConflict("Analysis input changed before checkpoint.")
     state._edit_revision += 1
@@ -360,10 +402,37 @@ async def save(
     _mem.pop(state.project_id, None)
 
 
+async def close_failed_phases(conn, run_ids: list) -> None:
+    """Finish the exact running phase even if its process never comes back."""
+    if not await conn.fetchval("SELECT to_regclass('state_snapshots') IS NOT NULL"):
+        return
+    # Modify the durable row in place. Never replace operator edits or a
+    # newer phase from a detached worker's copy. Older, unmarked rows do
+    # not prove ownership and must not be rewritten by age alone.
+    await conn.execute(
+        """
+        UPDATE state_snapshots s
+        SET state_json = jsonb_set(
+                s.state_json - '_running_run_id',
+                ARRAY['phase_status', s.state_json->>'current_phase'], '"failed"'
+            ) || jsonb_build_object('_edit_revision',
+                    COALESCE((s.state_json->>'_edit_revision')::bigint, 0) + 1),
+            version = s.version + 1, updated_at = NOW()
+        FROM workflow_runs r
+        WHERE r.run_id = ANY($1::uuid[]) AND r.status = 'failed'
+          AND r.project_id = s.project_id::text
+          AND s.state_json->>'_running_run_id' = r.run_id::text
+          AND s.state_json->'phase_status'->>(s.state_json->>'current_phase') = 'running'
+        """,
+        run_ids,
+    )
+
+
 def _read_snapshot(fields: dict) -> ProjectState:
     state = ProjectState.model_validate(fields)
     state._edit_revision = fields.get("_edit_revision", 0)
     state._pending_acceptance = fields.get("_pending_acceptance")
+    state._accepted_history = fields.get("_accepted_history") is True
     state._stored_policy_events = len(state.policy_audit_log)
     return state
 

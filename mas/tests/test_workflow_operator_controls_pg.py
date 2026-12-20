@@ -602,6 +602,246 @@ class TestWorkflowOperatorControlsPostgres(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await store.load(pid)).analysis_generation_id, candidate.generation_id)
                 self.assertEqual(tasks.tasks, [])
 
+    async def assert_report_withheld(self, pid):
+        response = await api.get_full_state(pid)
+        self.assertIsNone(response["report"])
+        self.assertTrue(response["report_awaiting_acceptance"])
+        for endpoint, args in (
+            (api.get_report, ()),
+            (api.export_project, ("pdf",)),
+            (api.export_project, ("docx",)),
+            (api.export_project_profile, ("report", "pdf")),
+            (api.export_project_profile, ("report", "docx")),
+        ):
+            with self.assertRaises(api.HTTPException) as error:
+                await endpoint(pid, *args)
+            self.assertEqual(error.exception.status_code, 409)
+
+    async def test_acceptance_only_cannot_launch_phases_after_a_concurrent_edit(self):
+        from tests.test_workflow_runner import make_completed_state
+
+        for changed in (True, False):
+            with self.subTest(changed=changed):
+                pid = str(uuid4())
+                await api._save_checkpoint(make_completed_state(pid), None)
+                view = await api.get_full_state(pid)
+                self.assertTrue(view["report_acceptance_retryable"])
+                background = api.BackgroundTasks()
+                with patch.object(api, "_acquire_project_run", side_effect=AssertionError) as reserve:
+                    if changed:
+                        await api.patch_project_input(pid, api.PatchProjectInputRequest(output_language="es-MX"))
+                        self.assertFalse((await api.get_full_state(pid))["report_acceptance_retryable"])
+                        with self.assertRaises(api.HTTPException) as rejected:
+                            await api.run_full_workflow(pid, background, accept_only=True)
+                        self.assertEqual(rejected.exception.status_code, 409)
+                        await self.assert_report_withheld(pid)
+                    else:
+                        result = await api.run_full_workflow(pid, background, accept_only=True)
+                        self.assertEqual(result["status"], "accepted")
+                        self.assertTrue((await api.get_report(pid))["report"])
+                    reserve.assert_not_called()
+                self.assertEqual(background.tasks, [])
+
+    async def test_delivery_requires_provenance_after_presentation_changes(self):
+        from tests.test_workflow_runner import make_completed_state
+        from state import REPORT_MODE_DECISION_MEMO_PILOT_PLAN
+
+        for mode in ("pending", "revoked", "accepted_then_revoked", "accepted"):
+            with self.subTest(mode=mode):
+                pid = str(uuid4())
+                original = make_completed_state(pid)
+                original.report = "Synthetic report from the original input."
+                await api._save_checkpoint(original, None)
+                if mode.startswith("accepted"):
+                    await api._accept_completed_analysis(original, None)
+                if mode.endswith("revoked"):
+                    await api.set_risk_classification(pid, api.RiskClassificationRequest(
+                        classification="high_risk", rationale="Reassessed",
+                    ))
+                if mode != "accepted":
+                    await self.assert_report_withheld(pid)
+                for update in (
+                    {"output_language": "es-MX"},
+                    {"report_mode": REPORT_MODE_DECISION_MEMO_PILOT_PLAN},
+                    {"output_language": "en", "report_mode": "standard"},
+                ):
+                    await api.patch_project_input(pid, api.PatchProjectInputRequest(**update))
+                    await api.set_budget_caps(pid, api.BudgetCapsRequest(max_total_cost_usd=0))
+                    saved = await store.load(pid)
+                    self.assertEqual(saved.phase_status["report"], PhaseStatus.STALE)
+                    self.assertEqual(saved.report, original.report)
+                    self.assertNotIn("_accepted_history", saved.model_dump())
+                    if mode == "accepted":
+                        self.assertEqual((await api.get_report(pid))["report"], original.report)
+                    else:
+                        await self.assert_report_withheld(pid)
+                if mode == "accepted":
+                    # A real input change revokes even a historical view.
+                    for risk in ("high_risk", original.risk_classification):
+                        await api.set_risk_classification(pid, api.RiskClassificationRequest(
+                            classification=risk, rationale=original.risk_classification_rationale,
+                        ))
+                        await self.assert_report_withheld(pid)
+
+    async def test_detached_display_edit_cannot_restore_acceptance_after_risk_round_trip(self):
+        from tests.test_workflow_runner import make_completed_state
+
+        original = make_completed_state(self.project)
+        await api._save_checkpoint(original, None)
+        await api._accept_completed_analysis(original, None)
+        stale = await store.load(self.project)
+        self.assertTrue(stale.analysis_generation_id)
+        for risk in ("high_risk", original.risk_classification):
+            await api.set_risk_classification(self.project, api.RiskClassificationRequest(
+                classification=risk, rationale=original.risk_classification_rationale,
+            ))
+        await self.assert_report_withheld(self.project)
+        stale.project_name = "Renamed while controls were changing"
+        await store.save(stale)
+        self.assertFalse((await store.load(self.project)).analysis_generation_id)
+        await self.assert_report_withheld(self.project)
+
+    async def test_legacy_first_risk_edit_cannot_bootstrap_prior_text_with_new_risk(self):
+        from tests.test_workflow_runner import make_completed_state
+
+        for risk in ("high_risk", "minimal_risk"):
+            with self.subTest(classification=risk):
+                pid = str(uuid4())
+                original = make_completed_state(pid)
+                await store.save(original)
+                await self.observer.execute(
+                    "UPDATE state_snapshots SET state_json = state_json - 'effective_input_snapshot_id' "
+                    "- 'analysis_generation_id' WHERE project_id = $1::uuid", pid,
+                )
+                await api.set_risk_classification(pid, api.RiskClassificationRequest(
+                    classification=risk, rationale="Material rationale change",
+                ))
+                await store.list_all()
+                saved = await store.load(pid)
+                self.assertTrue(saved.effective_input_snapshot_id)
+                self.assertFalse(saved.analysis_generation_id)
+                self.assertEqual(saved.report, original.report)
+                self.assertEqual(await self.observer.fetchval(
+                    "SELECT count(*) FROM analysis_generations WHERE project_id = $1::uuid", pid
+                ), 0)
+                await self.assert_report_withheld(pid)
+
+    async def test_recovery_settles_only_the_late_batch_and_never_replaces_the_new_owner(self):
+        from tests.test_workflow_runner import make_completed_state
+
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                pid = str(uuid4())
+                await store.save(ProjectState(project_id=pid, project_name="Synthetic", brief="Original"))
+                background = api.BackgroundTasks()
+                result = await api.run_full_workflow(pid, background)
+                pending, resume = asyncio.Event(), asyncio.Event()
+                phases, acks = [], []
+                receipt = {}
+                settle = store.reconcile_usage
+
+                async def simulate(s, phase):
+                    phases.append(phase)
+                    if len(phases) == 1:
+                        s.classify = make_completed_state(pid).classify
+                        policy.record_consumption_to_state(s, 100, 0.01, True)
+                        s.phase_status[phase] = PhaseStatus.COMPLETED
+                    else:
+                        pending.set()
+                        await resume.wait()
+                        policy.record_consumption_to_state(s, 900, 0.05, False)
+                        policy.record_consumption_to_state(s, 20, 0.01, True)
+                        receipt.update(s._phase_usage)
+                        s.brief = "Late output"
+                        s.phase_status[phase] = PhaseStatus.COMPLETED
+                    return s
+
+                async def lose_ack(project, usage):
+                    await settle(project, usage)
+                    acks.append(dict(usage))
+                    if len(acks) == 1:
+                        raise TimeoutError("Lost settlement acknowledgement")
+
+                with (
+                    patch.object(orchestrator, "run_phase_node", simulate),
+                    patch.object(store, "reconcile_usage", lose_ack),
+                ):
+                    async with asyncio.timeout(15), asyncio.TaskGroup() as workers:
+                        workers.create_task(background())
+                        await pending.wait()
+                        await api.set_budget_caps(pid, api.BudgetCapsRequest(max_total_cost_usd=5))
+                        await self.observer.execute(
+                            "UPDATE workflow_runs SET heartbeat_at=NOW()-INTERVAL '2 hours' "
+                            "WHERE run_id=$1::uuid", result["run_id"],
+                        )
+                        recovery = (
+                            await run_state.recover_stale_active_runs() if replace
+                            else await run_state.recover_stale_project_run(pid)
+                        )
+                        self.assertEqual(recovery.recovered_count, 1)
+                        current = await store.load(pid)
+                        self.assertEqual(current.phase_status[phases[-1]], PhaseStatus.FAILED)
+                        self.assertEqual(current.budget_consumed["total_tokens"], 100)
+                        if replace:
+                            new = (await run_state.create_workflow_run(pid)).run
+                            await run_state.mark_run_running(new.run_id, current_phase=phases[-1])
+                            async with run_state.workflow_owner(new.run_id, pid):
+                                current.phase_status[phases[-1]] = PhaseStatus.RUNNING
+                                await store.save(current, checkpoint=True)
+                        resume.set()
+
+                self.assertEqual(len(phases), 2)
+                self.assertEqual(acks, [receipt, receipt])
+                self.assertEqual(receipt["total_tokens"], 920)
+                await settle(pid, receipt)
+                if replace:
+                    # Loaded before settlement. The later checkpoint has to
+                    # merge exactly one receipt without losing its own usage.
+                    async with run_state.workflow_owner(new.run_id, pid):
+                        policy.record_consumption_to_state(current, 80, 0.02, True)
+                        await store.save(current, checkpoint=True)
+                final = await store.load(pid)
+                self.assertEqual(final.brief, "Original")
+                self.assertEqual(final.budget_caps["max_total_cost_usd"], 5)
+                self.assertEqual(final.budget_consumed["total_tokens"], 1100 if replace else 1020)
+                self.assertEqual(final.budget_consumed["llm_call_count"], 4 if replace else 3)
+                self.assertAlmostEqual(final.budget_consumed["total_cost_usd"], 0.09 if replace else 0.07)
+                self.assertEqual(final.phase_status[phases[-1]], PhaseStatus.RUNNING if replace else PhaseStatus.FAILED)
+                self.assertEqual(
+                    [e["event_type"] for e in final.policy_audit_log if e["event_type"].startswith("workflow_usage")],
+                    ["workflow_usage_saved", "workflow_usage_reconciled"],
+                )
+
+    async def test_lost_checkpoint_ack_does_not_charge_a_saved_workflow_batch_twice(self):
+        await store.save(self.state)
+        background = api.BackgroundTasks()
+        run = await api.run_full_workflow(self.project, background)
+        persist = api._save_checkpoint
+        responses = []
+
+        async def lose_ack(s, base):
+            await persist(s, base)
+            if responses:
+                raise TimeoutError("Lost checkpoint acknowledgement")
+
+        async def simulate(s, phase):
+            responses.append(phase)
+            policy.record_consumption_to_state(s, 920, 0.05, False)
+            s.phase_status[phase] = PhaseStatus.FAILED
+            return s
+
+        with patch.object(api, "_save_checkpoint", lose_ack), patch.object(orchestrator, "run_phase_node", simulate):
+            await background()
+        final = await store.load(self.project)
+        self.assertEqual(responses, ["classify"])
+        self.assertEqual(final.budget_consumed["total_tokens"], 920)
+        self.assertEqual(final.budget_consumed["llm_call_count"], 1)
+        self.assertEqual((await run_state.get_workflow_run(run["run_id"])).status, "failed")
+        self.assertEqual(
+            [e["event_type"] for e in final.policy_audit_log if e["event_type"].startswith("workflow_usage")],
+            ["workflow_usage_saved"],
+        )
+
     async def test_reclaim_in_flight_manual_response_only_settles_usage_once(self):
         await store.save(self.state)
         receipt = {}
@@ -614,12 +854,12 @@ class TestWorkflowOperatorControlsPostgres(unittest.IsolatedAsyncioTestCase):
                 replacement.brief = "New owner"
                 await store.save(replacement)
             policy.record_consumption_to_state(s, 920, 0.05, True)
-            receipt.update(s._manual_usage)
+            receipt.update(s._phase_usage)
             s.brief = "Expired writer"
             s.phase_status[phase] = PhaseStatus.COMPLETED
             return s
 
-        settle = store.reconcile_manual_usage
+        settle = store.reconcile_usage
         acknowledgements = []
 
         async def lose_first_ack(pid, usage):
@@ -630,13 +870,13 @@ class TestWorkflowOperatorControlsPostgres(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(api, "run_phase_node", lose_owner),
-            patch.object(store, "reconcile_manual_usage", lose_first_ack),
+            patch.object(store, "reconcile_usage", lose_first_ack),
             self.assertRaises(run_state.WorkflowRunStateError),
         ):
             await api.run_single_phase_endpoint(self.project, api.RunPhaseRequest(phase="classify"))
         self.assertEqual(acknowledgements, [self.project, self.project])
         # An ambiguous acknowledgement must never double the charge.
-        await store.reconcile_manual_usage(self.project, receipt)
+        await store.reconcile_usage(self.project, receipt)
         _, final = await self.snapshot()
         self.assertEqual(final.brief, "New owner")
         self.assertEqual(final.budget_consumed["total_tokens"], 920)

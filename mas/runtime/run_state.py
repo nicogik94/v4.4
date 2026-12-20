@@ -155,7 +155,7 @@ async def manual_phase_lease(run_id: str, project_id: str):
         await session.close(timeout=5)
 
 
-async def lock_active_workflow(conn, project_id: str | None = None) -> None:
+async def lock_active_workflow(conn, project_id: str | None = None) -> str | None:
     """Fence a write in the caller's transaction, including after a long pause."""
     owner = _owner.get()
     if owner is None:
@@ -179,6 +179,7 @@ async def lock_active_workflow(conn, project_id: str | None = None) -> None:
         )
     if not active:
         raise WorkflowRunStateError("Workflow run is no longer active.")
+    return run_id
 
 
 async def create_workflow_run(project_id: str, *, code_version: str | None = None) -> WorkflowRunAcquisition:
@@ -700,8 +701,15 @@ async def _insert_workflow_run(conn, project_id: str, code_version: str):
 
 async def _close_active_jobs(conn, runs) -> None:
     """Close jobs only for runs just transitioned in this transaction."""
+    if not runs:
+        return
+    # Recovery and terminal transitions hold the run row lock. Close only
+    # the checkpoint that still belongs to that exact failed run.
+    failed = [row["run_id"] for row in runs if row.get("status", "failed") == "failed"]
+    if failed:
+        await store.close_failed_phases(conn, failed)
     # Older deployments may still have run tracking without the queue table.
-    if not runs or not await conn.fetchval("SELECT to_regclass('workflow_jobs') IS NOT NULL"):
+    if not await conn.fetchval("SELECT to_regclass('workflow_jobs') IS NOT NULL"):
         return
     await conn.execute(
         """

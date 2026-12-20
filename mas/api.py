@@ -608,6 +608,8 @@ async def get_full_state(project_id: str):
     payload = state.model_dump(mode="json")
     if _report_awaits_acceptance(state):
         payload["report"] = None
+        payload["report_awaiting_acceptance"] = True
+        payload["report_acceptance_retryable"] = _has_acceptance_receipt(state)
     return payload
 
 
@@ -1071,7 +1073,7 @@ async def delete_project_file(project_id: str, file_id: str):
 
 @app.post("/projects/{project_id}/run", dependencies=[Depends(require_operator_auth)])
 @_project_edit
-async def run_full_workflow(project_id: str, background_tasks: BackgroundTasks):
+async def run_full_workflow(project_id: str, background_tasks: BackgroundTasks, accept_only: bool = False):
     if project_id in running:
         raise HTTPException(409, "Workflow already running")
     recovery = await workflow_run_state.recover_stale_project_run(project_id)
@@ -1084,6 +1086,10 @@ async def run_full_workflow(project_id: str, background_tasks: BackgroundTasks):
             await _retry_completed_analysis(state)
             return {"status": "accepted", "project_id": project_id}
         return {"status": "already_complete", "project_id": project_id}
+    if accept_only:
+        # The dashboard may have read a complete checkpoint just before a
+        # concurrent edit. An acceptance request must never launch phases.
+        raise HTTPException(409, "Analysis changed. Review the pending phases before running.")
 
     acquisition = await _acquire_project_run(project_id)
     if acquisition.durable:
@@ -1130,12 +1136,27 @@ async def _reserve_manual_phase(project_id: str, phase: str):
     return state, acquisition.run.run_id
 
 
+def _new_usage(run_id: str) -> dict:
+    return {"run_id": run_id, "total_tokens": 0, "total_cost_usd": 0.0, "llm_call_count": 0}
+
+
+async def _settle_interrupted_usage(project_id: str, usage: dict) -> None:
+    if not usage["llm_call_count"]:
+        return
+    try:
+        await store.reconcile_usage(project_id, usage)
+    except Exception:
+        # A lost acknowledgement can follow a committed transaction. Retry
+        # only settlement, with precisely the same receipt, never the call.
+        await store.reconcile_usage(project_id, usage)
+
+
 @app.post("/projects/{project_id}/phase", dependencies=[Depends(require_operator_auth)])
 async def run_single_phase_endpoint(project_id: str, req: RunPhaseRequest):
     state, run_id = await _reserve_manual_phase(project_id, req.phase)
     project_id = state.project_id
-    usage = {"run_id": run_id, "total_tokens": 0, "total_cost_usd": 0.0, "llm_call_count": 0}
-    state._manual_usage = usage
+    usage = _new_usage(run_id)
+    state._phase_usage = usage
     running.add(project_id)
     try:
         async with workflow_run_state.manual_phase_lease(run_id, project_id):
@@ -1155,19 +1176,15 @@ async def run_single_phase_endpoint(project_id: str, req: RunPhaseRequest):
     except BaseException:
         # Even if the lease was lost, a response may already have incurred
         # usage. Never give an expired writer authority over phase outputs.
-        if usage["llm_call_count"]:
-            try:
-                await store.reconcile_manual_usage(project_id, usage)
-            except Exception:
-                # An acknowledgement can be lost after the transaction commits.
-                # Retry only settlement, never the provider request.
-                await store.reconcile_manual_usage(project_id, usage)
-        await _safe_mark_workflow_run(
-            workflow_run_state.mark_run_failed, run_id, error="Manual phase interrupted."
-        )
+        try:
+            await _settle_interrupted_usage(project_id, usage)
+        finally:
+            await _safe_mark_workflow_run(
+                workflow_run_state.mark_run_failed, run_id, error="Manual phase interrupted."
+            )
         raise
     finally:
-        state._manual_usage = None
+        state._phase_usage = None
         running.discard(project_id)
 
 
@@ -1203,9 +1220,9 @@ async def _execute_manual_phase(state: ProjectState, req: RunPhaseRequest):
     ):
         with observability.trace_phase(project_id, req.phase, {"trigger": "manual"}):
             updated = await run_phase_node(state, req.phase)
-    if state._manual_usage and state._manual_usage["llm_call_count"]:
+    if state._phase_usage and state._phase_usage["llm_call_count"]:
         from policy import log_policy_event
-        log_policy_event(updated, "manual_usage_saved", dict(state._manual_usage))
+        log_policy_event(updated, "manual_usage_saved", dict(state._phase_usage))
     await _save_checkpoint(updated, expected_base_generation_id)
     if is_workflow_complete(updated):
         await _accept_completed_analysis(updated, expected_base_generation_id)
@@ -1391,11 +1408,11 @@ async def check_phase_gate(project_id: str, phase: str):
 
 
 def _report_awaits_acceptance(state: ProjectState) -> bool:
-    # A risk change can revoke a pending receipt while the old report is
-    # still in the checkpoint. Keep that evidence for review, not delivery.
+    # STALE, FAILED and other phase labels cannot establish provenance.
+    # An accepted historical copy may remain readable after a display edit.
     return bool(
-        state.effective_input_snapshot_id and not state.analysis_generation_id
-        and state_coherence.is_complete_analysis(state)
+        state.report and state.effective_input_snapshot_id and not state.analysis_generation_id
+        and not (state._accepted_history and state.phase_status.get("report") == PhaseStatus.STALE)
     )
 
 
@@ -2395,16 +2412,21 @@ async def _save_checkpoint(state: ProjectState, expected_base: str | None) -> No
         await store.save(state, checkpoint=True)
 
 
+def _has_acceptance_receipt(state: ProjectState) -> bool:
+    receipt = state._pending_acceptance
+    return bool(
+        receipt and "base" in receipt
+        and receipt.get("snapshot") == state.effective_input_snapshot_id
+        and receipt.get("workflow") == state_coherence.workflow_fingerprint(state, code_version=APP_VERSION)
+        and state_coherence.is_complete_analysis(state)
+    )
+
+
 async def _retry_completed_analysis(state: ProjectState) -> None:
     """POST /run may finish a pending acceptance, never rerun its phases."""
-    receipt = state._pending_acceptance
-    if (
-        not receipt or "base" not in receipt
-        or receipt.get("snapshot") != state.effective_input_snapshot_id
-        or receipt.get("workflow") != state_coherence.workflow_fingerprint(state, code_version=APP_VERSION)
-        or not state_coherence.is_complete_analysis(state)
-    ):
+    if not _has_acceptance_receipt(state):
         raise HTTPException(409, "Analysis not accepted. Review the input and completed phases.")
+    receipt = state._pending_acceptance
     pool = await store._project_pool()
     current = await state_coherence.current_generation(
         pool, state.project_id, state_coherence.primary_decision_id(state)
@@ -2493,16 +2515,30 @@ async def _run_workflow_sequence_for_run(project_id: str, run_id: str | None = N
             if run_id and await workflow_run_state.mark_run_phase(run_id, current_phase) is None:
                 raise workflow_run_state.WorkflowRunStateError("Workflow run is no longer active.")
 
+        # Only this run's unsettled delta. A run may span many paid phases.
+        usage = dict(_new_usage(run_id), batch=0) if run_id else None
+        state._phase_usage = usage
+
         async def persist_workflow_state(updated_state: ProjectState) -> None:
             nonlocal current_phase
             current_phase = updated_state.current_phase or current_phase
             await require_active_run()
-            # save reconciles operator changes on this working copy, then
-            # publishes a detached checkpoint only after the commit.
+            if usage and usage["llm_call_count"]:
+                from policy import log_policy_event
+                # The receipt and the updated budget commit together. If the
+                # acknowledgement is lost, settlement finds the receipt.
+                log_policy_event(updated_state, "workflow_usage_saved", dict(usage))
             await _save_checkpoint(updated_state, expected_base_generation_id)
+            if usage and usage["llm_call_count"]:
+                usage.update(_new_usage(run_id), batch=usage["batch"] + 1)
 
-        with observability.trace_phase(project_id, "full_workflow", {"trigger": "api"}):
-            final_state = await run_workflow_sequence(state, persist_state=persist_workflow_state)
+        try:
+            with observability.trace_phase(project_id, "full_workflow", {"trigger": "api"}):
+                final_state = await run_workflow_sequence(state, persist_state=persist_workflow_state)
+        finally:
+            state._phase_usage = None
+            if usage:
+                await _settle_interrupted_usage(project_id, usage)
         current_phase = final_state.current_phase or current_phase
         if is_workflow_complete(final_state):
             await require_active_run()

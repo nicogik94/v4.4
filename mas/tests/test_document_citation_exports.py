@@ -263,6 +263,47 @@ class TestDocumentCitationExports(unittest.TestCase):
                 self.assertNotIn("example.invalid/private", text)
                 self.assertIn(public, text)
 
+    def test_redaction_consumes_the_entire_private_value_and_keeps_adjacent_public_links(self):
+        private = (
+            "password=Ab3)PRIVATEVALUE", "password=abc]PRIVATEVALUE",
+            "key=abc>PRIVATEVALUE", "page=2)PRIVATEVALUE", "token=abc)def;PRIVATEVALUE",
+            "sig=abc&ticket=first)PRIVATEVALUE&key= PRIVATEVALUE",
+            "jwt=aaa.bbb.\nPRIVATEVALUE", "session=aaa.\r\nbbb.\r\nPRIVATEVALUE",
+            "token=Bearer aaa.bbb.\nPRIVATEVALUE&secret= PRIVATEVALUE",
+            "sig=abc&ticket=prefix(abc)PRIVATEVALUE", "key=(abc);PRIVATEVALUE",
+        )
+        links = [f"Consult https://example.invalid/review?{field} now." for field in private]
+        links.append("Consult guide.html?PRIVATEVALUE for details.")
+        public = "https://example.invalid/guide?page=2"
+        self.state.report = "# Evidence Used\n" + "\n\n".join(links) + f"\n\nCheck ({public}) after review."
+        for profile, fmt in product(PROFILES, ("docx", "pdf")):
+            with self.subTest(profile=profile, fmt=fmt):
+                text = export_text(self.state, profile, fmt)
+                self.assertNotIn("PRIVATEVALUE", text)
+                self.assertNotIn("example.invalid/review", text)
+                self.assertIn(public, text)
+                self.assertIn("after review", text)
+
+    def test_opaque_relative_links_and_disguised_navigation_omit_the_whole_excerpt(self):
+        for i, link in enumerate(("guide.html?PRIVATEVALUE", "guide.html#PRIVATEVALUE",
+                                  "/guide?page=2)PRIVATEVALUE", "guide?lang=es]PRIVATEVALUE")):
+            with self.subTest(link=link):
+                item = self.upload(
+                    "Background material. " * 20 + f"\n\nConsult {link} before final approval.", f"note{i}.txt",
+                )
+                rendered = _render_document_citations(
+                    f"Review before final approval. [Evidence: {item} | chunk=1]", self.state,
+                )
+                self.assertIn(f"note{i}.txt — chunk 1.", rendered)
+                self.assertNotIn("«", rendered)
+                self.assertNotIn("PRIVATEVALUE", rendered)
+
+    def test_markdown_questions_and_parenthesized_public_links_remain_quotable(self):
+        text = "**Ready?** See (guide.html?page=2) and [open](https://example.invalid/guide?lang=es)."
+        item = self.upload(text)
+        rendered = _render_document_citations(f"[Evidence: {item} | chunk=1]", self.state)
+        self.assertIn(f"«{text}»", rendered)
+
     def test_signature_across_a_hard_cut_protects_other_passages_in_that_source(self):
         prefix = " https://example.invalid/plan?si"
         self.upload(
@@ -343,9 +384,31 @@ class TestDocumentCitationExports(unittest.TestCase):
                     self.assertIn(f"terms{index}.txt — fragmento 1.", text)
                 self.assertNotIn("«", text)
 
+    def test_literal_claim_cannot_extract_permission_after_titles_or_an_ambiguous_break(self):
+        markers = []
+        tail = "Rivera puede autorizar el pago."
+        for index, (prefix, separator) in enumerate(product(
+            ("Ni siquiera nuestra coord.", "En ningún caso el Lic. en admón."), (" ", "\n", "\n\n"),
+        )):
+            first = self.upload("Antecedentes. " * 20 + prefix + separator + tail, f"term{index}.txt")
+            markers.append(f"Puede autorizar el pago. [Evidence: {first} | chunk=1]")
+        intact = "Ni siquiera nuestra coord. " + tail
+        item = self.upload("Antecedentes. " * 20 + "\n\n" + intact, "intact.txt")
+        self.state.report = "# Evidence Used\n" + "\n\n".join([
+            *markers, f"Puede autorizar el pago. [Evidence: {item} | chunk=1]",
+        ])
+        for profile, fmt in product(PROFILES, ("docx", "pdf")):
+            with self.subTest(profile=profile, fmt=fmt):
+                text = export_text(self.state, profile, fmt)
+                for index in range(len(markers)):
+                    self.assertIn(f"term{index}.txt — chunk 1.", text)
+                self.assertIn(f"intact.txt — chunk 1. «{intact}»", text)
+                self.assertNotIn(f"«{tail}»", text)
+
     def test_lowercase_abbreviation_before_a_chunk_boundary_is_not_a_sentence(self):
         for index, prefix in enumerate((" Bajo ningún concepto la mtra.", " En ningún caso el depto.",
-                                        " Se prohíbe al responsable adjunto.")):
+                                        " Se prohíbe al responsable adjunto.", " Ni siquiera nuestra coord.",
+                                        " En ningún caso el Lic. en admón.")):
             tail = "Rivera puede autorizar el pago."
             first = self.upload(
                 "A" * (UPLOAD_LAYER.document_chunk_chars - len(prefix)) + prefix + " " + tail,
@@ -428,7 +491,19 @@ class TestDocumentCitationExports(unittest.TestCase):
     def test_distinct_passages_in_one_chunk_keep_their_own_reference(self):
         first = "The committee must approve the initial plan."
         second = "Do not distribute the final draft without consent."
-        doc = self.upload(first + " " + "Background material. " * 25 + second)
+        background = "Background material. " * 25
+        # Punctuation alone cannot establish where a long paragraph may be
+        # cut. Both claims must still resolve to their common locator.
+        flat = self.upload(first + " " + background + second, "flat.txt")
+        flat_marker = f"[Evidence: {flat} | chunk=1]"
+        withheld = _render_document_citations(
+            f"Approve the initial plan. {flat_marker}\n\nDistribute the final draft. {flat_marker}", self.state,
+        )
+        self.assertEqual(withheld.count("[Source 1]"), 3)
+        self.assertIn("flat.txt — chunk 1.", withheld)
+        self.assertNotIn("«", withheld)
+        # Distinct complete paragraphs in the very same chunk stay quotable.
+        doc = self.upload("\n\n".join((first, background, second)))
         marker = f"[Evidence: {doc} | chunk=1]"
         rendered = _render_document_citations(
             f"Approve the initial plan. {marker}\n\nDistribute the final draft. {marker}\n\n"

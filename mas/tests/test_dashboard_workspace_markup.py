@@ -432,7 +432,7 @@ const apiGet = async path => {
         self._exercise_dashboard((
             "onHashChange", "parseHash", "normalizeWorkspaceTab", "renderMain", "renderInspector",
             "refresh", "refreshNow", "loadProject", "formProjectId", "onBriefSave",
-            "onRunProject", "openKillModal", "closeKillModal", "confirmKill", "killSwitchView",
+            "onRunProject", "openKillModal", "closeKillModal", "confirmKill", "syncStopIndicators", "killSwitchView", "workflowAction",
         ), r"""
 const assert = require('node:assert/strict');
 const location = {hash: '#/project/B/evidence'};
@@ -528,11 +528,12 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
     def test_stalled_knowledge_cannot_hide_emergency_stop_or_block_refresh(self):
         self._exercise_dashboard((
             "apiGet", "loadProject", "renderMain", "formProjectId", "paletteBuildItems",
-            "openKillModal", "closeKillModal", "confirmKill", "killSwitchView",
+            "openKillModal", "closeKillModal", "confirmKill", "syncStopIndicators", "killSwitchView", "workflowAction",
         ), r"""
 const assert = require('node:assert/strict');
 const state = {selectedProjectId:'B', projects:[]};
 const elements = {}, $ = id => elements[id] ??= {focus(){}, addEventListener(k, fn){ this[k] = fn; }};
+Object.assign($('main-pane'), {querySelector:()=>null, querySelectorAll:()=>[]});
 const toast = () => {}, renderInspector = () => {}, escapeHtml = String;
 const parseHash = () => ({}), apiUrl = () => '';
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -597,7 +598,7 @@ const fetch = async (path, options) => {
 
     def test_kill_status_is_conservative_across_dashboard_and_run_handler(self):
         self._exercise_dashboard((
-            "killSwitchView", "renderHero", "renderInputContractTags", "renderNextAction",
+            "killSwitchView", "workflowAction", "renderHero", "renderInputContractTags", "renderNextAction",
             "renderInspectorAudit", "renderInspectorDecide", "renderAuditStub", "paletteBuildItems",
             "onRunProject", "openKillModal", "loadProject",
         ), r"""
@@ -653,10 +654,11 @@ const apiGet = async path => path.endsWith('/policy-audit') ? new Promise(()=>{}
 
     def test_pending_kill_does_not_own_another_modal_or_another_project(self):
         self._exercise_dashboard((
-            "killSwitchView", "openKillModal", "closeKillModal", "confirmKill", "onRunProject",
+            "killSwitchView", "workflowAction", "openKillModal", "closeKillModal", "confirmKill", "syncStopIndicators", "onRunProject",
         ), r"""
 const assert = require('node:assert/strict');
 const state = {}, elements = {}, $ = id => elements[id] ??= {focus(){}};
+Object.assign($('main-pane'), {querySelector:()=>null, querySelectorAll:()=>[]});
 const messages = [], toast = msg => messages.push(msg);
 const writes = [], apiPost = path => new Promise((resolve,reject)=>writes.push({path,resolve,reject}));
 const confirm = () => true;
@@ -710,6 +712,239 @@ function start() {
   assert.equal(state.killModal.pid,'D');
   assert.equal($('kill-confirm').disabled,false);
   assert.equal(messages.length,1);
+  console.log('done');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_refresh_expires_stalled_headers_and_bodies_then_discards_late_replies(self):
+        self._exercise_dashboard((
+            "refresh", "apiGet", "readWithDeadline", "fetchRuntimeDiagnostic", "loadLearningEngine",
+            "loadProject", "loadReport", "loadCalibration",
+        ), r"""
+const assert = require('node:assert/strict');
+const state = {selectedProjectId:'B', activeTab:'report'}, AUTOMATION_ROI_TAB = 'automation_roi';
+const apiUrl = () => '', parseHash = () => ({}), $ = () => ({});
+const renderMain = () => assert.ok(!state.roi?.busy), toast = () => {}, loadProjects = () => {};
+const captureRoiFactDraft = () => {}, captureRoiFreezeDraft = () => {};
+const tick = () => new Promise(resolve => setImmediate(resolve));
+let health, priors, stalled, release, blockedSignal;
+const loadHealth = async () => { health = await fetchRuntimeDiagnostic('/health'); };
+const renderLearningEngineFallback = p => { priors = p; };
+const timers = new Set();
+const setTimeout = (fn,ms) => { assert.ok(ms > 0 && ms < 15000); timers.add(fn); return fn; };
+const clearTimeout = fn => timers.delete(fn);
+const fresh = {project_id:'B', project_name:'fresh', report:'fresh'};
+const fetch = async (path,{signal}) => {
+  if (path !== stalled) return {ok:true, json:async()=>fresh};
+  stalled = null;
+  blockedSignal = signal;
+  // Deliberately ignore cancellation both before and after headers arrive.
+  const deferred = new Promise(resolve=>{release=resolve;});
+  if (path.endsWith('/state')) await deferred;
+  return {ok:true, json:async()=>{ await deferred; return {...fresh,project_name:'old',report:'old'}; }};
+};
+(async () => {
+  for (const path of ['/projects/B/state','/projects/B/report','/calibration/priors','/health',
+                      '/projects/B/calibration']) {
+    state.activeTab = path.endsWith('/calibration') ? 'workflow' : 'report';
+    stalled = path;
+    const first = refresh();
+    await tick();
+    assert.equal(stalled,null);
+    assert.ok(state.refreshRequest);
+    await refresh();
+    assert.ok(state.refreshRequest);
+    [...timers].forEach(expire => expire());
+    await first;
+    assert.ok(blockedSignal.aborted);
+    assert.equal(state.refreshRequest,null);
+    assert.equal(state.projectRequest,null);
+    assert.equal(timers.size,0);
+    if (path.endsWith('/state')) assert.match(state.project.error,/timed out/);
+    if (path.endsWith('/report')) assert.equal(state.project.reportStatus,'unavailable');
+    if (path === '/health') assert.equal(health.ok,false);
+    if (path.endsWith('/priors')) assert.equal(priors,null);
+    if (path.endsWith('/calibration')) assert.ok(state.project.calibration.projectCalibError);
+    await refresh();
+    release();
+    await tick();
+    assert.equal(health.body,fresh);
+    assert.equal(priors,fresh);
+    assert.equal(state.project.fullState.project_name,'fresh');
+    if (state.activeTab === 'report') assert.equal(state.project.report,'fresh');
+    else assert.equal(state.project.calibration.projectCalib,fresh);
+  }
+  // A freeze can start after the refresh check. Even a timed-out /state
+  // must leave the active editor and its current project mounted.
+  state.activeTab = AUTOMATION_ROI_TAB;
+  state.roi = {busy:false};
+  const previous = state.project;
+  stalled = '/projects/B/state';
+  const pending = refresh();
+  await tick();
+  state.roi.busy = true;
+  [...timers].forEach(expire=>expire());
+  await pending;
+  assert.equal(state.project,previous);
+  assert.equal(state.projectRequest,null);
+  assert.equal(state.refreshRequest,null);
+  release();
+  await tick();
+  assert.equal(state.project,previous);
+  console.log('done');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_stop_outcome_syncs_buttons_trace_and_inspector_across_dismissal(self):
+        self._exercise_dashboard((
+            "killSwitchView", "workflowAction", "openKillModal", "closeKillModal", "confirmKill",
+            "syncStopIndicators", "renderNextAction", "renderInspectorAudit",
+        ), r"""
+const assert = require('node:assert/strict');
+const state = {selectedProjectId:'A', activeTab:'trace', palette:{open:true},
+               project:{fullState:{project_id:'A',kill_switch_active:false}},
+               dp:{events:[],approvals:[],policyDecisions:[]}};
+const elements = {}, $ = id => elements[id] ??= {focus(){}};
+const toast = () => {}, escapeHtml = String, fmtInt = String;
+const next = {}, badges = [{},{}], requests = [];
+Object.assign($('main-pane'), {querySelector:()=>next, querySelectorAll:()=>badges});
+const renderInspector = () => { $('inspector').innerHTML = renderInspectorAudit(); };
+let palette;
+const renderPalette = () => { palette = killSwitchView().status; };
+const apiPost = () => new Promise((resolve,reject)=>requests.push({resolve,reject}));
+function start() {
+  openKillModal();
+  $('kill-reason').value = 'Synthetic stop';
+  return confirmKill();
+}
+(async () => {
+  const first = start();
+  assert.match($('btn-kill').textContent,/Stop pending/);
+  assert.equal(palette,'pending');
+  // Simulate a refresh replacing the controls while the POST is pending.
+  elements['btn-kill'] = {textContent:'Stop pending', disabled:true};
+  requests[0].reject(Error('simulated timeout'));
+  await first;
+  assert.equal($('kill-confirm').textContent,'Retry stop');
+  closeKillModal();
+  assert.equal($('btn-kill').disabled,false);
+  assert.match($('btn-kill').textContent,/Emergency Stop/);
+  assert.equal($('btn-run').disabled,true);
+  assert.equal(palette,'unknown');
+  assert.match($('inspector').innerHTML,/unknown/);
+  assert.match(next.outerHTML,/Stop status unavailable/);
+  for (const badge of badges) assert.equal(badge.innerHTML,'unknown');
+
+  const second = start();
+  closeKillModal();
+  requests[1].resolve({project_id:'A',kill_switch_active:true});
+  await second;
+  assert.equal(state.killModal,null);
+  assert.equal($('btn-kill').disabled,true);
+  assert.equal($('btn-run').disabled,true);
+  assert.equal(palette,'active');
+  assert.match($('inspector').innerHTML,/ACTIVE/);
+  assert.match(next.outerHTML,/Kill switch active/);
+  for (const badge of badges) assert.match(badge.innerHTML,/ACTIVE/);
+  console.log('done');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_report_conflict_is_not_missing_and_an_explicit_acceptance_reloads_the_report(self):
+        self._exercise_dashboard((
+            "apiGet", "handleApiError", "readWithDeadline", "loadProject", "loadReport",
+            "renderReportStub", "renderInspectorReport", "renderNextAction", "renderHero",
+            "renderInputContractTags", "killSwitchView", "workflowAction", "onRunProject", "formProjectId",
+        ), r"""
+const assert = require('node:assert/strict');
+const state = {selectedProjectId:'A',activeTab:'report'};
+const escapeHtml = String, apiUrl = () => '', parseHash = () => ({}), toast = () => {};
+const healthPassing = true, updateConnStatus = () => {}, loadDecisionPlane = () => {};
+const run = {}, $ = () => run, prompts = [], writes = [];
+let status = 409, summaryBlocked = false, outcome, approved = false, reads = 0, retryable = false;
+const confirm = msg => { prompts.push(msg); return approved; };
+const apiPost = async path => {
+  writes.push(path);
+  if (outcome === 'refuse') throw Object.assign(Error('changed'),{status:409});
+  status = 200;
+  return {status:outcome};
+};
+const renderMain = () => {};
+const fetch = async path => {
+  if (path.endsWith('/state')) return {ok:true, json:async()=>({
+    project_id:'A', kill_switch_active:false, phase_status:{report:'completed'},
+    report_awaiting_acceptance:summaryBlocked, report_acceptance_retryable:retryable, report:'Cached draft'
+  })};
+  if (!path.endsWith('/report')) return {ok:true, json:async()=>({})};
+  ++reads;
+  if (status !== 200) return {ok:false, status, text:async()=>'Synthetic error'};
+  return {ok:true, json:async()=>({report:'Newly accepted'})};
+};
+(async () => {
+  await loadProject('A');
+  await loadReport('A');
+  assert.equal(state.project.fullState.report,null);
+  assert.match(renderReportStub(),/Report awaiting acceptance/);
+  assert.doesNotMatch(renderReportStub(),/not generated|Run the project/);
+  assert.doesNotMatch(renderInspectorReport(),/data-export|data-profile-export/);
+  assert.match(renderHero(state.project.fullState),/id="btn-export"[^>]*disabled/);
+  assert.doesNotMatch(renderNextAction(state.project.fullState,null,null,
+    {next_operator_action:'Proceed to delivery'}),/Proceed to delivery/);
+  await onRunProject();
+  assert.equal(prompts.length,0);
+  assert.equal(workflowAction().disabled,true);
+  assert.deepEqual(writes,[]);
+  status = 503;
+  await loadReport('A');
+  assert.match(renderReportStub(),/awaiting acceptance/);
+  status = 404;
+  await loadReport('A');
+  assert.match(renderReportStub(),/Report not generated yet/);
+  status = 503;
+  await loadReport('A');
+  assert.match(renderReportStub(),/Report unavailable/);
+  summaryBlocked = retryable = true;
+  await loadProject('A');
+  await onRunProject();
+  assert.match(prompts[0],/cannot start phases/);
+  assert.deepEqual(writes,[]);
+  approved = true;
+  outcome = 'refuse';
+  await onRunProject();
+  assert.equal(workflowAction().disabled,true);
+  run.disabled = false;
+  await onRunProject();
+  assert.deepEqual(writes,['/projects/A/run?accept_only=true']);
+  for (outcome of ['accepted','already_complete']) {
+    // Simulate an older /state still showing the hold after server acceptance.
+    await loadProject('A');
+    assert.match(renderReportStub(),/awaiting acceptance/);
+    run.disabled = false;
+    const count = reads;
+    await onRunProject();
+    assert.equal(reads,count+1);
+    assert.equal(state.project.reportStatus,'ready');
+    assert.equal(state.project.report,'Newly accepted');
+  }
+  assert.deepEqual(writes,Array(3).fill('/projects/A/run?accept_only=true'));
+  // A stale report cannot be accepted and a generic Run click cannot launch
+  // work. Only the explicit reviewed-phases button offers a paid confirmation.
+  await loadProject('A');
+  state.project.fullState.phase_status.report = 'stale';
+  run.disabled = false;
+  await onRunProject();
+  assert.match(renderReportStub(),/Run reviewed phases/);
+  const reviewed = {currentTarget:{id:'btn-run-reviewed',closest:()=>
+    ({isConnected:true,dataset:{workspaceProject:'A'}})}};
+  approved = false;
+  await onRunProject(reviewed);
+  assert.match(prompts.at(-1),/reviewed.*incur provider charges/);
+  assert.equal(writes.length,3);
+  approved = true;
+  outcome = 'started';
+  await onRunProject(reviewed);
+  assert.equal(writes.length,4);
+  assert.equal(writes.at(-1),'/projects/A/run');
   console.log('done');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)

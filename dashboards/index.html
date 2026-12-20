@@ -4189,7 +4189,9 @@ async function handleApiError(path, r) {
   console.error(`Endpoint failed: ${path} → ${r.status}`);
   if (healthPassing) updateConnStatus('partial');
   else updateConnStatus('unavailable');
-  throw new Error(`${path} → ${r.status}: ${await r.text().catch(() => '')}`);
+  const error = new Error(`${path} → ${r.status}: ${await r.text().catch(() => '')}`);
+  error.status = r.status;
+  throw error;
 }
 
 async function handleNetworkError(path, e) {
@@ -4199,15 +4201,38 @@ async function handleNetworkError(path, e) {
   throw e;
 }
 
-async function apiGet(path, signal) {
+// Bound the whole read, including decoding the response body. Racing the
+// deadline releases the refresh even if a transport ignores cancellation.
+async function readWithDeadline(read, ms = 8000) {
+  const controller = new AbortController();
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('Read timed out'));
+      controller.abort();
+    }, ms);
+  });
   try {
-    const r = await fetch(apiUrl() + path, { signal });
-    if (!r.ok) return handleApiError(path, r);
-    return await r.json();
-  } catch (e) {
-    if (signal?.aborted) throw e;
-    return handleNetworkError(path, e);
+    return await Promise.race([read(controller.signal), timeout]);
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+async function apiGet(path, signal) {
+  const read = async signal => {
+    try {
+      const r = await fetch(apiUrl() + path, { signal });
+      if (signal.aborted) throw new Error('Read cancelled');
+      if (!r.ok) return handleApiError(path, r);
+      return await r.json();
+    } catch (e) {
+      if (signal.aborted) throw e;
+      return handleNetworkError(path, e);
+    }
+  };
+  // Project details already share a deadline and cancellation signal.
+  return signal ? read(signal) : readWithDeadline(read);
 }
 async function apiPost(path, body, extraHeaders) {
   try {
@@ -4655,12 +4680,11 @@ window.addEventListener('hashchange', onHashChange);
    ═══════════════════════════════════════════════════════════════════════ */
 async function fetchRuntimeDiagnostic(path) {
   try {
-    const controller = new AbortController();
-    const id = setTimeout(() => controller.abort(), 5000);
-    const r = await fetch(apiUrl() + path, { signal: controller.signal });
-    clearTimeout(id);
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return { ok: true, body: await r.json() };
+    return await readWithDeadline(async signal => {
+      const r = await fetch(apiUrl() + path, { signal });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return { ok: true, body: await r.json() };
+    }, 5000);
   } catch (error) {
     return { ok: false, error };
   }
@@ -4829,12 +4853,14 @@ function syncRuntimeHealthPanel() {
   if (next) panel.replaceWith(next);
 }
 async function loadHealth() {
+  const request = state.healthRequest = Symbol('health');
   updateConnStatus('connecting');
   const [health, preflight, readiness] = await Promise.all([
     fetchRuntimeDiagnostic('/health'),
     fetchRuntimeDiagnostic('/runtime/preflight'),
     fetchRuntimeDiagnostic('/runtime/release-readiness'),
   ]);
+  if (state.healthRequest !== request) return;
   state.runtimeDiagnostics = { health, preflight, readiness, updatedAt: new Date().toISOString() };
   if (health.ok) {
     const h = health.body || {};
@@ -4972,10 +4998,12 @@ function renderPortfolioFilterControl(context = 'portfolio') {
    (GET /predictions/due-summary). Optional: an error leaves the counter hidden
    and never blocks the project list. */
 async function loadPredictionDueSummary() {
+  const request = state.predictionRequest = Symbol('predictions');
   try {
-    state.predictionDue = await apiGet('/predictions/due-summary');
+    const due = await apiGet('/predictions/due-summary');
+    if (state.predictionRequest === request) state.predictionDue = due;
   } catch {
-    state.predictionDue = null;
+    if (state.predictionRequest === request) state.predictionDue = null;
   }
 }
 
@@ -4996,14 +5024,17 @@ function renderPredictionDueCount() {
 }
 
 async function loadProjects() {
+  const request = state.queueRequest = Symbol('queue');
   try {
     state.portfolioDeltasError = null;
     const [queue] = await Promise.all([apiGet('/projects/queue'), loadPredictionDueSummary()]);
+    if (state.queueRequest !== request) return;
     state.projects = Array.isArray(queue) ? queue : [];
     state.portfolioDeltas = [];
     renderProjects();
     if (!state.selectedProjectId) renderMain();
   } catch (e) {
+    if (state.queueRequest !== request) return;
     state.projects = [];
     state.portfolioDeltas = [];
     state.portfolioDeltasError = e;
@@ -5081,14 +5112,15 @@ function renderProjects() {
    Learning Engine summary (sidebar rail)
    ═══════════════════════════════════════════════════════════════════════ */
 async function loadLearningEngine() {
+  const request = state.learningRequest = Symbol('learning');
   try {
     const [priors, deltas] = await Promise.all([
       apiGet('/calibration/priors').catch(() => null),
       apiGet('/calibration/deltas').catch(() => null),
     ]);
-    renderLearningEngineFallback(priors, deltas);
+    if (state.learningRequest === request) renderLearningEngineFallback(priors, deltas);
   } catch {
-    renderLearningEngineFallback(null, null);
+    if (state.learningRequest === request) renderLearningEngineFallback(null, null);
   }
 }
 
@@ -5133,20 +5165,22 @@ async function loadProject(pid) {
   const stopAtStart = state.killRequests?.get(pid);
   state.projectRequest = request;
   const isCurrent = () => pid === state.selectedProjectId && state.projectRequest === request;
-  // Give the optional reads a shared deadline shorter than one refresh cycle.
+  const editingRoi = () => state.roi?.busy && state.activeTab === AUTOMATION_ROI_TAB;
+  // Include the required state read. A missing state must unblock the next
+  // automatic cycle even if all the optional reads have already finished.
   const details = new AbortController();
   let timer;
-  const deadline = new Promise(resolve => {
+  const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      resolve({ data: null, error: new Error('Project details timed out') });
+      reject(new Error('Project details timed out'));
       details.abort();
     }, 8000);
   });
   try {
-    const optionalGet = path => Promise.race([
-      apiGet(path, details.signal).then(data => ({ data, error: null }), error => ({ data: null, error })),
-      deadline,
-    ]);
+    const get = path => Promise.race([apiGet(path, details.signal), deadline]);
+    const optionalGet = path => get(path).then(
+      data => ({ data, error: null }), error => ({ data: null, error }),
+    );
     const [
       fullState,
       budgetRes,
@@ -5157,8 +5191,9 @@ async function loadProject(pid) {
       clarificationsRes,
       overviewRes,
     ] = await Promise.all([
-      apiGet(`/projects/${pid}/state`).then(project => {
+      get(`/projects/${pid}/state`).then(project => {
         if (!isCurrent()) return false;
+        if (editingRoi()) return false;
         if (project?.project_id !== pid) throw new Error('Project identity mismatch');
         // Publish only the stop action until the workspace is ready. Keep an
         // existing workspace mounted during a refresh of the same project.
@@ -5178,6 +5213,7 @@ async function loadProject(pid) {
       optionalGet(`/projects/${pid}/overview`),
     ]);
     if (!isCurrent()) return false;
+    if (editingRoi() || !fullState) return false;
     // A read started before a failed POST cannot resolve its outcome.
     if (stopAtStart?.status === 'unknown' && state.killRequests?.get(pid) === stopAtStart) {
       state.killRequests.delete(pid);
@@ -5205,6 +5241,7 @@ async function loadProject(pid) {
       overview: overviewRes.data,
       overviewError: overviewRes.error,
       report: null,
+      reportStatus: fullState.report_awaiting_acceptance ? 'blocked' : null,
       reportFreshnessWarning: '',
     };
     // A refresh can supersede the initial deep-link request. Whichever
@@ -5214,6 +5251,7 @@ async function loadProject(pid) {
     if (state.palette?.open) renderPalette();
   } catch (e) {
     if (!isCurrent()) return false;
+    if (editingRoi()) return false;
     state.project = { error: e.message };
     toast('Could not load project: ' + e.message, 'err');
   } finally {
@@ -5235,12 +5273,21 @@ async function loadReport(pid) {
     const res = await apiGet(`/projects/${pid}/report`);
     if (!isCurrent()) return;
     project.report = res?.report || '';
+    project.reportStatus = 'ready';
     project.reportFreshnessWarning = res?.report_freshness?.warning || '';
   } catch (e) {
     if (!isCurrent()) return;
-    project.report = null; // 404 = not generated yet
+    project.report = null;
+    // Only an authoritative response can clear a known acceptance block.
+    if (e.status === 409) {
+      project.reportStatus = 'blocked';
+      // Retire a preview cached before the server revoked delivery.
+      if (project.fullState) project.fullState.report = null;
+    } else if (e.status === 404) project.reportStatus = 'missing';
+    else if (project.reportStatus !== 'blocked') project.reportStatus = 'unavailable';
     project.reportFreshnessWarning = '';
   }
+  if (state.palette?.open) renderPalette();
 }
 
 /* ───────────────────────────────────────────────────────────────────────
@@ -5556,8 +5603,25 @@ function killSwitchView(proj = state.project?.fullState, audit = state.project?.
   };
 }
 
+// Keep acceptance distinct from starting a workflow. A blocked report
+// without a current receipt must never turn the primary action into a run.
+function workflowAction(stop = killSwitchView()) {
+  const blocked = state.project?.reportStatus === 'blocked';
+  const project = state.project?.fullState;
+  const phase = project?.phase_status?.report;
+  const accept = blocked && project?.report_acceptance_retryable === true && phase === 'completed';
+  const review = blocked && !accept;
+  return {
+    mode: accept ? 'accept' : review ? 'review' : 'run',
+    label: stop.runBlocked ? stop.runLabel : accept ? 'Accept analysis' : review ? 'Review required' : 'Run',
+    disabled: stop.runBlocked || review,
+    reviewedRun: review && !stop.runBlocked && ['pending', 'stale', 'failed'].includes(phase),
+  };
+}
+
 function renderHero(proj, workspace, audit) {
   const stop = killSwitchView(proj, audit);
+  const action = workflowAction(stop);
   const templateLabel = workspace?.template_label || proj.project_type || 'strategic_audit';
   const risk = proj.risk_classification || 'minimal_risk';
   return `
@@ -5577,14 +5641,14 @@ function renderHero(proj, workspace, audit) {
         </div>
         <div class="ws-hero-actions">
           <div class="dropdown">
-            <button class="btn btn-secondary" id="btn-export" aria-label="Export report">Export ▾</button>
+            <button class="btn btn-secondary" id="btn-export" aria-label="Export report" ${state.project?.reportStatus === 'blocked' ? 'disabled' : ''}>Export ▾</button>
             <div class="dropdown-menu" id="export-menu" role="menu">
               <button data-fmt="docx" role="menuitem">Download DOCX</button>
               <button data-fmt="pdf" role="menuitem">Download PDF</button>
             </div>
           </div>
-          <button class="btn btn-success" id="btn-run" aria-label="Run project" ${stop.runBlocked ? 'disabled' : ''}>
-            ▶ ${stop.runLabel}
+          <button class="btn btn-success" id="btn-run" data-run-mode="${action.mode}" ${action.disabled ? 'disabled' : ''}>
+            ▶ ${action.label}
           </button>
           <button class="btn btn-danger" id="btn-kill" aria-label="Fire kill switch" ${stop.stopBlocked ? 'disabled' : ''}>
             ■ ${stop.stopLabel}
@@ -5618,7 +5682,8 @@ function renderNextAction(proj, workspace, audit, overview) {
   }
 
   // Server already computes a good one when /overview is available.
-  let nextAction = stop.notice || overview?.next_operator_action || '';
+  const blocked = state.project?.reportStatus === 'blocked';
+  let nextAction = stop.notice || (blocked ? 'Report withheld. Review the inputs and analysis acceptance before delivery.' : overview?.next_operator_action) || '';
   if (!nextAction) {
     if (gateReasons.length) nextAction = 'Convergence gate blocked — add more context to the brief and re-run.';
     else if (blockers.length) nextAction = `Resolve blocker: ${blockers[0]}`;
@@ -5640,7 +5705,7 @@ function renderNextAction(proj, workspace, audit, overview) {
   if (workspace?.audit_refresh_needed_from_uploads) missing.push('Audit refresh needed from uploads');
   if (workspace?.strategy_refresh_needed_from_uploads) missing.push('Strategy refresh needed from uploads');
 
-  const tone = stop.runBlocked || blockers.length || gateReasons.length ? 'bad' : (requiresApproval || missing.length || hasStaleDownstream ? 'warn' : 'info');
+  const tone = stop.runBlocked || blocked || blockers.length || gateReasons.length ? 'bad' : (requiresApproval || missing.length || hasStaleDownstream ? 'warn' : 'info');
   const icon = tone === 'bad' ? '■' : (tone === 'warn' ? '▲' : '→');
 
   return `
@@ -5658,7 +5723,7 @@ function renderNextAction(proj, workspace, audit, overview) {
           <ul class="wsna-list">
             ${blockers.slice(0, 3).map(b => `<li><strong>Blocker:</strong> ${escapeHtml(b)}</li>`).join('')}
             ${gateReasons.slice(0, 4).map(g => `<li><strong>Gate:</strong> ${escapeHtml(g)}</li>`).join('')}
-            ${gateReasons.length ? `<li style="color:var(--mute);font-style:italic;">Tip: provide a more detailed brief (goal, constraints, success criteria, unknowns) and re-run.</li>` : ''}
+            ${gateReasons.length && !blocked ? `<li style="color:var(--mute);font-style:italic;">Tip: provide a more detailed brief (goal, constraints, success criteria, unknowns) and re-run.</li>` : ''}
             ${missing.slice(0, 3).map(m => `<li><strong>Missing:</strong> ${escapeHtml(m)}</li>`).join('')}
           </ul>` : ''}
       </div>
@@ -7738,14 +7803,25 @@ function renderReportStub() {
     : (String(reportPhase).toLowerCase() === 'completed' ? 'Report phase reached' : 'Report not yet ready');
 
   if (!hasReport) {
+    const status = state.project?.reportStatus;
+    const action = workflowAction();
+    const [heading, message] = status === 'blocked'
+      ? ['Report awaiting acceptance', action.mode === 'accept'
+          ? 'Review the completed analysis before acceptance. Checking again only reads the report.'
+          : 'Delivery is blocked. Review the inputs and phase status. Checking again only reads the report.']
+      : status === 'missing'
+      ? ['Report not generated yet', 'This project has no generated report.']
+      : status === 'unavailable'
+      ? ['Report unavailable', 'The report could not be retrieved. Check the connection and try again.']
+      : ['Checking report status', 'Waiting for the server to confirm availability.'];
     return `
       <div class="view-stub">
         <div class="stub-tag">Report · ${escapeHtml(reportPhase)}</div>
-        <p style="font-size:11px; color:var(--ink-3); margin-bottom:8px;"><strong>${escapeHtml(reportReadiness)}</strong> (indicator only; verify report content before delivery).</p>
-        <h3>Report not generated yet</h3>
-        <p>The final report is produced by the <strong>report</strong> phase. Run the project through to completion to see the rendered deliverable here. DOCX / PDF export is available from the workstation header once the report exists.</p>
+        <h3>${heading}</h3>
+        <p>${message}</p>
         <div style="display: flex; gap: var(--sp-3); justify-content: center; margin-top: var(--sp-4);">
           <button class="btn btn-secondary" onclick="loadReport('${escapeHtml(state.selectedProjectId)}').then(renderMain)">Check again</button>
+          ${action.reviewedRun ? '<button class="btn btn-secondary" id="btn-run-reviewed">Run reviewed phases (may incur charges)</button>' : ''}
         </div>
       </div>`;
   }
@@ -7881,13 +7957,13 @@ function renderAuditStub() {
         <div class="ev-kpi"><div class="ev-kpi-label">Policy entries</div><div class="ev-kpi-value mono">${fmtInt(logs.length)}</div></div>
         <div class="ev-kpi"><div class="ev-kpi-label">Decision events</div><div class="ev-kpi-value mono">${fmtInt(events.length)}</div></div>
         <div class="ev-kpi"><div class="ev-kpi-label">Approvals</div><div class="ev-kpi-value mono">${fmtInt(state.dp.approvals.length)}</div></div>
-        <div class="ev-kpi"><div class="ev-kpi-label">Kill switch</div><div class="ev-kpi-value">${stop.badge}</div></div>
+        <div class="ev-kpi"><div class="ev-kpi-label">Kill switch</div><div class="ev-kpi-value" data-stop-badge>${stop.badge}</div></div>
       </div>
 
       <div class="dp-panel">
         <div class="dp-panel-head">
           <h4>Policy audit log</h4>
-          <span class="meta">${logs.length} entries · kill switch: ${stop.badge}</span>
+          <span class="meta">${logs.length} entries · kill switch: <span data-stop-badge>${stop.badge}</span></span>
         </div>
         ${logs.length === 0 ? `<div class="dp-tl-empty">No policy actions recorded.</div>` : `
           <div class="dp-table-wrap audit-events-scroll">
@@ -8229,6 +8305,15 @@ function renderExportProfileControl(reportExists) {
 }
 
 function renderInspectorReport() {
+  if (state.project.reportStatus === 'blocked') {
+    return `<div class="ins-section">
+      <div class="ins-section-head"><h5>Report awaiting acceptance</h5></div>
+      <div class="ins-cta">
+        <p>Exports are unavailable until the analysis is accepted for these inputs.</p>
+        <button class="btn btn-ghost btn-sm" data-reload-report>Refresh report</button>
+      </div>
+    </div>`;
+  }
   const fs = state.project.fullState;
   const dq = fs?.dq || {};
   const dqRows = [
@@ -8402,6 +8487,7 @@ function wireInspector() {
    ═══════════════════════════════════════════════════════════════════════ */
 function wireHeroActions() {
   $('btn-run')?.addEventListener('click', onRunProject);
+  $('btn-run-reviewed')?.addEventListener('click', onRunProject);
   $('btn-kill')?.addEventListener('click', openKillModal);
   $('btn-export')?.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -8725,27 +8811,50 @@ async function onRunProject(event) {
       killSwitchView().runBlocked) return;
   const selection = state.selection;
   const isCurrent = () => selection === state.selection && pid === state.selectedProjectId;
-  const btn = $('btn-run');
-  if (!btn || btn.disabled) return;
-  if (!confirm('Run the project? The orchestrator will advance through pending phases until it hits a gate, budget cap, or completes.')) return;
-  if (!isCurrent() || killSwitchView().runBlocked) return;
+  const action = workflowAction();
+  const reviewed = event?.currentTarget?.id === 'btn-run-reviewed';
+  if (reviewed ? !action.reviewedRun : action.disabled) return;
+  const btn = $(reviewed ? 'btn-run-reviewed' : 'btn-run');
+  if (!btn || btn.disabled || (btn.dataset?.runMode && btn.dataset.runMode !== action.mode)) return;
+  const accept = action.mode === 'accept';
+  const prompt = accept
+    ? 'Accept the completed analysis for the current inputs? This only requests acceptance and cannot start phases.'
+    : reviewed
+    ? 'Have you reviewed the inputs and pending phases? Starting the workflow can incur provider charges.'
+    : 'Run the project? Running pending phases can incur provider charges.';
+  if (!confirm(prompt)) return;
+  if (!isCurrent() || killSwitchView().runBlocked || workflowAction().mode !== action.mode) return;
   btn.disabled = true;
-  btn.textContent = '▶ Starting…';
+  btn.textContent = accept ? 'Accepting…' : '▶ Starting…';
   try {
-    const result = await apiPost(`/projects/${pid}/run`, {});
+    const path = `/projects/${pid}/run`;
+    const result = await apiPost(accept ? path + '?accept_only=true' : path, {});
     if (!isCurrent()) return;
     const message = result?.status === 'accepted' ? 'Completed analysis accepted.' :
       result?.status === 'already_complete' ? 'Project already complete.' : 'Run started.';
     toast(message, 'ok');
-    if (!(await loadProject(pid))) return;
+    if (!(await loadProject(pid)) || !isCurrent()) return;
+    const project = state.project;
+    if (project?.fullState && (state.activeTab === 'report' ||
+        result?.status === 'accepted' || result?.status === 'already_complete')) {
+      await loadReport(pid);
+    }
+    if (!isCurrent() || state.project !== project) return;
     await loadDecisionPlane(pid);
-    if (isCurrent()) renderMain();
+    if (isCurrent() && state.project === project) renderMain();
   } catch (e) {
     if (!isCurrent()) return;
-    toast('Run failed: ' + e.message, 'err');
-    const stop = killSwitchView();
-    btn.disabled = stop.runBlocked;
-    btn.textContent = '▶ ' + stop.runLabel;
+    if (accept && e.status === 409) {
+      // A concurrent edit made the receipt stale. Never retry via normal /run.
+      toast('Acceptance refused. Refresh and review the inputs and phases.', 'err');
+      if (state.project?.fullState) state.project.fullState.report_acceptance_retryable = false;
+      renderMain();
+      return;
+    }
+    toast((accept ? 'Acceptance failed: ' : 'Run failed: ') + e.message, 'err');
+    const current = workflowAction();
+    btn.disabled = reviewed ? !current.reviewedRun : current.disabled;
+    btn.textContent = reviewed ? 'Run reviewed phases (may incur charges)' : '▶ ' + current.label;
   }
 }
 
@@ -8766,6 +8875,27 @@ function closeKillModal() {
   $('kill-modal').hidden = true;
   $('kill-reason').value = '';
 }
+// A refresh may have rendered a pending stop while its POST was in flight.
+// Patch every stop indicator without rebuilding unrelated forms or reopening
+// a dismissed dialog. Only the selected project's controls may change.
+function syncStopIndicators() {
+  const stop = killSwitchView();
+  const run = $('btn-run'), kill = $('btn-kill'), reviewed = $('btn-run-reviewed');
+  const action = workflowAction(stop);
+  if (run) { run.disabled = action.disabled; run.textContent = '▶ ' + action.label; }
+  if (reviewed) reviewed.disabled = !action.reviewedRun;
+  if (kill) { kill.disabled = stop.stopBlocked; kill.textContent = '■ ' + stop.stopLabel; }
+  const main = $('main-pane');
+  const next = main.querySelector('.ws-next-action');
+  if (next) {
+    const { fullState, workspace, audit, overview } = state.project;
+    next.outerHTML = renderNextAction(fullState, workspace, audit, overview);
+  }
+  main.querySelectorAll('[data-stop-badge]').forEach(badge => { badge.innerHTML = stop.badge; });
+  if (state.activeTab === 'overview' || state.activeTab === 'trace') renderInspector();
+  if (state.palette?.open) renderPalette();
+}
+
 async function confirmKill() {
   const modal = state.killModal;
   const pid = modal?.pid;
@@ -8778,8 +8908,7 @@ async function confirmKill() {
   requests.set(pid, { status: 'pending' });
   btn.disabled = true;
   btn.textContent = 'Firing…';
-  const run = $('btn-run');
-  if (run) run.disabled = true;
+  syncStopIndicators();
   try {
     const result = await apiPost(`/projects/${pid}/kill`, { reason, triggered_by: 'operator-console-v5' });
     if (result?.project_id !== pid || result.kill_switch_active !== true) {
@@ -8792,17 +8921,9 @@ async function confirmKill() {
     requests.set(pid, { status: 'unknown' });
   }
   if (pid !== state.selectedProjectId || pid !== state.project?.fullState?.project_id) return;
-  const stop = killSwitchView();
-  if (state.palette?.open) renderPalette();
-  if (modal !== state.killModal) {
-    // A → B → A or a dismissed dialog. Reflect the stop in the controls,
-    // without disturbing new forms, reopening a modal or issuing stale reads.
-    const run = $('btn-run'), kill = $('btn-kill');
-    if (run) { run.disabled = stop.runBlocked; run.textContent = '▶ ' + stop.runLabel; }
-    if (kill) { kill.disabled = stop.stopBlocked; kill.textContent = '■ ' + stop.stopLabel; }
-    return;
-  }
-  if (!stop.active) {
+  syncStopIndicators();
+  if (modal !== state.killModal) return;
+  if (!killSwitchView().active) {
     toast('Stop not confirmed. Refresh the status or retry the stop.', 'err');
     btn.disabled = false;
     btn.textContent = 'Retry stop';
@@ -8810,13 +8931,7 @@ async function confirmKill() {
   }
   toast('Kill switch confirmed.', 'ok');
   closeKillModal();
-  renderMain();
-  if (await loadProject(pid)) {
-    renderMain();
-    const project = state.project;
-    await loadDecisionPlane(pid);
-    if (project === state.project) renderMain();
-  }
+  await refreshNow();
 }
 
 function downloadExport(pid, fmt) {
@@ -9691,27 +9806,29 @@ async function refresh() {
     const now = new Date();
     $('last-refresh').textContent = `updated ${now.toLocaleTimeString()}`;
     await loadHealth();
-    await loadProjects();
-    await loadLearningEngine();
+    if (state.refreshRequest !== request) return;
+    await Promise.all([loadProjects(), loadLearningEngine()]);
     if (state.refreshRequest === request && state.selectedProjectId) {
       // A ROI mutation in flight owns its own authoritative reload + render via
       // roiMutate(); the global refresh must not reload or rerender the ROI
       // workspace underneath it while state.roi.busy is true.
       if (state.activeTab === AUTOMATION_ROI_TAB && state.roi.busy) return;
       if (!(await loadProject(state.selectedProjectId))) return;
-      if (state.activeTab === 'overview' || state.activeTab === 'trace') await loadDecisionPlane(state.selectedProjectId);
-      else if (state.activeTab === 'report') await loadReport(state.selectedProjectId);
-      else if (state.activeTab === 'workflow' && state.project && !state.project.calibration) {
-        await loadCalibration(state.selectedProjectId);
+      if (!state.project?.error) {
+        if (state.activeTab === 'overview' || state.activeTab === 'trace') await loadDecisionPlane(state.selectedProjectId);
+        else if (state.activeTab === 'report') await loadReport(state.selectedProjectId);
+        else if (state.activeTab === 'workflow' && state.project && !state.project.calibration) {
+          await loadCalibration(state.selectedProjectId);
+        }
       }
       if (state.refreshRequest !== request) return;
       // Re-check immediately before ROI workspace load + final render: a Freeze (or
       // other) mutation may have begun during the awaits above, flipping busy.
       if (state.activeTab === AUTOMATION_ROI_TAB && state.roi.busy) return;
-      if (state.activeTab === AUTOMATION_ROI_TAB && isAutomationRoiProject()) {
+      if (!state.project?.error && state.activeTab === AUTOMATION_ROI_TAB && isAutomationRoiProject()) {
         await loadAutomationRoiWorkspace(state.selectedProjectId);
       }
-      if (state.refreshRequest === request) renderMain();
+      if (state.refreshRequest === request && !(state.activeTab === AUTOMATION_ROI_TAB && state.roi.busy)) renderMain();
     }
   } finally {
     if (state.refreshRequest === request) state.refreshRequest = null;
@@ -9754,15 +9871,21 @@ function paletteBuildItems() {
   items.push({ group: 'Actions', icon: '+', title: 'New project', sub: 'Open the create-project modal', run: () => { closePalette(); openNewProjectModal(); } });
   items.push({ group: 'Actions', icon: '↻', title: 'Refresh now', sub: 'Reload health, queue, learning engine, and current project', run: () => { closePalette(); refreshNow(); } });
   if (hasProject) {
-    items.push({ group: 'Actions', icon: '▶', title: stop.runBlocked ? `Run project (blocked — stop ${stop.status})` : 'Run project', sub: stop.notice || 'Advance through pending phases', disabled: stop.runBlocked, run: () => { closePalette(); onRunProject(); } });
+    const action = workflowAction(stop);
+    const title = stop.runBlocked ? `Run project (blocked — stop ${stop.status})` :
+      action.mode === 'run' ? 'Run project' : action.label;
+    items.push({ group: 'Actions', icon: '▶', title,
+      sub: stop.notice || (action.mode === 'run' ? 'Advance through pending phases' : 'Review acceptance before delivery'),
+      disabled: action.disabled, run: () => { closePalette(); onRunProject(); } });
   }
   if (canStop) {
     items.push({ group: 'Actions', icon: '■', title: stop.stopBlocked ? stop.stopLabel : 'Fire kill switch', sub: 'Halt immediately; reason required', disabled: stop.stopBlocked, run: () => { closePalette(); openKillModal(); } });
   }
   if (hasProject) {
     const reportExists = typeof state.project?.report === 'string' && state.project.report.length > 0;
-    items.push({ group: 'Actions', icon: '⤓', title: reportExists ? 'Download DOCX' : 'Download DOCX (no report yet)', sub: '/projects/{id}/export?profile=report&format=docx', disabled: !reportExists, run: () => { closePalette(); downloadExport(state.selectedProjectId, 'docx'); } });
-    items.push({ group: 'Actions', icon: '⤓', title: reportExists ? 'Download PDF' : 'Download PDF (no report yet)', sub: '/projects/{id}/export?profile=report&format=pdf', disabled: !reportExists, run: () => { closePalette(); downloadExport(state.selectedProjectId, 'pdf'); } });
+    const unavailable = state.project.reportStatus === 'blocked' ? 'awaiting acceptance' : 'report unavailable';
+    items.push({ group: 'Actions', icon: '⤓', title: reportExists ? 'Download DOCX' : `Download DOCX (${unavailable})`, sub: '/projects/{id}/export?profile=report&format=docx', disabled: !reportExists, run: () => { closePalette(); downloadExport(state.selectedProjectId, 'docx'); } });
+    items.push({ group: 'Actions', icon: '⤓', title: reportExists ? 'Download PDF' : `Download PDF (${unavailable})`, sub: '/projects/{id}/export?profile=report&format=pdf', disabled: !reportExists, run: () => { closePalette(); downloadExport(state.selectedProjectId, 'pdf'); } });
   }
 
   // Tabs — only when a project is selected
