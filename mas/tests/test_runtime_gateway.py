@@ -1897,6 +1897,41 @@ class TestProjectAttemptBudget(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(state.budget_consumed["total_tokens"], 13000)
                 self.assertAlmostEqual(state.budget_consumed["total_cost_usd"], 0.183)
 
+    async def test_unavailable_controls_block_the_first_attempt_without_spend(self):
+        # The phase check succeeds, then storage fails just before dispatch.
+        with patch("store.refresh_operator_controls", side_effect=[None, TimeoutError()]):
+            state, attempts = await self._report()
+        self.assertEqual(attempts, 0)
+        self.assertEqual(state.phase_failure_details["report"].category, "policy_blocked")
+        self.assertEqual(state.budget_consumed["llm_call_count"], 0)
+        self.assertEqual(state.budget_consumed["total_tokens"], 0)
+        self.assertEqual(state.budget_consumed["total_cost_usd"], 0.0)
+
+    async def test_control_read_failure_on_retry_or_fallback_preserves_billed_usage(self):
+        for first in (
+            SimpleNamespace(text="", error="retry", error_type=SERVER_ERROR,
+                            input_tokens=800, output_tokens=120, cost_usd=0.05),
+            SimpleNamespace(text="", stop_reason="max_tokens",
+                            input_tokens=1000, output_tokens=12000, cost_usd=0.183),
+        ):
+            with self.subTest(first=first), patch(
+                "store.refresh_operator_controls",
+                side_effect=[None, None, TimeoutError("private database detail")],
+            ) as read:
+                state, attempts = await self._report(first=first, retries=2)
+                self.assertEqual(read.await_count, 3)
+                self.assertEqual(attempts, 1)
+                self.assertIsNone(state.report)
+                failure = state.phase_failure_details["report"]
+                self.assertEqual(failure.category, "policy_blocked")
+                self.assertNotIn("before provider execution", failure.message)
+                self.assertNotIn("private database detail", state.model_dump_json())
+                self.assertEqual(state.budget_consumed["llm_call_count"], 1)
+                self.assertEqual(state.budget_consumed["total_tokens"], first.input_tokens + first.output_tokens)
+                self.assertAlmostEqual(state.budget_consumed["total_cost_usd"], first.cost_usd)
+                routes = [e["details"] for e in state.policy_audit_log if e["event_type"] == "llm_route"]
+                self.assertEqual([r["attempt_count"] for r in routes], [1])
+
     async def test_reservation_is_not_billed_or_carried_across_free_retries(self):
         transient = SimpleNamespace(text="", error="retry", error_type=RATE_LIMITED)
         state, attempts = await self._report(cap=0.29, first=transient, retries=2)

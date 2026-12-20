@@ -439,7 +439,7 @@ const location = {hash: '#/project/B/evidence'};
 const state = {selectedProjectId:'A', activeTab:'evidence', projects:[{project_id:'B'}],
                project:{fullState:{project_id:'A'}}, roi:{}};
 const AUTOMATION_ROI_TAB = 'automation_roi', WORKSPACE_TABS = ['evidence'], LEGACY_TAB_ALIASES = {};
-const elements = {}, $ = id => elements[id] ??= {focus(){}};
+const elements = {}, $ = id => elements[id] ??= {focus(){}, addEventListener(){}};
 const noop = () => {}, freshRoiState = () => ({}), toast = noop;
 const loadHealth = noop, loadProjects = noop, loadLearningEngine = noop, renderProjects = noop;
 const blank = () => '', escapeHtml = String, TAB_LABELS = {};
@@ -521,6 +521,76 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
   await older;
   assert.equal(state.project.fullState.project_id, 'B');
   assert.doesNotMatch($('main-pane').innerHTML, /Private A/);
+  console.log('done');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_stalled_knowledge_cannot_hide_emergency_stop_or_block_refresh(self):
+        self._exercise_dashboard((
+            "apiGet", "loadProject", "renderMain", "formProjectId", "paletteBuildItems",
+            "openKillModal", "closeKillModal", "confirmKill",
+        ), r"""
+const assert = require('node:assert/strict');
+const state = {selectedProjectId:'B', projects:[]};
+const elements = {}, $ = id => elements[id] ??= {focus(){}, addEventListener(k, fn){ this[k] = fn; }};
+const toast = () => {}, renderInspector = () => {}, escapeHtml = String;
+const parseHash = () => ({}), apiUrl = () => '';
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const writes = [];
+let deadline, signal, releaseRead, releasePost, responseId = 'B';
+const setTimeout = (fn, ms) => { assert.ok(ms > 0 && ms < 15000); deadline = fn; };
+const clearTimeout = () => {};
+const apiPost = path => new Promise(resolve => { writes.push(path); releasePost = resolve; });
+const fetch = async (path, options) => {
+  if (path.endsWith('/knowledge')) {
+    signal = options.signal;
+    // Ignore cancellation to verify that even a late reply cannot revive this data.
+    await new Promise(resolve => { releaseRead = resolve; });
+  }
+  return {ok:true, json:async () => ({project_id:responseId})};
+};
+(async () => {
+  const load = loadProject('B');
+  await tick();
+  assert.equal(state.project.fullState.project_id, 'B');
+  assert.ok(state.projectRequest);
+  assert.match($('main-pane').innerHTML, /Emergency Stop/);
+  assert.doesNotMatch($('main-pane').innerHTML, /btn-run|<form/);
+  const actions = paletteBuildItems().map(item => item.title);
+  assert.ok(actions.includes('Fire kill switch'));
+  assert.ok(!actions.includes('Run project'));
+  const click = id => $('btn-kill').click({currentTarget:{closest: () =>
+      ({isConnected:true, dataset:{workspaceProject:id}})}});
+  closeKillModal();
+  click('A');
+  assert.equal($('kill-modal').hidden, true);
+  click('B');
+  assert.equal($('kill-modal').hidden, false);
+  $('kill-reason').value = 'Synthetic stop';
+  const stopping = confirmKill();
+  assert.deepEqual(writes, ['/projects/B/kill']);
+
+  deadline();
+  assert.equal(await load, true);
+  assert.equal(signal.aborted, true);
+  assert.equal(state.projectRequest, null);
+  assert.ok(state.project.knowledgeError);
+  assert.equal(state.project.workspace.project_id, 'B');
+  releaseRead();
+  await tick();
+  assert.equal(state.project.knowledge, null);
+
+  state.selectedProjectId = 'C';
+  state.project = null;
+  closeKillModal();
+  releasePost();
+  await stopping;
+  // A mismatched /state must not enable the action on the new selection.
+  await loadProject('C');
+  assert.match(state.project.error, /identity mismatch/);
+  openKillModal();
+  assert.equal($('kill-modal').hidden, true);
+  assert.deepEqual(writes, ['/projects/B/kill']);
   console.log('done');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)

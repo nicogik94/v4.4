@@ -1217,12 +1217,42 @@ _ACCESS_PARAMETER = re.compile(
     re.I,
 )
 
+# Do not mistake a padded value ending in "=" for an empty assignment.
+_PENDING_ACCESS_VALUE = re.compile(_ACCESS_PARAMETER.pattern + r"(?:Basic|Bearer)?$", re.I)
 
-def _redact_private_link(match: re.Match[str]) -> str:
-    url = match.group()
-    if _ACCESS_PARAMETER.search(unquote(url)) or re.search(r"(?:https?:)?//[^/?#\s]+@", url, re.I):
-        return REDACTED
-    return url
+# Apostrophes are valid in paths. Immediately after "=" an apostrophe
+# can instead open a quoted value, just like a double quote.
+_LINK_PART = re.compile(r"""(?:[^\s<>"'|()\[\]]|(?<!=)')+""")
+_LINK_VALUE = re.compile(
+    r"""\s*(?:(?:Basic|Bearer)\s+)?"""
+    r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\([^()\r\n]*\)|\[[^\]\r\n]*\])?"""
+    r"""[^\s<>|]*""",
+    re.I,
+)
+
+
+def _redact_private_links(text: str) -> str:
+    """Remove a signed link and its entire value before masking other credentials."""
+    pieces = []
+    cursor = 0
+    for part in _LINK_PART.finditer(text):
+        if part.start() < cursor:
+            continue
+        url = unquote(part.group())
+        signed = _ACCESS_PARAMETER.search(url)
+        if not signed and not re.search(r"(?:https?:)?//[^/?#\s]+@", url, re.I):
+            continue
+        pieces.extend((text[cursor:part.start()], REDACTED))
+        cursor = part.end()
+        # The first token can end at "=" or partway through a value.
+        # Discarding the key alone would hide it from downstream filters.
+        if signed and (
+            _PENDING_ACCESS_VALUE.search(url)
+            or text[cursor:cursor + 1] in ("(", "[", '"')
+        ):
+            cursor = _LINK_VALUE.match(text, cursor).end()
+    pieces.append(text[cursor:])
+    return "".join(pieces)
 
 
 def _safe_document_text(summary: str) -> str:
@@ -1255,10 +1285,20 @@ def _passage_boundary(before: str, after: str) -> bool:
         return True  # document edge
     if not before.endswith((".", "!", "?")) or not after[0].isupper():
         return False
-    return not re.search(
-        r"(?:\.\w*|\b\w|\b(?:sr|sra|srta|dr|dra|prof|mr|mrs|ms|inc|corp|ltd|co|art|fig|etc|ej))\.$",
-        before, re.I,
-    )
+    if not before.endswith("."):
+        return True
+    # A finite list of titles misses local and professional abbreviations.
+    # At either edge, reject short words, names, initials and dotted forms.
+    # A whole paragraph containing such a title can still be quoted intact.
+    ending = re.search(r"\b(\w+)\.$", before)
+    if not ending or (ending.start() and before[ending.start() - 1] == "."):
+        return False
+    word = ending.group(1)
+    # A single long word can be a complete heading such as "Antecedentes."
+    # Accept its initial capital only at the start of the sentence.
+    if word.istitle() and len(word) > 6:
+        return not ending.start() or before[:ending.start()].rstrip().endswith((".", "!", "?"))
+    return len(word) > 3 and word.islower() and word not in {"srta", "prof", "corp"}
 
 
 def _citation_excerpt(chunks: list[str], index: int, claim: str) -> str:
@@ -4998,7 +5038,7 @@ def _redact_unsafe_string(value: str) -> str:
     # Include relative and protocol-relative links. An apostrophe can be
     # part of a path. Keep adjacent Markdown text and public links intact.
     if any(char in text for char in ("?", "#", "&", ";", "%", "@")):
-        text = re.sub(r"""[^\s<>"|()\[\]]+""", _redact_private_link, text)
+        text = _redact_private_links(text)
     # Recognize quoted JSON keys and values, and the scheme preceding an
     # authorization header's value. Excerpts reject the whole passage on a hit.
     text = re.sub(

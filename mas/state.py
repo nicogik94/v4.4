@@ -1495,6 +1495,13 @@ class ProjectState(BaseModel):
     # Append-only prefix already observed by this working copy. Never serialized
     # into snapshots, reports or analysis fingerprints. None for offline inputs.
     _stored_policy_events: int | None = PrivateAttr(default=None)
+    # Only full snapshot saves advance this revision. Operator-only changes
+    # can still be reconciled into a working copy of the same revision.
+    _edit_revision: int = PrivateAttr(default=0)
+    # Local suffix only. An operator can reset failures during an attempt.
+    _pending_failure_times: list[float] = PrivateAttr(default_factory=list)
+    # Storage-only receipt, never part of the public state or generation hash.
+    _pending_acceptance: dict | None = PrivateAttr(default=None)
 
     @model_validator(mode="before")
     @classmethod

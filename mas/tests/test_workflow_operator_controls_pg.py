@@ -223,3 +223,229 @@ class TestWorkflowOperatorControlsPostgres(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(loaded.kill_switch_active)
         self.assertTrue(loaded.analysis_generation_id)
         self.assertEqual(await self.observer.fetchval("SELECT count(*) FROM analysis_generations"), 1)
+
+    async def test_stale_full_write_rolls_back_without_losing_a_live_control(self):
+        await store.save(self.state)
+        stale = (await store.list_all())[0]
+        other = await store.load(self.project)
+        other.brief = "New input"
+        await store.save(other)
+        await api.kill_project(self.project, api.KillSwitchRequest(reason="Stop"))
+        stale.brief = "Old write"
+        with self.assertRaises(store.ProjectWriteConflict):
+            await store.save(stale)
+        _, current = await self.snapshot()
+        self.assertTrue(current.kill_switch_active)
+        self.assertEqual(current.brief, "New input")
+        self.assertEqual(await self.observer.fetchval(
+            "SELECT brief FROM projects WHERE id=$1::uuid", self.project
+        ), current.brief)
+        self.assertNotIn("_edit_revision", (await store.load(self.project)).model_dump())
+
+    async def test_upload_reads_the_edit_committed_while_buffering(self):
+        from tempfile import TemporaryDirectory
+        from config import UPLOAD_LAYER
+
+        await store.save(self.state)
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        class Upload:
+            filename, content_type = "notes.txt", "text/plain"
+
+            async def read(self):
+                started.set()
+                await resume.wait()
+                return b"Synthetic project context."
+
+        with TemporaryDirectory() as folder, patch.object(UPLOAD_LAYER, "storage_dir", folder):
+            async with asyncio.timeout(15), asyncio.TaskGroup() as tasks:
+                upload = tasks.create_task(api.upload_project_file(
+                    self.project, Upload(), "operator", "context", "knowledge", "", ""
+                ))
+                await started.wait()
+                response = await api.patch_project_input(
+                    self.project, api.PatchProjectInputRequest(brief="Edited")
+                )
+                self.assertEqual(response["status"], "updated")
+                self.assertEqual((await self.snapshot())[1].brief, "Edited")
+                resume.set()
+            self.assertEqual(upload.result()["status"], "uploaded")
+            _, saved = await self.snapshot()
+            self.assertEqual(saved.brief, "Edited")
+            self.assertEqual(len(saved.knowledge_layer.uploaded_files), 1)
+
+    async def test_cross_process_edit_lock_blocks_writers_but_not_emergency_controls(self):
+        await store.save(self.state)
+        async with self.observer.transaction():
+            await self.observer.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                "project-edit:" + self.project,
+            )
+            for request in (
+                api.patch_project_input(self.project, api.PatchProjectInputRequest(brief="Stale")),
+                api.run_single_phase_endpoint(self.project, api.RunPhaseRequest(phase="classify")),
+                api.run_full_workflow(self.project, api.BackgroundTasks()),
+            ):
+                with self.assertRaises(api.HTTPException) as blocked:
+                    await request
+                self.assertEqual(blocked.exception.status_code, 409)
+            await api.kill_project(self.project, api.KillSwitchRequest(reason="Stop"))
+        _, saved = await self.snapshot()
+        self.assertTrue(saved.kill_switch_active)
+        self.assertEqual(saved.brief, self.state.brief)
+        self.assertFalse(await run_state.has_active_project_run(self.project))
+
+    async def test_manual_phase_excludes_other_writers_and_counts_each_call_once(self):
+        from llm_client import LLMResponse
+
+        await store.save(self.state)
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def fake(*args, before_attempt, **kwargs):
+            self.assertIsNone(await before_attempt.check(None, 0, 0.05))
+            entered.set()
+            await resume.wait()
+            return LLMResponse(
+                ok=True, text='{"problem_type":"Complex","confidence":0.93}',
+                input_tokens=800, output_tokens=120, cost_usd=0.05, attempt_count=1,
+            )
+
+        req = api.RunPhaseRequest(phase="classify")
+        with (
+            patch.object(orchestrator, "call_llm", side_effect=fake) as provider,
+            patch("priors.get_prior_hint", new=AsyncMock(return_value="")),
+        ):
+            async with asyncio.timeout(15), asyncio.TaskGroup() as tasks:
+                first = tasks.create_task(api.run_single_phase_endpoint(self.project, req))
+                await entered.wait()
+                self.assertTrue(await run_state.has_active_project_run(self.project))
+                for request in (
+                    api.run_single_phase_endpoint(self.project.upper(), req),
+                    api.run_full_workflow(self.project, api.BackgroundTasks()),
+                    api.patch_project_input(self.project, api.PatchProjectInputRequest(brief="Stale")),
+                    api.delete_project(self.project),
+                ):
+                    with self.assertRaises(api.HTTPException) as blocked:
+                        await request
+                    self.assertEqual(blocked.exception.status_code, 409)
+                self.assertEqual(provider.await_count, 1)
+                await api.set_budget_caps(self.project, api.BudgetCapsRequest(max_total_cost_usd=1))
+                resume.set()
+            self.assertEqual(first.result()["status"], "completed")
+            self.assertFalse(await run_state.has_active_project_run(self.project))
+            second = await api.run_single_phase_endpoint(self.project, req)
+            self.assertEqual(second["status"], "completed")
+            self.assertEqual(provider.await_count, 2)
+
+        _, saved = await self.snapshot()
+        self.assertEqual(saved.brief, self.state.brief)
+        self.assertEqual(saved.budget_caps["max_total_cost_usd"], 1)
+        self.assertEqual(saved.budget_consumed["total_tokens"], 1840)
+        self.assertEqual(saved.budget_consumed["llm_call_count"], 2)
+        self.assertAlmostEqual(saved.budget_consumed["total_cost_usd"], 0.10)
+        self.assertEqual(sum(e["event_type"] == "llm_route" for e in saved.policy_audit_log), 2)
+
+    async def test_read_for_edit_waits_for_the_last_worker_commit(self):
+        await store.save(self.state)
+        run = (await run_state.create_workflow_run(self.project)).run
+        worker = await store.load(self.project)
+        policy.record_consumption_to_state(worker, 920, 0.05, True)
+        check_active = run_state.has_active_project_run
+
+        async def complete_before_check(project_id):
+            async with run_state.workflow_owner(run.run_id, self.project):
+                await store.save(worker)
+            await run_state.mark_run_succeeded(run.run_id)
+            return await check_active(project_id)
+
+        with patch.object(run_state, "has_active_project_run", side_effect=complete_before_check):
+            await api.patch_project_input(self.project, api.PatchProjectInputRequest(brief="Edited"))
+        _, saved = await self.snapshot()
+        self.assertEqual(saved.brief, "Edited")
+        self.assertEqual(saved.budget_consumed["total_tokens"], 920)
+
+    async def test_manual_phase_releases_reservation_on_error(self):
+        await store.save(self.state)
+        with patch.object(api, "run_phase_node", side_effect=RuntimeError("Interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "Interrupted"):
+                await api.run_single_phase_endpoint(self.project, api.RunPhaseRequest(phase="classify"))
+        self.assertFalse(await run_state.has_active_project_run(self.project))
+        response = await api.patch_project_input(self.project, api.PatchProjectInputRequest(brief="Edited"))
+        self.assertEqual(response["status"], "updated")
+
+    async def test_reset_preserves_only_new_failures_after_a_success(self):
+        self.state.budget_consumed["consecutive_failures"] = 2
+        await store.save(self.state)
+        worker = await store.load(self.project)
+        policy.record_consumption_to_state(worker, 80, 0.01, True)
+        await api.reset_breakers(self.project, api.ResetBreakersRequest())
+        policy.record_consumption_to_state(worker, 20, 0.01, False)
+        await store.save(worker)
+        self.assertEqual((await self.snapshot())[1].budget_consumed["consecutive_failures"], 1)
+        policy.record_consumption_to_state(worker, 10, 0.01, False)
+        await api.reset_breakers(self.project, api.ResetBreakersRequest())
+        await store.save(worker)
+        _, saved = await self.snapshot()
+        self.assertEqual(saved.budget_consumed["consecutive_failures"], 0)
+        self.assertEqual(saved.budget_consumed["total_tokens"], 110)
+
+    async def test_retry_after_failed_validation_only_promotes_the_checkpoint(self):
+        from tests.test_workflow_runner import make_completed_state
+
+        state = make_completed_state(self.project)
+        await api._save_checkpoint(state, None)
+        with patch.object(api.state_coherence, "validate_candidate", side_effect=TimeoutError()):
+            with self.assertRaises(TimeoutError):
+                await api._accept_completed_analysis(state, None)
+        self.assertFalse((await store.load(self.project)).analysis_generation_id)
+        await api.set_budget_caps(self.project, api.BudgetCapsRequest(max_total_cost_usd=0))
+        background = api.BackgroundTasks()
+        with patch.object(orchestrator, "call_llm", side_effect=AssertionError) as provider:
+            first = await api.run_full_workflow(self.project, background)
+            self.assertEqual(first["status"], "accepted")
+            second = await api.run_full_workflow(self.project, background)
+            self.assertEqual(second["status"], "already_complete")
+            provider.assert_not_awaited()
+        self.assertEqual(background.tasks, [])
+        _, saved = await self.snapshot()
+        self.assertTrue(saved.analysis_generation_id)
+        self.assertEqual(saved.budget_caps["max_total_cost_usd"], 0)
+        self.assertEqual(await self.observer.fetchval("SELECT count(*) FROM current_analysis_generations"), 1)
+
+    async def test_rebind_after_committed_promotion_does_not_duplicate_generation(self):
+        from tests.test_workflow_runner import make_completed_state
+
+        state = make_completed_state(self.project)
+        await api._save_checkpoint(state, None)
+        with patch.object(store, "save", side_effect=TimeoutError()):
+            with self.assertRaises(TimeoutError):
+                await api._accept_completed_analysis(state, None)
+        background = api.BackgroundTasks()
+        result = await api.run_full_workflow(self.project, background)
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(background.tasks, [])
+        self.assertEqual((await store.load(self.project)).analysis_generation_id, state.analysis_generation_id)
+        self.assertEqual(await self.observer.fetchval("SELECT count(*) FROM analysis_generations"), 1)
+
+    async def test_unverified_checkpoint_requires_review_instead_of_implicit_promotion(self):
+        from tests.test_workflow_runner import make_completed_state
+
+        await store.save(make_completed_state(self.project))
+        background = api.BackgroundTasks()
+        with self.assertRaises(api.HTTPException) as rejected:
+            await api.run_full_workflow(self.project, background)
+        self.assertEqual(rejected.exception.status_code, 409)
+        self.assertEqual(background.tasks, [])
+        self.assertEqual(await self.observer.fetchval("SELECT count(*) FROM analysis_generations"), 0)
+
+    async def test_changed_input_cannot_promote_pending_analysis(self):
+        from tests.test_workflow_runner import make_completed_state
+
+        await api._save_checkpoint(make_completed_state(self.project), None)
+        await api.set_risk_classification(
+            self.project, api.RiskClassificationRequest(classification="high_risk", rationale="Recheck")
+        )
+        with self.assertRaises(api.HTTPException) as rejected:
+            await api.run_full_workflow(self.project, api.BackgroundTasks())
+        self.assertEqual(rejected.exception.status_code, 409)
+        self.assertEqual(await self.observer.fetchval("SELECT count(*) FROM analysis_generations"), 0)

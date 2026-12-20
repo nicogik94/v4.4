@@ -64,8 +64,8 @@ class WorkflowRunStateError(RuntimeError):
     public_message = "Workflow run state is unavailable. Check server-side runtime storage."
 
 
-# Only the workflow worker sets this context. Direct edits and one-off phase
-# calls retain their existing semantics. Never hold a transaction across an LLM call.
+# Workers and manual phases set this context for the life of their reservation.
+# Never hold a transaction across an LLM call.
 _owner: ContextVar[tuple[str, str] | None] = ContextVar("workflow_owner", default=None)
 
 
@@ -536,7 +536,7 @@ def clear_memory_run_state() -> None:
 
 async def _get_ready_pool():
     try:
-        pool = await store._get_pool()
+        pool = await store._project_pool()
         if pool is None:
             return None
         await _ensure_schema(pool)

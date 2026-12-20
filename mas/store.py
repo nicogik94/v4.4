@@ -18,6 +18,7 @@ from datetime import datetime
 from state import ProjectState
 from decision_objects import ensure_decision_objects
 from state_coherence import (
+    analysis_state_sha256,
     bind_effective_input,
     bootstrap_current_analysis,
     is_complete_analysis,
@@ -58,6 +59,10 @@ async def _get_pool():
         return None
 
 
+class ProjectWriteConflict(RuntimeError):
+    """A detached writer missed a newer non-control snapshot."""
+
+
 class ProjectStoreUnavailable(RuntimeError):
     """A configured database cannot be replaced by process-local state."""
 
@@ -91,6 +96,8 @@ _OPERATOR_FIELDS = (
 
 def _merge_operator_controls(state: ProjectState, current: dict) -> None:
     """Insert newly committed events before this task's uncommitted suffix."""
+    if current.get("_edit_revision", 0) != state._edit_revision:
+        raise ProjectWriteConflict("Project changed. Reload before saving.")
     seen = state._stored_policy_events
     events = current.get("policy_audit_log", [])
     if seen is None or len(events) < seen or len(state.policy_audit_log) < seen:
@@ -104,11 +111,12 @@ def _merge_operator_controls(state: ProjectState, current: dict) -> None:
         if event.get("event_type") == "circuit_breaker_reset":
             details = event["details"]
             if details["reset_budget_failures"]:
-                # Keep any new failures recorded by the phase since the reset.
-                usage = state.budget_consumed
-                usage["consecutive_failures"] = max(
-                    0, usage.get("consecutive_failures", 0) - details["budget_consecutive_failures_before"]
-                )
+                # A success in this working copy may already have cleared
+                # the old streak. Count only failures after both boundaries.
+                state._pending_failure_times = [
+                    ts for ts in state._pending_failure_times if ts >= event["ts"]
+                ]
+                state.budget_consumed["consecutive_failures"] = len(state._pending_failure_times)
     state.policy_audit_log[seen:seen] = events[seen:]
     state._stored_policy_events = len(events)
     ensure_decision_objects(state, trigger="store.operator_controls")
@@ -123,6 +131,7 @@ async def _sync_controls(state: ProjectState, conn=None) -> None:
             raise RuntimeError("Project controls unavailable.")
         fields = {key: deepcopy(getattr(current, key)) for key in _OPERATOR_FIELDS}
         fields["policy_audit_log"] = deepcopy(current.policy_audit_log)
+        fields["_edit_revision"] = current._edit_revision
     else:
         row = await conn.fetchrow(
             "SELECT state_json FROM state_snapshots WHERE project_id = $1::uuid",
@@ -150,13 +159,28 @@ async def refresh_operator_controls(state: ProjectState) -> None:
         await _sync_controls(state, conn)
 
 
-async def _write_snapshot(conn, state: ProjectState, *, preserve_legacy: bool = False) -> None:
+async def _write_snapshot(
+    conn, state: ProjectState, *, controls_only: bool = False,
+    pending_acceptance: dict | None = None,
+) -> None:
     coherence_ready = await schema_available_conn(conn)
     if DATABASE_URL and not coherence_ready:
         raise RuntimeError("v64 decision-state coherence migration is required")
-    if coherence_ready and not (preserve_legacy and _legacy_analysis(state)):
+    if coherence_ready and not (controls_only and _legacy_analysis(state)):
         await bind_effective_input(conn, state)
     payload = state.model_dump(mode="json")
+    # The table version advances on every write including kill switches.
+    # Keep the revision for conflicting full edits separate in the envelope.
+    payload["_edit_revision"] = state._edit_revision + (0 if controls_only else 1)
+    # Authorize a promotion retry only for a completed workflow checkpoint.
+    # Normal edits drop the receipt. Pure controls preserve it unless they
+    # changed the authoritative input (e.g. a new risk classification).
+    if pending_acceptance and not state.analysis_generation_id and is_complete_analysis(state):
+        if pending_acceptance["snapshot"] == state.effective_input_snapshot_id:
+            receipt = dict(pending_acceptance)
+            if "digest" not in receipt:
+                receipt["digest"] = analysis_state_sha256(state)
+            payload["_pending_acceptance"] = receipt
     await conn.execute("""
         INSERT INTO state_snapshots (project_id, state_json, version, updated_at)
         VALUES ($1::uuid, $2::jsonb, 1, NOW())
@@ -196,13 +220,16 @@ async def edit_operator_controls(project_id: str):
         if not raw:
             yield None
             return
-        state = ProjectState.model_validate_json(raw)
+        fields = json.loads(raw)
+        state = _read_snapshot(fields)
         yield state
-        await _write_snapshot(conn, state, preserve_legacy=True)
+        await _write_snapshot(
+            conn, state, controls_only=True, pending_acceptance=fields.get("_pending_acceptance")
+        )
     _mem.pop(project_id, None)
 
 
-async def save(state: ProjectState) -> None:
+async def save(state: ProjectState, *, pending_acceptance: dict | None = None) -> None:
     from runtime.run_state import lock_active_workflow
 
     pool = await _project_pool()
@@ -210,6 +237,8 @@ async def save(state: ProjectState) -> None:
         await lock_active_workflow(None, state.project_id)
         await _sync_controls(state)
         state._stored_policy_events = len(state.policy_audit_log)
+        state._pending_failure_times.clear()
+        state._edit_revision += 1
         _mem[state.project_id] = state.model_copy(deep=True)
         return
     async with pool.acquire() as conn:
@@ -229,9 +258,20 @@ async def save(state: ProjectState) -> None:
                  state.data, state.current_phase,
                  state.created_at)
             await _sync_controls(state, conn)
-            await _write_snapshot(conn, state)
+            await _write_snapshot(conn, state, pending_acceptance=pending_acceptance)
+    state._edit_revision += 1
+    state._pending_failure_times.clear()
+    state._pending_acceptance = None
     state._stored_policy_events = len(state.policy_audit_log)
     _mem.pop(state.project_id, None)
+
+
+def _read_snapshot(fields: dict) -> ProjectState:
+    state = ProjectState.model_validate(fields)
+    state._edit_revision = fields.get("_edit_revision", 0)
+    state._pending_acceptance = fields.get("_pending_acceptance")
+    state._stored_policy_events = len(state.policy_audit_log)
+    return state
 
 
 async def load(project_id: str) -> Optional[ProjectState]:
@@ -254,8 +294,7 @@ async def load(project_id: str) -> Optional[ProjectState]:
     coherence_ready = await schema_available(pool)
     if DATABASE_URL and not coherence_ready:
         raise RuntimeError("v64 decision-state coherence migration is required")
-    state = ProjectState.model_validate(json.loads(row["state_json"]))
-    state._stored_policy_events = len(state.policy_audit_log)
+    state = _read_snapshot(json.loads(row["state_json"]))
     ensure_decision_objects(state, trigger="store.load:db")
     if coherence_ready and _legacy_analysis(state):
         generation_id = await bootstrap_current_analysis(pool, state)
@@ -280,9 +319,8 @@ async def list_all() -> list[ProjectState]:
     coherence_ready = await schema_available(pool)
     if DATABASE_URL and not coherence_ready:
         raise RuntimeError("v64 decision-state coherence migration is required")
-    states = [ProjectState.model_validate(json.loads(r["state_json"])) for r in rows]
+    states = [_read_snapshot(json.loads(r["state_json"])) for r in rows]
     for s in states:
-        s._stored_policy_events = len(s.policy_audit_log)
         ensure_decision_objects(s, trigger="store.list_all:db")
         if coherence_ready and _legacy_analysis(s):
             generation_id = await bootstrap_current_analysis(pool, s)

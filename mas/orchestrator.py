@@ -2874,7 +2874,15 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
         async def check(config, pending_tokens, pending_cost):
             # Retries and fallback candidates can run before another checkpoint.
             # Never authorize an attempt from a stale or unavailable snapshot.
-            await refresh_operator_controls(state)
+            try:
+                await refresh_operator_controls(state)
+            except Exception as exc:
+                # A refusal lets the gateway return usage from earlier attempts.
+                # Propagating a transient read error here would lose that usage.
+                logger.warning("Cannot refresh operator controls for %s (%s)", phase, type(exc).__name__)
+                denial = {"category": "policy", "reason": "Operator controls unavailable."}
+                log_policy_event(state, "policy_gate_blocked", {"phase": phase, **denial})
+                return denial
             tokens, cost = pending_tokens, pending_cost
             if config is not None:
                 planned = estimate_cost(config.model, input_tokens, config.max_tokens)
@@ -3479,7 +3487,11 @@ def _reject_phase_response(
     elif response.ok:
         return False
     elif _is_policy_failure_response(response):
-        category, message = "policy_blocked", POLICY_BLOCKED_DIAGNOSTIC_MESSAGE
+        category = "policy_blocked"
+        message = (
+            "Policy gate blocked further provider attempts."
+            if response.attempt_count else POLICY_BLOCKED_DIAGNOSTIC_MESSAGE
+        )
     else:
         category, message = _provider_failure_diagnostic(response)
     if guarded:

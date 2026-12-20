@@ -194,6 +194,26 @@ class TestDocumentCitationExports(unittest.TestCase):
                 self.assertNotIn("PRIVATEVALUE", text)
                 self.assertIn(public, text)
 
+    def test_wrapped_and_delimited_private_link_values_are_redacted(self):
+        public = "https://example.invalid/plan?page=2"
+        values = (
+            "token=(PRIVATEVALUE)",
+            'token="example PRIVATEVALUE"',
+            "token= PRIVATEVALUE",
+            "token=\nPRIVATEVALUE",
+            "token=prefix(PRIVATEVALUE)",
+            "lang=es&X-Amz-Signature='example PRIVATEVALUE'",
+            "%73ig=(PRIVATEVALUE)",
+        )
+        links = "\n\n".join(f"Consult https://example.invalid/a?{value} now." for value in values)
+        self.state.report = f"# Evidence Used\n{links}\n\nCompare /plan?token=PRIVATEVALUE== {public}."
+        for profile, fmt in product(PROFILES, ("docx", "pdf")):
+            with self.subTest(profile=profile, fmt=fmt):
+                text = export_text(self.state, profile, fmt)
+                self.assertNotIn("PRIVATEVALUE", text)
+                self.assertNotIn("example.invalid/a?", text)
+                self.assertIn(public, text)
+
     def test_signature_across_a_hard_cut_protects_other_passages_in_that_source(self):
         prefix = " https://example.invalid/plan?si"
         self.upload(
@@ -228,6 +248,40 @@ class TestDocumentCitationExports(unittest.TestCase):
                 self.assertIn("terms.txt — chunk 1.", text)
                 self.assertIn("split.txt — chunk 2.", text)
                 self.assertNotIn("«", text)
+
+    def test_titles_before_names_never_turn_a_prohibition_into_permission(self):
+        tail = "Rivera puede autorizar el pago."
+        claim = "El documento determina quién puede autorizar el pago."
+        markers = []
+        for index, title in enumerate(("Ing.", "Lic.", "Mtra.", "Arq.")):
+            item = self.upload(
+                "Antecedentes. " * 20 + f"Bajo ningún concepto el {title} {tail}", f"acta{index}.txt",
+            )
+            markers.append(f"{claim} [Evidence: {item} | chunk=1]")
+        self.state.report_output_language = "es-MX"
+        self.state.report = "# Evidencia utilizada\n" + "\n\n".join(markers)
+        for profile, fmt in product(("report", REPORT_MODE_DECISION_MEMO_PILOT_PLAN), ("docx", "pdf")):
+            with self.subTest(profile=profile, fmt=fmt):
+                text = export_text(self.state, profile, fmt)
+                for index in range(len(markers)):
+                    self.assertIn(f"acta{index}.txt — fragmento 1.", text)
+                self.assertNotIn("«", text)
+
+    def test_title_at_a_chunk_boundary_is_ambiguous_but_a_complete_paragraph_is_safe(self):
+        prefix = " Bajo ningún concepto el Ing."
+        tail = "Rivera puede autorizar el pago."
+        self.upload("A" * (UPLOAD_LAYER.document_chunk_chars - len(prefix)) + prefix + " " + tail)
+        second = next(i for i in self.state.knowledge_layer.items if i.structured_payload["chunk_index"] == 2)
+        self.assertEqual(second.summary.strip(), tail)
+        intact = prefix.strip() + " " + tail
+        item = self.upload("Antecedentes. " * 20 + "\n\n" + intact, "acta.txt")
+        rendered = _render_document_citations(
+            f"{tail} [Evidence: {second.item_id} | chunk=2]\n{tail} [Evidence: {item} | chunk=1]",
+            self.state,
+        )
+        self.assertIn("notes.txt — chunk 2.", rendered)
+        self.assertNotIn(f"«{tail}»", rendered)
+        self.assertIn(f"acta.txt — chunk 1. «{intact}»", rendered)
 
     def test_complete_paragraph_after_a_partial_word_keeps_the_prohibition(self):
         closing = "Cierre. No publicar el lote sin una segunda revisión."

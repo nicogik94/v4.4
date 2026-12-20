@@ -4183,12 +4183,13 @@ async function handleNetworkError(path, e) {
   throw e;
 }
 
-async function apiGet(path) {
+async function apiGet(path, signal) {
   try {
-    const r = await fetch(apiUrl() + path);
+    const r = await fetch(apiUrl() + path, { signal });
     if (!r.ok) return handleApiError(path, r);
     return await r.json();
   } catch (e) {
+    if (signal?.aborted) throw e;
     return handleNetworkError(path, e);
   }
 }
@@ -4611,7 +4612,7 @@ async function onHashChange() {
     renderMain();
     const project = state.project;
     const activeTab = state.activeTab;
-    if (!project?.fullState) return;
+    if (!project?.fullState || project.loadingDetails) return;
     if (activeTab === 'overview' || activeTab === 'trace') {
       await loadDecisionPlane(projectId);
     } else if (activeTab === 'workflow' && !project.calibration) {
@@ -5112,10 +5113,20 @@ async function loadProject(pid) {
   const request = Symbol('project');
   state.projectRequest = request;
   const isCurrent = () => pid === state.selectedProjectId && state.projectRequest === request;
+  // Give the optional reads a shared deadline shorter than one refresh cycle.
+  const details = new AbortController();
+  let timer;
+  const deadline = new Promise(resolve => {
+    timer = setTimeout(() => {
+      resolve({ data: null, error: new Error('Project details timed out') });
+      details.abort();
+    }, 8000);
+  });
   try {
-    const optionalGet = (path) => apiGet(path)
-      .then(data => ({ data, error: null }))
-      .catch(error => ({ data: null, error }));
+    const optionalGet = path => Promise.race([
+      apiGet(path, details.signal).then(data => ({ data, error: null }), error => ({ data: null, error })),
+      deadline,
+    ]);
     const [
       fullState,
       budgetRes,
@@ -5126,7 +5137,18 @@ async function loadProject(pid) {
       clarificationsRes,
       overviewRes,
     ] = await Promise.all([
-      apiGet(`/projects/${pid}/state`),
+      apiGet(`/projects/${pid}/state`).then(project => {
+        if (!isCurrent()) return false;
+        if (project?.project_id !== pid) throw new Error('Project identity mismatch');
+        // Publish only the stop action until the workspace is ready. Keep an
+        // existing workspace mounted during a refresh of the same project.
+        if (state.project?.fullState?.project_id !== pid) {
+          state.project = { fullState: project, loadingDetails: true };
+          renderMain();
+          if (state.palette?.open) renderPalette();
+        }
+        return project;
+      }),
       optionalGet(`/projects/${pid}/budget`),
       optionalGet(`/projects/${pid}/workspace`),
       optionalGet(`/projects/${pid}/policy-audit`),
@@ -5136,7 +5158,6 @@ async function loadProject(pid) {
       optionalGet(`/projects/${pid}/overview`),
     ]);
     if (!isCurrent()) return false;
-    if (fullState?.project_id && fullState.project_id !== pid) throw new Error('Project identity mismatch');
     state.project = {
       fullState,
       budget: budgetRes.data,
@@ -5162,11 +5183,14 @@ async function loadProject(pid) {
     // load wins now knows the project type and can validate the latest tab.
     const route = parseHash();
     if (route.projectId === pid) state.activeTab = normalizeWorkspaceTab(route.tab);
+    if (state.palette?.open) renderPalette();
   } catch (e) {
     if (!isCurrent()) return false;
     state.project = { error: e.message };
     toast('Could not load project: ' + e.message, 'err');
   } finally {
+    clearTimeout(timer);
+    details.abort();
     if (isCurrent()) state.projectRequest = null;
   }
   return true;
@@ -5279,6 +5303,18 @@ function renderMain() {
         <h2><span class="loading-dots">Loading project</span></h2>
         <p>Fetching state, budget, workspace, and policy audit.</p>
       </div>`;
+    renderInspector();
+    return;
+  }
+
+  if (state.project?.loadingDetails) {
+    main.innerHTML = `
+      <div class="empty-state" data-workspace-project="${escapeHtml(proj.project_id)}">
+        <h2>${escapeHtml(proj.project_name || proj.project_id)}</h2>
+        <p><span class="loading-dots">Loading project details</span></p>
+        <button class="btn btn-danger" id="btn-kill" aria-label="Fire kill switch">■ Emergency Stop</button>
+      </div>`;
+    $('btn-kill')?.addEventListener('click', openKillModal);
     renderInspector();
     return;
   }
@@ -7861,7 +7897,7 @@ function renderInspector() {
       </div>`;
     return;
   }
-  if (!state.project || state.project.error || state.project.fullState?.project_id !== state.selectedProjectId) {
+  if (!state.project || state.project.error || state.project.loadingDetails || state.project.fullState?.project_id !== state.selectedProjectId) {
     pane.innerHTML = `<div class="inspector-empty"><div class="inspector-icon">…</div><h4>Inspector</h4><p>Waiting for project data.</p></div>`;
     return;
   }
@@ -8633,7 +8669,7 @@ async function markClarificationUnavailable(pid, questionId) {
    ═══════════════════════════════════════════════════════════════════════ */
 async function onRunProject(event) {
   const pid = event ? formProjectId(event) : state.selectedProjectId;
-  if (!pid || pid !== state.project?.fullState?.project_id) return;
+  if (!pid || state.project?.loadingDetails || pid !== state.project?.fullState?.project_id) return;
   const btn = $('btn-run');
   if (!btn || btn.disabled) return;
   if (!confirm('Run the project? The orchestrator will advance through pending phases until it hits a gate, budget cap, or completes.')) return;
@@ -8641,9 +8677,11 @@ async function onRunProject(event) {
   btn.disabled = true;
   btn.textContent = '▶ Starting…';
   try {
-    await apiPost(`/projects/${pid}/run`, {});
+    const result = await apiPost(`/projects/${pid}/run`, {});
     if (pid !== state.selectedProjectId) return;
-    toast('Run started.', 'ok');
+    const message = result?.status === 'accepted' ? 'Completed analysis accepted.' :
+      result?.status === 'already_complete' ? 'Project already complete.' : 'Run started.';
+    toast(message, 'ok');
     if (!(await loadProject(pid))) return;
     await loadDecisionPlane(pid);
     renderMain();
@@ -8669,7 +8707,7 @@ function closeKillModal() {
 }
 async function confirmKill() {
   const pid = state.killProjectId;
-  if (!pid || pid !== state.selectedProjectId) return;
+  if (!pid || pid !== state.selectedProjectId || pid !== state.project?.fullState?.project_id) return;
   const reason = $('kill-reason').value.trim();
   if (!reason) { toast('A reason is required to fire the kill switch.', 'err'); return; }
   const btn = $('kill-confirm');
@@ -9618,15 +9656,20 @@ function closePalette() {
 
 function paletteBuildItems() {
   const items = [];
-  const hasProject = !!state.selectedProjectId && state.project?.fullState?.project_id === state.selectedProjectId;
+  const canStop = !!state.selectedProjectId && state.project?.fullState?.project_id === state.selectedProjectId;
+  const hasProject = canStop && !state.project.loadingDetails;
+  const killActive = !!(state.project?.audit?.kill_switch_active ?? state.project?.fullState?.kill_switch_active);
 
   // Actions — depend on project + tab
   items.push({ group: 'Actions', icon: '+', title: 'New project', sub: 'Open the create-project modal', run: () => { closePalette(); openNewProjectModal(); } });
   items.push({ group: 'Actions', icon: '↻', title: 'Refresh now', sub: 'Reload health, queue, learning engine, and current project', run: () => { closePalette(); refreshNow(); } });
   if (hasProject) {
-    const killActive = !!state.project?.audit?.kill_switch_active;
     items.push({ group: 'Actions', icon: '▶', title: killActive ? 'Run project (blocked — kill switch active)' : 'Run project', sub: 'Advance through pending phases', disabled: killActive, run: () => { closePalette(); onRunProject(); } });
+  }
+  if (canStop) {
     items.push({ group: 'Actions', icon: '■', title: killActive ? 'Kill switch already active' : 'Fire kill switch', sub: 'Halt immediately; reason required', disabled: killActive, run: () => { closePalette(); openKillModal(); } });
+  }
+  if (hasProject) {
     const reportExists = typeof state.project?.report === 'string' && state.project.report.length > 0;
     items.push({ group: 'Actions', icon: '⤓', title: reportExists ? 'Download DOCX' : 'Download DOCX (no report yet)', sub: '/projects/{id}/export?profile=report&format=docx', disabled: !reportExists, run: () => { closePalette(); downloadExport(state.selectedProjectId, 'docx'); } });
     items.push({ group: 'Actions', icon: '⤓', title: reportExists ? 'Download PDF' : 'Download PDF (no report yet)', sub: '/projects/{id}/export?profile=report&format=pdf', disabled: !reportExists, run: () => { closePalette(); downloadExport(state.selectedProjectId, 'pdf'); } });
