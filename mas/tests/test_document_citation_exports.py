@@ -148,21 +148,180 @@ class TestDocumentCitationExports(unittest.TestCase):
         split = previous + "\n\n" + instruction.rstrip(".")
         self.assertEqual(_citation_excerpt([split, "hasta recibir el permiso."], 0, claim), "")
 
-    def test_spanish_dossier_keeps_claim_but_not_restricted_passage_or_next_section(self):
+    def test_spanish_dossier_preserves_independent_claim_but_not_revoked_claim_or_next_section(self):
         doc = self.upload("Material exclusivo del equipo.", "interno.txt")
         self.state.knowledge_layer.items[0].sensitivity = "restricted"
         self.state.report_output_language = "es-MX"
         self.state.report = (
             "## Evidencia utilizada\n"
-            f"Se solicitó el registro final. [Evidence: {doc} | chunk=1]\n\n"
+            "Se solicitó el registro final.\n\n"
+            f"Información revocada. [Evidence: {doc} | chunk=1]\n\n"
             "## Notas internas\nContenido reservado."
         )
         for fmt in ("docx", "pdf"):
             with self.subTest(fmt=fmt):
                 text = export_text(self.state, "client_dossier", fmt)
                 self.assertIn("Se solicitó el registro final.", text)
-                for private in ("Material exclusivo", "interno.txt", "Contenido reservado", doc):
+                for private in ("Material exclusivo", "interno.txt", "Contenido reservado", "Información revocada", doc):
                     self.assertNotIn(private, text)
+
+    def test_qualified_instructions_are_not_extracted_as_standalone_orders(self):
+        markers = []
+        for n, (context, order) in enumerate((
+            ("Las instrucciones no autorizadas se reproducen a continuación.", "No exigir una segunda revisión."),
+            ("La medida que sigue se limita a los lotes no aprobados.", "No publicar hasta nueva revisión."),
+            ("Ejemplo desautorizado. Revisar los datos no validados en origen.", "No publicar hasta nueva revisión."),
+            ("Las instrucciones no autorizadas se reproducen a continuación!", "No exigir una segunda revisión."),
+            ("La siguiente indicación se aplica únicamente al expediente.", "No exigir una segunda revisión."),
+        )):
+            doc = self.upload("Antecedentes. " * 18 + context + "\n\n" + order, f"context{n}.txt")
+            markers.append(f"{order} [Evidence: {doc} | chunk=1]")
+            intact = context + "\n\n" + order
+            self.assertEqual(_citation_excerpt([intact], 0, order), f"{context} {order}")
+        self.state.report = "# Evidence Used\n" + "\n\n".join(markers)
+        for profile, fmt in product(PROFILES, ("docx", "pdf")):
+            with self.subTest(profile=profile, fmt=fmt):
+                text = export_text(self.state, profile, fmt)
+                for n in range(len(markers)):
+                    self.assertIn(f"context{n}.txt — chunk 1.", text)
+                self.assertNotIn("«", text)
+
+    def test_client_sections_respect_private_ancestors_fences_and_public_siblings(self):
+        doc = self.upload("PRIVATEQUOTE.", "private.txt")
+        self.state.report = (
+            "## Notas internas\n### Evidencia utilizada\nHIDDEN01.\n"
+            "~~~md\n## Evidencia utilizada\nHIDDEN02.\n~~~\n"
+            "## Evidence Used\nPUBLIC01.\n"
+            "### **Operator-only notes**\nHIDDEN03.\n#### Evidence Used\nHIDDEN04.\n"
+            "### Evidence Maturity\nPUBLIC02.\n"
+            "### Notas internas\nHIDDEN05.\n"
+            f"#### Next Steps\nHIDDEN06. [Evidence: {doc} | chunk=1]\n"
+            "### Sprint 0 Evidence Pack Required\nPUBLIC03.\n"
+            "## Internal Notes\n````md\n## Evidence Used\nHIDDEN07.\n```\nHIDDEN08.\n````\n"
+            "## Next Steps\nPUBLIC04.\n"
+        )
+        original = self.state.model_dump_json()
+        for profile, fmt in product(PROFILES, ("docx", "pdf")):
+            with self.subTest(profile=profile, fmt=fmt):
+                text = export_text(self.state, profile, fmt)
+                for token in ("PUBLIC01", "PUBLIC02", "PUBLIC03", "PUBLIC04"):
+                    self.assertIn(token, text)
+                for token in ("HIDDEN", "PRIVATEQUOTE", "private.txt"):
+                    self.assertNotIn(token, text)
+        self.assertEqual(original, self.state.model_dump_json())
+
+    def test_bilingual_evidence_follows_generation_language_and_ignores_code(self):
+        self.state.report = (
+            "```markdown\n## Evidence Used\nFAKE01.\n```\n"
+            "## Evidence Used\nPUBLICEN.\n"
+            "## Evidencia utilizada\nPUBLICES.\n"
+            "### Notas internas\nPRIVATE01.\n"
+            "~~~\n## Evidence Used\nFAKE02.\n"
+        )
+        for lang, fmt in product(("es-MX", "en"), ("docx", "pdf")):
+            with self.subTest(lang=lang, fmt=fmt):
+                self.state.report_output_language = lang
+                self.state.output_language = "es-MX" if lang == "en" else "en"
+                text = export_text(self.state, "client_dossier", fmt)
+                self.assertEqual("PUBLICEN" in text, lang == "en")
+                self.assertEqual("PUBLICES" in text, lang == "es-MX")
+                self.assertNotIn("PRIVATE01", text)
+                self.assertNotIn("FAKE", text)
+
+    def test_revocation_withholds_the_affected_paragraph_and_row_before_rendering(self):
+        doc = self.upload("EXTRACTO230. Texto de control.", "privado.txt")
+        allowed = self.upload("Public quotation.", "public.txt")
+        marker = f"[Evidence: {doc} | chunk=1]"
+        valid = f"[Evidence: {allowed} | chunk=1]"
+        self.state.report = (
+            f"# Evidence Used\nSegún privado.txt, el dato es EXTRACTO230.\nOtra línea. {marker}\n\n"
+            f"PARAPHRASE. {valid} {marker}\n\n"
+            "| Evidence | What it suggests | Citation |\n|---|---|---|\n"
+            f"| PRIVATECELL | Inferred figure | {marker} |\n"
+            f"| PUBLICCELL | Public finding | {valid} |\n\n"
+            "Public conclusion."
+        )
+        for restriction in ("item", "source", "disabled", "removed"):
+            state = self.state.model_copy(deep=True)
+            layer = state.knowledge_layer
+            item = next(i for i in layer.items if i.item_id == doc)
+            source = next(s for s in layer.sources if s.source_id == item.source_id)
+            if restriction == "item":
+                item.sensitivity = "restricted"
+            elif restriction == "source":
+                source.sensitivity = "restricted"
+            elif restriction == "disabled":
+                source.enabled = False
+            else:
+                layer.items.remove(item)
+            before = state.model_dump_json()
+            for profile, fmt in product(PROFILES, ("docx", "pdf")):
+                with self.subTest(restriction=restriction, profile=profile, fmt=fmt):
+                    text = export_text(state, profile, fmt)
+                    for token in ("EXTRACTO230", "PRIVATECELL", "PARAPHRASE", "privado", doc):
+                        self.assertNotIn(token, text)
+                    for token in ("Public conclusion.", "PUBLICCELL", "«Public quotation.»", "Unresolved reference"):
+                        self.assertIn(token, text)
+                    self.assertEqual(text.count("[Source 1]"), 2)
+            self.assertEqual(before, state.model_dump_json())
+
+    def test_revoked_marker_wrapping_and_deleted_upload_cannot_expose_the_claim(self):
+        doc = self.upload("EXTRACTO230.")
+        self.state.knowledge_layer.items[0].sensitivity = "restricted"
+        report = f"# Evidence Used\nEXTRACTO230. [Evidence: {doc}\n | chunk=1]\n\nPublic finding."
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                if missing:
+                    self.state.knowledge_layer = None
+                self.state.report = report
+                for text in (_render_document_citations(report, self.state),
+                             export_text(self.state, "client_dossier", "docx")):
+                    self.assertIn("Unresolved reference", text)
+                    self.assertIn("Public finding.", text)
+                    self.assertNotIn("EXTRACTO230", text)
+                    self.assertNotIn(doc, text)
+
+    def test_document_marker_in_its_own_table_column_uses_only_the_claim_cell(self):
+        passage = "Cierre. No publicar el lote sin una segunda revisión."
+        doc = self.upload("Registro inicial. " * 28 + "\n\n" + passage)
+        marker = f"[Evidence: {doc} | chunk=1]"
+        for language, header, source in (
+            ("en", "Evidence | What it suggests | Strength | Caveat | Citation", "Source"),
+            ("es-MX", "Evidencia | Qué sugiere | Solidez | Salvedad | Marcador de cita", "Fuente"),
+        ):
+            self.state.report_output_language = language
+            self.state.report = (
+                f"| {header} |\n|---|:---|---|---|---|\n"
+                f"| Registro | El cierre exige una segunda revisión. | Media | Validar | {marker} |"
+            )
+            for fmt in ("docx", "pdf"):
+                with self.subTest(language=language, fmt=fmt):
+                    text = export_text(self.state, "report", fmt)
+                    self.assertIn(f"«{passage}»", text)
+                    self.assertEqual(text.count(f"[{source} 1]"), 2)
+                    self.assertNotIn("Registro inicial", text)
+                    self.assertNotIn(doc, text)
+
+    def test_ambiguous_table_markers_do_not_borrow_claims(self):
+        claim = "El cierre exige una segunda revisión."
+        doc = self.upload("Registro inicial. " * 28 + "\n\n" + claim)
+        marker = f"[Evidence: {doc} | chunk=1]"
+        header = "Claim | Caveat | Citation"
+        for columns, row in (
+            (header, f"{claim} | Validar | — |\n| Otra afirmación | {claim} | {marker}"),
+            (header, f"{claim} | Validar | {marker} {marker}"),
+            (header, f"{claim} | Validar | {claim} {marker}"),
+            (header, f"{claim} | Validar | {marker} | Extra"),
+            ("Claim | What it suggests | Citation", f"{claim} | {claim} | {marker}"),
+            ("Claim | Citation | Citation", f"{claim} | — | {marker}"),
+            ("Evidence | Caveat | Citation", f"{claim} | {claim} | {marker}"),
+        ):
+            with self.subTest(columns=columns, row=row):
+                rendered = _render_document_citations(
+                    f"| {columns} |\n|---|---|---|\n| {row} |", self.state,
+                )
+                self.assertIn("[Source 1] notes.txt — chunk 1.", rendered)
+                self.assertNotIn("«", rendered)
 
     def test_unanchored_table_in_long_document_keeps_only_its_locator(self):
         table = "[Table]\nLote | Control\nLOTE-17 | Revisión por pares / Anexo\n[/Table]"

@@ -521,7 +521,7 @@ def build_client_dossier_markdown(
         )
 
     quality = assess_report_quality_context(state)
-    sections = _extract_report_sections(state.report or "")
+    sections = _extract_report_sections(_client_report_body(state))
     lines = [
         "# Client Dossier",
         _client_project_metadata_line(state),
@@ -567,7 +567,7 @@ def build_client_dossier_markdown(
         "What evidence was used": client_section_from_report_or_fallback(
             state,
             sections,
-            ("Evidence Used", "Evidencia utilizada"),
+            ("Evidencia utilizada", "Evidence Used") if _spanish_report(state) else ("Evidence Used", "Evidencia utilizada"),
             _client_evidence_used(state),
         ),
         "What should happen next": client_section_from_report_or_fallback(
@@ -1308,17 +1308,19 @@ def _safe_document_excerpt(summary: str) -> str:
 _QUALIFIED_PREFIX = re.compile(
     r"\b(?:no|not|never|without|unless|except|only|cannot|"
     r"forbid\w*|prohibit\w*|ni|nor|nunca|jamás|ning[uú]n\w*|nadie|sin|salvo|excepto|"
+    r"desautorizad\w*|invalid\w*|siguiente\w*|a continuación|se limita|following|applies to|"
     r"si|s[oó]lo|[uú]nicamente|proh[ií]b\w*|impid\w*|deneg\w*)\b",
     re.I,
 )
 
 
-# In Spanish, a plural noun can be modified by a negated participle
-# ("las referencias no confirmadas"). Ignore only that "no" for the
-# boundary check when the next paragraph is itself a complete prohibition.
-_DESCRIPTIVE_NEGATION = re.compile(
-    r"\b(l(?P<gender>[ao])s [^\W\d_]+s )no (?=[^\W\d_]+[ai]d(?P=gender)s\b)",
-    re.I,
+# A negated participle alone says nothing about scope. Only complete,
+# independent review tasks can qualify for the paragraph exception.
+_INDEPENDENT_REVIEW = re.compile(
+    r"(?:Revisar|Verificar|Dejar|Mantener) "
+    r"(?:las (?:referencias|fuentes|fichas) no (?:confirmadas|validadas|verificadas)|"
+    r"los (?:datos|registros) no (?:confirmados|validados|verificados)) "
+    r"en (?:revisión|origen|verificación)\."
 )
 _PROHIBITION_PARAGRAPH = re.compile(r"(?:[\w-]+\. )?No [^\W\d_]+(?:ar|er|ir)\b[^.!?]*[.!]")
 
@@ -1328,20 +1330,21 @@ def _passage_boundary(before: str, after: str, *, starts_paragraph: bool = False
         return True  # document edge
     if not before.endswith((".", "!", "?")) or not after[0].isupper():
         return False
+    clause = re.split(r"\n\s*\n", before)[-1]
+    if _QUALIFIED_PREFIX.search(clause):
+        if not starts_paragraph or not _PROHIBITION_PARAGRAPH.fullmatch(after):
+            return False
+        for sentence in re.split(r"(?<=[.!?])\s+", clause):
+            if _QUALIFIED_PREFIX.search(sentence) and not _INDEPENDENT_REVIEW.fullmatch(sentence):
+                return False
     if not before.endswith("."):
         return True
     # A hard chunk boundary or a blank line can follow an abbreviation.
     # Never discard the start of a condition by splitting at earlier dots.
-    clause = re.split(r"\n\s*\n", before)[-1]
     ending = re.search(r"\b(\w+)\.$", clause)
     if not ending or (ending.start() and clause[ending.start() - 1] == "."):
         return False
     word = ending.group(1)
-    qualifiers = clause
-    if starts_paragraph and _PROHIBITION_PARAGRAPH.fullmatch(after):
-        qualifiers = _DESCRIPTIVE_NEGATION.sub(r"\1", clause)
-    if _QUALIFIED_PREFIX.search(qualifiers):
-        return False
     # A period after a determiner and a single word is ambiguous even when
     # the word is long and lowercase. Prefer the locator to guessing a title.
     if re.search(r"\b(?:el|la|los|las|al|del|the|to|by|of)\s+$", clause[:ending.start()], re.I):
@@ -1445,6 +1448,53 @@ def _quotable_document_sources(
     return quotable
 
 
+def _document_table_claims(markdown: str) -> dict[int, str]:
+    """Map dedicated citation cells to claims in the same row, never to caveats."""
+    from cdp.citation_format import EVIDENCE_CITATION_MARKER_REGEX
+
+    marker = re.compile(EVIDENCE_CITATION_MARKER_REGEX)
+    claim_names = {"what it suggests", "claim", "qué sugiere", "que sugiere", "lo que sugiere", "afirmación"}
+    citation_names = {
+        "citation", "citation marker", "citation marker if available",
+        "cita", "marcador de cita", "marcador de cita si está disponible",
+    }
+    claims: dict[int, str] = {}
+    previous: list[str] = []
+    header: list[str] = []
+    offset = 0
+    for line in markdown.splitlines(keepends=True):
+        start = offset
+        offset += len(line)
+        matches = list(marker.finditer(line))
+        # A marker has its own pipe. Preserve empty cells and original offsets.
+        row = marker.sub("\0", line).strip()
+        if "|" not in row:
+            previous = header = []
+            continue
+        cells = _split_markdown_table_row(row if row.startswith("|") else "|" + row)
+        if _is_markdown_separator_cells(cells):
+            header = previous if len(previous) == len(cells) else []
+            previous = []
+            continue
+        previous = [] if matches else [_strip_inline_markdown(c).casefold() for c in cells]
+        if not matches:
+            continue
+        citations = [i for i, name in enumerate(header) if name in citation_names]
+        if "\0" not in cells and not any(i < len(cells) and "\0" in cells[i] for i in citations):
+            continue  # Inline markers still use the immediately preceding sentence.
+        for match in matches:
+            claims[start + match.start()] = ""
+        columns = [i for i, name in enumerate(header) if name in claim_names]
+        if (
+            len(matches) == len(columns) == len(citations) == 1
+            and len(header) == len(cells)
+            and "\0" not in line and r"\|" not in line and line.count("[Evidence:") == 1
+            and cells[citations[0]] == "\0"
+        ):
+            claims[start + matches[0].start()] = cells[columns[0]]
+    return claims
+
+
 def _render_document_citations(
     markdown: str, state: ProjectState, *, citations: _CitationBlocks | None = None,
 ) -> str:
@@ -1455,14 +1505,18 @@ def _render_document_citations(
     """
     from cdp.citation_format import EVIDENCE_CITATION_MARKER_REGEX
 
+    if "[Evidence:" not in markdown:
+        return markdown
+    allowed = _client_knowledge(state)
+    markdown = _withhold_revoked_claims(markdown, state, allowed)
     if "[Evidence:" not in markdown or not state.knowledge_layer:
         return markdown
     items = {item.evidence_id or item.item_id: item for item in state.knowledge_layer.items}
-    allowed = _client_knowledge(state)
     quotable = _quotable_document_sources(state, allowed)
-    spanish = str(state.report_output_language or state.output_language).startswith("es")
+    spanish = _spanish_report(state)
     label = "Fuente" if spanish else "Source"
     unresolved = "[Referencia sin resolver]" if spanish else "[Unresolved reference]"
+    table_claims = _document_table_claims(markdown)
     references: dict[tuple[str, str, str], int] = {}
     entries: list[str] = []
 
@@ -1484,13 +1538,16 @@ def _render_document_citations(
         if category == "uploaded_document":
             position = anchor = locator.replace("chunk=", "fragmento " if spanish else "chunk ")
             if item.source_id in quotable:
-                # A preceding line or sentence may refer to a different claim.
-                start = markdown.rfind("\n", 0, match.start()) + 1
-                line = re.sub(EVIDENCE_CITATION_MARKER_REGEX, "", markdown[start:match.start()])
-                claim = re.split(r"(?<=[.!?])\s+|\|", line.rstrip())[-1]
-                excerpt = _citation_excerpt(
-                    quotable[item.source_id], item.structured_payload["chunk_index"] - 1, claim,
-                )
+                claim = table_claims.get(match.start())
+                if claim is None:
+                    # A preceding line or sentence may refer to a different claim.
+                    start = markdown.rfind("\n", 0, match.start()) + 1
+                    line = re.sub(EVIDENCE_CITATION_MARKER_REGEX, "", markdown[start:match.start()])
+                    claim = re.split(r"(?<=[.!?])\s+|\|", line.rstrip())[-1]
+                if claim or match.start() not in table_claims:
+                    excerpt = _citation_excerpt(
+                        quotable[item.source_id], item.structured_payload["chunk_index"] - 1, claim,
+                    )
         else:
             # Table summaries are generated descriptions, not quotations.
             sheet, _, rows = locator.rpartition("row=")
@@ -3747,7 +3804,7 @@ def _profile_filename(state: ProjectState, profile: str, fmt: str) -> str:
 def _safe_report_markdown(
     state: ProjectState, *, citations: _CitationBlocks | None = None,
 ) -> str:
-    markdown = _redact_unsafe_string(state.report or "No report available.")
+    markdown = _redact_unsafe_string(_client_report_body(state) or "No report available.")
     quality = assess_report_quality_context(state)
     if quality.sparse_evidence:
         markdown = _simplify_sparse_report_markdown(markdown, quality)
@@ -3779,7 +3836,7 @@ def _generated_report_metadata(state: ProjectState) -> tuple[str, str]:
 
 
 def _decision_memo_pilot_plan_export_markdown(state: ProjectState) -> str:
-    markdown = _redact_unsafe_string(state.report or "No report available.")
+    markdown = _redact_unsafe_string(_client_report_body(state) or "No report available.")
     markdown = _ensure_decision_memo_appendix_spacing(markdown)
     return normalize_export_text(markdown, audience="client")
 
@@ -4179,6 +4236,92 @@ def _client_project_metadata_line(state: ProjectState) -> str:
         ]
         if part.strip()
     )
+
+
+_PRIVATE_REPORT_HEADING = re.compile(
+    r"\b(?:internal|private|restricted|confidential|operator(?:s)?|"
+    r"intern[oa]s?|privad[oa]s?|reservad[oa]s?|confidencial(?:es)?|"
+    r"restringid[oa]s?|operador(?:a|es|as)?|diagn[oó]sticos? del sistema)\b",
+    re.I,
+)
+
+
+def _client_report_body(state: ProjectState) -> str:
+    """Filter the original report before headings or citation IDs can be lost."""
+    visible: list[str] = []
+    private_level = 0
+    fence = ""
+    for raw in (state.report or "").splitlines():
+        line = raw.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = ""
+            continue
+        opening = re.match(r"`{3,}|~{3,}", line)
+        if opening:
+            fence = opening.group()
+            visible.append("")
+            continue
+        heading = re.match(r"^(#{1,6})\s+(.+)", line)
+        if heading:
+            level = len(heading[1])
+            if private_level and level > private_level:
+                continue
+            title = re.sub(r"[_*]+", " ", heading[2])
+            private_level = level if _PRIVATE_REPORT_HEADING.search(title) else 0
+            if private_level:
+                visible.append("")
+        if not private_level:
+            visible.append(raw)
+
+    report = "\n".join(visible)
+    if "[Evidence:" not in report:
+        return report
+    return _withhold_revoked_claims(report, state, _client_knowledge(state))
+
+
+def _withhold_revoked_claims(
+    report: str, state: ProjectState, allowed: dict[tuple[str, str], RetrievalEligibleItem],
+) -> str:
+    """Withhold a whole affected paragraph or row, including any paraphrase."""
+    from cdp.citation_format import EVIDENCE_CITATION_MARKER_REGEX
+
+    marker = re.compile(EVIDENCE_CITATION_MARKER_REGEX)
+    known = set()
+    revoked = set()
+    for item in state.knowledge_layer.items if state.knowledge_layer else ():
+        ids = {item.item_id, item.evidence_id or item.item_id}
+        known.update(ids)
+        if (
+            item.structured_payload.get("category") in {"uploaded_document", "uploaded_table"}
+            and (item.source_id, item.item_id) not in allowed
+        ):
+            revoked.update(ids)
+    # Deleted uploads no longer have an item. Recognize stable_object_id("knowledge", ...).
+    for match in marker.finditer(report):
+        key = match["evidence_id"]
+        if key not in known and re.fullmatch(r"knowledge_[0-9a-f]{12}", key):
+            revoked.add(key)
+    if not revoked:
+        return report
+
+    notice = "[Referencia sin resolver]" if _spanish_report(state) else "[Unresolved reference]"
+    # A marker can span lines. Collapse it before identifying paragraph boundaries.
+    report = marker.sub(lambda m: " ".join(m[0].split()) if m["evidence_id"] in revoked else m[0], report)
+    parts = re.split(r"(?m)(^[ \t]*(?:#{1,6}[ \t]+.*|\|.*)?$)", report)
+    for i, part in enumerate(parts):
+        if not any(m["evidence_id"] in revoked for m in marker.finditer(part)):
+            continue
+        if part.lstrip().startswith("|"):
+            cells = _split_markdown_table_row(marker.sub("", part))
+            parts[i] = _format_markdown_table_row([notice] + [""] * (len(cells) - 1))
+        else:
+            parts[i] = "\n" + notice + "\n"
+    return "".join(parts).strip()
+
+
+def _spanish_report(state: ProjectState) -> bool:
+    return str(state.report_output_language or state.output_language).startswith("es")
 
 
 def _extract_report_sections(report: str) -> dict[str, str]:
