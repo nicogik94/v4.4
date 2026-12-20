@@ -10,17 +10,17 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import os
-from pathlib import Path
 import re
-import subprocess
 from typing import Any
 
-from config import APP_VERSION
+from version import APP_VERSION, get_git_sha
 
 
 UNKNOWN_CODE_VERSION = "unknown"
 CODE_VERSION_ENV_VARS = ("V4_CODE_VERSION", "GIT_COMMIT", "COMMIT_SHA", "SOURCE_VERSION")
 SAFE_CODE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+RELEASE_ONLY_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 GENERIC_FRESHNESS_WARNING = (
     "Freshness check: report generation metadata is missing or incomplete. "
@@ -59,31 +59,15 @@ class ReportFreshness:
 
 
 def current_code_version() -> str:
+    """Match /health when a Git revision is available, including in containers."""
+    revision = get_git_sha()
+    if revision != UNKNOWN_CODE_VERSION:
+        return revision
     for name in CODE_VERSION_ENV_VARS:
         version = _sanitize_code_version(os.getenv(name))
         if version:
             return version
-
-    app_version = _sanitize_code_version(APP_VERSION)
-    if app_version:
-        return app_version
-
-    repo_root = _detect_repo_root()
-    if repo_root is None:
-        return UNKNOWN_CODE_VERSION
-
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=2,
-            cwd=str(repo_root),
-        )
-        return _sanitize_code_version(result.stdout) or UNKNOWN_CODE_VERSION
-    except Exception:
-        return UNKNOWN_CODE_VERSION
+    return _sanitize_code_version(APP_VERSION) or UNKNOWN_CODE_VERSION
 
 
 def report_sha256(report: str | None) -> str:
@@ -158,6 +142,13 @@ def assess_report_freshness(
         )
 
     if matching_metadata:
+        warning = UNVERIFIED_VERSION_WARNING
+        if RELEASE_ONLY_RE.fullmatch(old_version):
+            warning = (
+                f"Freshness check: only product release {old_version} was recorded. "
+                "The generating Git revision is unverified. "
+                "Regenerate from the current branch before client delivery."
+            )
         return ReportFreshness(
             status="unproven",
             current_code_version=version,
@@ -166,7 +157,7 @@ def assess_report_freshness(
             generated_at=generated_at,
             metadata_found=True,
             matching_report_hash=True,
-            warning=UNVERIFIED_VERSION_WARNING,
+            warning=warning,
         )
 
     if latest_metadata:
@@ -223,7 +214,9 @@ def _iter_report_generation_details(state: Any):
 
 
 def _known(version: str | None) -> bool:
-    return bool(version) and version != UNKNOWN_CODE_VERSION
+    # A release label can cover multiple commits, even when both labels match.
+    value = _sanitize_code_version(version)
+    return bool(value) and value != UNKNOWN_CODE_VERSION and not RELEASE_ONLY_RE.fullmatch(value)
 
 
 def _sanitize_code_version(value: str | None) -> str:
@@ -233,14 +226,6 @@ def _sanitize_code_version(value: str | None) -> str:
     if not SAFE_CODE_VERSION_RE.fullmatch(text):
         return ""
     return text
-
-
-def _detect_repo_root() -> Path | None:
-    start = Path(__file__).resolve()
-    for candidate in (start.parent, *start.parents):
-        if (candidate / ".git").exists():
-            return candidate
-    return None
 
 
 def _utc_now() -> str:

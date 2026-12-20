@@ -78,6 +78,100 @@ class TestDocumentCitationExports(unittest.TestCase):
                 self.assertNotIn(doc, text)
                 self.assertNotIn(table, text)
 
+    def test_long_chunk_quotes_the_matching_paragraph_in_pdf_and_docx(self):
+        prefix = "Registro inicial. " * 28
+        instruction = "Cierre. No publicar el lote sin una segunda revisión."
+        doc = self.upload(prefix + "\n\n" + instruction, "catalogo.txt")
+        self.state.report_output_language = "es-MX"
+        self.state.report = (
+            "# Evidencia utilizada\n"
+            f"El cierre exige una segunda revisión. [Evidence: {doc} | chunk=1]"
+        )
+        for fmt in ("docx", "pdf"):
+            with self.subTest(fmt=fmt):
+                text = export_text(self.state, "report", fmt)
+                self.assertIn(f"[Fuente 1] catalogo.txt — fragmento 1. «{instruction}»", text)
+                self.assertNotIn("Registro inicial", text)
+
+    def test_long_chunk_never_anchors_on_a_shared_subject_alone(self):
+        agenda = "El comité de compras fija su agenda."
+        claim = "El comité de compras prohíbe publicar sin autorización."
+        for number, (rule, expected) in enumerate((
+            ("Hace falta permiso para publicar.", ""),
+            ("Nadie podrá publicar sin autorización.", "Nadie podrá publicar sin autorización."),
+        )):
+            with self.subTest(rule=rule):
+                doc = self.upload(agenda + "\n\n" + "Antecedentes. " * 25 + "\n\n" + rule, f"acta{number}.txt")
+                rendered = _render_document_citations(f"{claim} [Evidence: {doc} | chunk=1]", self.state)
+                self.assertIn(f"[Source 1] acta{number}.txt — chunk 1.", rendered)
+                self.assertNotIn(agenda, rendered)
+                if expected:
+                    self.assertIn(f"«{expected}»", rendered)
+                else:
+                    self.assertNotIn("«", rendered)
+
+    def test_private_document_and_sheet_names_retain_only_numeric_locators(self):
+        doc = self.upload("Omit this excerpt.", "owner@example.invalid.txt")
+        other = self.upload("Omit this excerpt.", "/private/records/other.txt")
+        workbook = Workbook()
+        workbook.active.title = "private@example.invalid"
+        workbook.active.append(["team", "rate"])
+        workbook.active.append(["green", 80])
+        buf = BytesIO()
+        workbook.save(buf)
+        result = ingest_uploaded_file(
+            self.state, filename="metrics.xlsx", content=buf.getvalue(), actor="operator",
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        table = result.knowledge_items[0].item_id
+        self.state.report = (
+            f"# Evidence Used\nSee [Evidence: {doc} | chunk=1] and [Evidence: {other} | chunk=1].\n"
+            f"Also [Evidence: {table} | sheet=private@example.invalid;row=1-1]."
+        )
+        for fmt in ("docx", "pdf"):
+            with self.subTest(fmt=fmt):
+                text = export_text(self.state, "report", fmt)
+                self.assertIn("[Source 1] chunk 1.", text)
+                self.assertIn("[Source 2] chunk 1.", text)
+                self.assertIn("[Source 3] rows 1-1.", text)
+                for forbidden in ("example.invalid", "/private", "other.txt", "metrics.xlsx", "Omit this excerpt"):
+                    self.assertNotIn(forbidden, text)
+
+    def test_distinct_passages_in_one_chunk_keep_their_own_reference(self):
+        first = "The committee must approve the initial plan."
+        second = "Do not distribute the final draft without consent."
+        doc = self.upload(first + " " + "Background material. " * 25 + second)
+        marker = f"[Evidence: {doc} | chunk=1]"
+        rendered = _render_document_citations(
+            f"Approve the initial plan. {marker}\n\nDistribute the final draft. {marker}\n\n"
+            f"Approve the initial plan. {marker}", self.state,
+        )
+        self.assertIn(f"[Source 1] notes.txt — chunk 1. «{first}»", rendered)
+        self.assertIn(f"[Source 2] notes.txt — chunk 1. «{second}»", rendered)
+        self.assertEqual(rendered.count("[Source 1]"), 3)
+        self.assertEqual(rendered.count("[Source 2]"), 2)
+        self.assertNotIn("Background material", rendered)
+
+    def test_long_chunk_keeps_only_locator_when_no_passage_is_unambiguous_and_safe(self):
+        prefix = "Background material. " * 20
+        instruction = "Require a second review before publication."
+        for reason, text, claim in (
+            ("no anchor", instruction, "Other findings."),
+            ("different sentence", instruction, "Require a second review. Other findings."),
+            ("different line", instruction, "Require a second review\nOther findings."),
+            ("ambiguous", instruction + "\n\nCancel a second review.", "A second review."),
+            ("overlong", "Require a second review " + "with approval " * 20, "A second review."),
+            ("credential elsewhere", "password=synthetic\n\n" + instruction, "A second review."),
+        ):
+            with self.subTest(reason=reason):
+                doc = self.upload(prefix + "\n\n" + text, f"notes-{reason}.txt")
+                rendered = _render_document_citations(
+                    f"{claim} [Evidence: {doc} | chunk=1]", self.state,
+                )
+                self.assertIn("— chunk 1.", rendered)
+                self.assertNotIn("«", rendered)
+                self.assertNotIn("synthetic", rendered)
+
     def test_summary_excluded_by_projection_is_not_recovered_from_item_or_title(self):
         doc = self.upload("PRIVATE_PASSAGE")
         self.state.report = f"# Evidence Used\nFinding [Evidence: {doc} | chunk=1]."

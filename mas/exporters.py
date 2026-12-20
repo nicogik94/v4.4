@@ -478,7 +478,11 @@ def export_project_profile_bytes(state: ProjectState, profile: str, format: str)
                 "profile=decision_memo_pilot_plan requires generated "
                 "report_output_mode=decision_memo_pilot_plan"
             )
-        markdown = _decision_memo_pilot_plan_export_markdown(state)
+        markdown = _prepend_report_freshness_warning(
+            _decision_memo_pilot_plan_export_markdown(state),
+            state,
+            current_code_version=current_version,
+        )
     elif profile_name == "client_dossier":
         markdown = build_client_dossier_markdown(state, current_code_version=current_version, citations=citations)
     else:
@@ -1202,8 +1206,12 @@ def _citation_appendix_markdown(blocks: _CitationBlocks) -> str:
     )
 
 
-def _safe_document_excerpt(summary: str) -> str:
-    # If redaction would change the quote, cite only the file and locator.
+_MAX_DOCUMENT_EXCERPT_CHARS = 220
+
+
+def _safe_document_text(summary: str) -> str:
+    # Check the entire text before selecting an excerpt. A credential may
+    # begin earlier than the passage or continue into the next chunk.
     text = " ".join(summary.split())
     if (
         _redact_unsafe_string(text) != text
@@ -1212,9 +1220,49 @@ def _safe_document_excerpt(summary: str) -> str:
         or re.search(r"(?<!\w)/(?:home|Users|mnt|root|workspace|tmp|var|opt|Volumes)/", text)
     ):
         return ""
-    if len(text) > 220:
-        text = text[:220].rsplit(" ", 1)[0] + "…"
     return text
+
+
+def _safe_document_excerpt(summary: str) -> str:
+    text = _safe_document_text(summary)
+    if len(text) > _MAX_DOCUMENT_EXCERPT_CHARS:
+        text = text[:_MAX_DOCUMENT_EXCERPT_CHARS].rsplit(" ", 1)[0] + "…"
+    return text
+
+
+def _citation_excerpt(summary: str, claim: str) -> str:
+    """Keep a short chunk whole. In a long one, require a unique literal anchor.
+
+    The marker only identifies the chunk. Never turn the model's words into
+    a quotation, or clip a qualifying condition to meet the length limit.
+    """
+    text = _safe_document_text(summary)
+    if len(text) <= _MAX_DOCUMENT_EXCERPT_CHARS:
+        return text
+
+    # Subject-only overlap can point to an unrelated paragraph. Accept the
+    # literal claim, or its last three words at the end of a source sentence.
+    literal = " ".join(claim.casefold().split()).strip('«»“”"…*.!?')
+    ending = re.search(r"\b\w+ \w+ \w+$", literal)
+    if not ending:
+        return ""
+    exact = re.compile(r"\b" + re.escape(literal) + r"\b")
+    suffix = re.compile(r"\b" + re.escape(ending.group()) + r"(?=[.!?](?:\s|$)|$)")
+    match = ""
+    for block in re.split(r"\n\s*\n", summary):
+        paragraph = " ".join(block.split())
+        passages = (
+            [paragraph] if len(paragraph) <= _MAX_DOCUMENT_EXCERPT_CHARS
+            else re.split(r"(?<=[.!?])\s+", paragraph)
+        )
+        for passage in passages:
+            folded = passage.casefold()
+            if not (exact.search(folded) or suffix.search(folded)):
+                continue
+            if match or len(passage) > _MAX_DOCUMENT_EXCERPT_CHARS:
+                return ""
+            match = passage
+    return _safe_document_text(match)
 
 
 def _client_knowledge(state: ProjectState) -> dict[tuple[str, str], RetrievalEligibleItem]:
@@ -1250,7 +1298,7 @@ def _quotable_document_sources(
             continue
         # Hard cuts can split a word. Paragraph boundaries can strip a space.
         texts = [text for _, text in chunks]
-        if all(_safe_document_excerpt(sep.join(texts)) for sep in ("", " ")):
+        if all(_safe_document_text(sep.join(texts)) for sep in ("", " ")):
             quotable.add(source)
     return quotable
 
@@ -1273,7 +1321,7 @@ def _render_document_citations(
     spanish = str(state.report_output_language or state.output_language).startswith("es")
     label = "Fuente" if spanish else "Source"
     unresolved = "[Referencia sin resolver]" if spanish else "[Unresolved reference]"
-    references: dict[tuple[str, str], int] = {}
+    references: dict[tuple[str, str, str], int] = {}
     entries: list[str] = []
 
     def replace(match: re.Match[str]) -> str:
@@ -1289,26 +1337,38 @@ def _render_document_citations(
         key = (evidence_id, locator)
         if not record or projected_citation(item, record) != key:
             return unresolved
-        if key not in references:
+        filename = record.projection.source_name
+        excerpt = ""
+        if category == "uploaded_document":
+            position = anchor = locator.replace("chunk=", "fragmento " if spanish else "chunk ")
+            if item.source_id in quotable:
+                # A preceding line or sentence may refer to a different claim.
+                start = markdown.rfind("\n", 0, match.start()) + 1
+                line = re.sub(EVIDENCE_CITATION_MARKER_REGEX, "", markdown[start:match.start()])
+                claim = re.split(r"(?<=[.!?])\s+|\|", line.rstrip())[-1]
+                excerpt = _citation_excerpt(record.projection.summary, claim)
+        else:
+            # Table summaries are generated descriptions, not quotations.
+            sheet, _, rows = locator.rpartition("row=")
+            position = anchor = ("filas " if spanish else "rows ") + rows
+            if sheet:
+                name = sheet.removeprefix("sheet=").removesuffix(";")
+                anchor = ("hoja " if spanish else "sheet ") + name + ", " + anchor
+
+        # Distinct claims can legitimately point to different passages in one chunk.
+        reference = (evidence_id, locator, excerpt)
+        if reference not in references:
             number = len(references) + 1
-            references[key] = number
-            filename = record.projection.source_name
-            if category == "uploaded_document":
-                anchor = locator.replace("chunk=", "fragmento " if spanish else "chunk ")
-                excerpt = _safe_document_excerpt(record.projection.summary) if item.source_id in quotable else ""
-            else:
-                # Table summaries are generated descriptions, not quotations.
-                sheet, _, rows = locator.rpartition("row=")
-                anchor = ("filas " if spanish else "rows ") + rows
-                if sheet:
-                    name = sheet.removeprefix("sheet=").removesuffix(";")
-                    anchor = ("hoja " if spanish else "sheet ") + name + ", " + anchor
+            references[reference] = number
+            # Both file and sheet names are untrusted. Keep only the validated
+            # numeric position if either label includes a path or private text.
+            source = _safe_document_text(f"{filename} — {anchor}")
+            if not filename or not source or "/" in source or "\\" in source:
+                source = position
                 excerpt = ""
-            source = _suppress_client_internal_locator_tokens(_redact_unsafe_string(f"{filename} — {anchor}"))
-            source = " ".join(source.split())
             quote = f" «{excerpt}»" if excerpt else ""
             entries.append(f"[{label} {number}] {source}.{quote}")
-        return f"[{label} {references[key]}]"
+        return f"[{label} {references[reference]}]"
 
     rendered = re.sub(EVIDENCE_CITATION_MARKER_REGEX, replace, str(markdown or ""))
     if entries:
@@ -3296,7 +3356,8 @@ def _as_pdf_text(text: str) -> str:
 
 
 def _build_dossier_blocks(state: ProjectState) -> list[dict]:
-    return _markdown_to_blocks(build_operator_dossier_markdown(state, include_freshness=False))
+    markdown = build_operator_dossier_markdown(state, include_freshness=False)
+    return _markdown_to_blocks(_prepend_report_freshness_warning(markdown, state))
 
     blocks: list[dict] = []
 

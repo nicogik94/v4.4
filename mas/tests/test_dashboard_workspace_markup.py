@@ -364,6 +364,35 @@ class TestDashboardWorkspaceMarkup(unittest.TestCase):
         ):
             self.assertNotIn(old_label, html)
 
+    def test_late_project_load_cannot_replace_the_current_report_or_warning(self):
+        if not HTML_PATH.exists():
+            self.skipTest("dashboard bundle is not mounted in this execution environment")
+        html = HTML_PATH.read_text(encoding="utf-8")
+        loader = html.split("async function loadProject(pid) {", 1)[1].split("\n}", 1)[0]
+        self.assertLess(loader.index("pid !== state.selectedProjectId"), loader.index("state.projectRequest = request"))
+        self.assertIn("pid === state.selectedProjectId && state.projectRequest === request", loader)
+        for branch in (loader.split("await Promise.all", 1)[1].split("} catch", 1)[0], loader.split("} catch", 1)[1]):
+            self.assertLess(branch.index("if (!isCurrent()) return false;"), branch.index("state.project = "))
+        router = html.split("async function onHashChange() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("if (projectChanged && !(await loadProject(projectId))) return;", router)
+        self.assertIn("normalizeWorkspaceTab(parseHash().tab)", router)
+        self.assertIn("if (!(await loadProject(state.selectedProjectId))) return;", html)
+
+    def test_report_freshness_warning_is_escaped_and_scoped_to_the_current_load(self):
+        if not HTML_PATH.exists():
+            self.skipTest("dashboard bundle is not mounted in this execution environment")
+        html = HTML_PATH.read_text(encoding="utf-8")
+        loader = html.split("async function loadReport(pid) {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("project === state.project", loader)
+        self.assertIn("pid === state.selectedProjectId", loader)
+        self.assertIn("project.reportRequest === request", loader)
+        self.assertEqual(loader.count("if (!isCurrent()) return;"), 2)
+        self.assertIn("project.reportFreshnessWarning = res?.report_freshness?.warning || ''", loader)
+        self.assertIn("project.reportFreshnessWarning = ''", loader)
+        view = html.split("function renderReportStub() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("state.project?.reportFreshnessWarning", view)
+        self.assertIn("${escapeHtml(warning)}", view)
+
     def test_export_profile_selector_renders_unique_supported_options(self):
         if not HTML_PATH.exists():
             self.skipTest("dashboard bundle is not mounted in this execution environment")

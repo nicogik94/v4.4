@@ -229,7 +229,7 @@ async def recover_stale_active_runs(
         )
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, store._transaction(conn):
             recovered_rows = await conn.fetch(
                 """
                 WITH stale AS (
@@ -241,6 +241,7 @@ async def recover_stale_active_runs(
                             < NOW() - ($1::int * INTERVAL '1 second')
                     ORDER BY COALESCE(heartbeat_at, started_at, created_at) ASC
                     LIMIT $2::int
+                    FOR UPDATE SKIP LOCKED
                 )
                 UPDATE workflow_runs wr
                 SET status = 'failed',
@@ -256,6 +257,7 @@ async def recover_stale_active_runs(
                 excluded,
                 ABANDONED_RUN_ERROR_SUMMARY,
             )
+            await _close_active_jobs(conn, recovered_rows)
             stale_remaining = await conn.fetchval(
                 """
                 SELECT COUNT(*)
@@ -573,24 +575,46 @@ async def _insert_workflow_run(conn, project_id: str, code_version: str):
     )
 
 
-async def _recover_stale_project_run_with_conn(conn, project_id: str, threshold: int) -> int:
-    row = await conn.fetchrow(
+async def _close_active_jobs(conn, runs) -> None:
+    """Close jobs only for runs just transitioned in this transaction."""
+    # Older deployments may still have run tracking without the queue table.
+    if not runs or not await conn.fetchval("SELECT to_regclass('workflow_jobs') IS NOT NULL"):
+        return
+    await conn.execute(
         """
-        UPDATE workflow_runs
-        SET status = 'failed',
-            finished_at = NOW(),
-            heartbeat_at = NOW(),
-            error_summary = $3
-        WHERE project_id = $1
-          AND status IN ('queued', 'running')
-          AND COALESCE(heartbeat_at, started_at, created_at)
-                < NOW() - ($2::int * INTERVAL '1 second')
-        RETURNING run_id
+        UPDATE workflow_jobs j
+        SET status = wr.status, finished_at = wr.finished_at, error_summary = wr.error_summary
+        FROM workflow_runs wr
+        WHERE wr.run_id = ANY($1::uuid[])
+          AND wr.status IN ('succeeded', 'failed')
+          AND j.run_id = wr.run_id AND j.project_id = wr.project_id
+          AND j.status IN ('queued', 'running')
         """,
-        project_id,
-        threshold,
-        ABANDONED_RUN_ERROR_SUMMARY,
+        [row["run_id"] for row in runs],
     )
+
+
+async def _recover_stale_project_run_with_conn(conn, project_id: str, threshold: int) -> int:
+    async with store._transaction(conn):
+        row = await conn.fetchrow(
+            """
+            UPDATE workflow_runs
+            SET status = 'failed',
+                finished_at = NOW(),
+                heartbeat_at = NOW(),
+                error_summary = $3
+            WHERE project_id = $1
+              AND status IN ('queued', 'running')
+              AND COALESCE(heartbeat_at, started_at, created_at)
+                    < NOW() - ($2::int * INTERVAL '1 second')
+            RETURNING run_id
+            """,
+            project_id,
+            threshold,
+            ABANDONED_RUN_ERROR_SUMMARY,
+        )
+        if row:
+            await _close_active_jobs(conn, [row])
     return 1 if row else 0
 
 
@@ -630,7 +654,7 @@ async def _update_run(
             touch_heartbeat=touch_heartbeat,
         )
 
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, store._transaction(conn):
         row = await conn.fetchrow(
             """
             UPDATE workflow_runs
@@ -649,7 +673,7 @@ async def _update_run(
                     WHEN $7 THEN NOW()
                     ELSE heartbeat_at
                 END
-            WHERE run_id = $1::uuid
+            WHERE run_id = $1::uuid AND status IN ('queued', 'running')
             RETURNING run_id, project_id, status, current_phase, created_at,
                       started_at, finished_at, heartbeat_at, error_summary, code_version
             """,
@@ -661,6 +685,8 @@ async def _update_run(
             error_summary,
             touch_heartbeat,
         )
+        if row and set_finished:
+            await _close_active_jobs(conn, [row])
     return _row_to_record(row) if row else None
 
 
@@ -699,7 +725,7 @@ def _update_memory_run(
     touch_heartbeat: bool,
 ) -> WorkflowRunRecord | None:
     existing = _memory_runs.get(run_id)
-    if existing is None:
+    if existing is None or existing.status not in ACTIVE_RUN_STATUSES:
         return None
     next_status = status or existing.status
     record = WorkflowRunRecord(

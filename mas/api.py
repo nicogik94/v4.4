@@ -124,6 +124,7 @@ from config import APP_VERSION, OPERATOR_AUTH_HEADER, get_operator_auth_config
 import decision_integrity
 import ledger_scheduler
 import prediction_ledger
+import report_freshness
 from version import get_git_sha
 import store
 import state_coherence
@@ -1297,7 +1298,10 @@ async def get_report(project_id: str):
         raise HTTPException(404, "Project not found")
     if not state.report:
         raise HTTPException(404, "Report not generated yet")
-    return {"report": state.report}
+    return {
+        "report": state.report,
+        "report_freshness": report_freshness.report_freshness_manifest(state),
+    }
 
 
 @app.get("/projects/{project_id}/export/{fmt}")
@@ -2353,30 +2357,39 @@ async def _run_workflow_sequence_for_run(project_id: str, run_id: str | None = N
                 )
             return
         current_phase = state.current_phase or ""
+        if run_id:
+            # Recovery may have closed the run after the job was claimed.
+            started = await workflow_run_state.mark_run_running(run_id, current_phase=current_phase)
+            if started is None:
+                return
+            # store.load can return the shared cached object. A worker must
+            # not publish its edits before the next successful checkpoint.
+            state = state.model_copy(deep=True)
         expected_base_generation_id = await _current_generation_id(state)
         state.analysis_generation_id = ""
-        if run_id:
-            await _safe_mark_workflow_run(
-                workflow_run_state.mark_run_running,
-                run_id,
-                current_phase=current_phase,
-            )
+
+        async def require_active_run() -> None:
+            # A phase may outlive its run. Stop at this boundary instead of
+            # writing its output over a replacement or starting another phase.
+            if run_id and await workflow_run_state.mark_run_phase(run_id, current_phase) is None:
+                raise workflow_run_state.WorkflowRunStateError("Workflow run is no longer active.")
 
         async def persist_workflow_state(updated_state: ProjectState) -> None:
             nonlocal current_phase
             current_phase = updated_state.current_phase or current_phase
-            if run_id:
-                await _safe_mark_workflow_run(
-                    workflow_run_state.mark_run_phase,
-                    run_id,
-                    current_phase,
-                )
-            await store.save(updated_state)
+            await require_active_run()
+            # store.save caches its argument. Later phases must not mutate it.
+            checkpoint = updated_state.model_copy(deep=True) if run_id else updated_state
+            await store.save(checkpoint)
+            # PostgreSQL can bind a new input snapshot during the save.
+            updated_state.effective_input_snapshot_id = checkpoint.effective_input_snapshot_id
+            updated_state.analysis_generation_id = checkpoint.analysis_generation_id
 
         with observability.trace_phase(project_id, "full_workflow", {"trigger": "api"}):
             final_state = await run_workflow_sequence(state, persist_state=persist_workflow_state)
         current_phase = final_state.current_phase or current_phase
         if is_workflow_complete(final_state):
+            await require_active_run()
             await _accept_completed_analysis(final_state, expected_base_generation_id)
             if run_id:
                 await _safe_mark_workflow_run(

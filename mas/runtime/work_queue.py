@@ -60,13 +60,27 @@ async def enqueue_workflow_job(
         raise WorkflowQueueError("Durable workflow queue requires Postgres.")
 
     job_id = str(uuid.uuid4())
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, store._transaction(conn):
+        # Serialize with run completion. A delayed enqueue must not create a
+        # new job after recovery or bypass the recorded attempt budget.
+        active_run = await conn.fetchval(
+            """
+            SELECT 1 FROM workflow_runs
+            WHERE run_id = $1::uuid AND project_id = $2 AND status IN ('queued', 'running')
+            FOR UPDATE
+            """,
+            run_id,
+            project_id,
+        )
+        if not active_run:
+            raise WorkflowQueueError("Cannot queue work without an active matching run.")
         row = await conn.fetchrow(
             """
             INSERT INTO workflow_jobs (
                 job_id, run_id, project_id, status, attempt_count, max_attempts, available_at
             )
-            VALUES ($1::uuid, $2::uuid, $3, 'queued', 0, $4, NOW())
+            SELECT $1::uuid, $2::uuid, $3, 'queued', 0, $4, NOW()
+            WHERE NOT EXISTS (SELECT 1 FROM workflow_jobs WHERE run_id = $2::uuid)
             ON CONFLICT (run_id) WHERE status IN ('queued', 'running')
             DO NOTHING
             RETURNING job_id, run_id, project_id, status, attempt_count, max_attempts,
@@ -79,10 +93,10 @@ async def enqueue_workflow_job(
         )
         if row:
             return WorkflowJobEnqueue(created=True, job=_row_to_record(row), durable=True)
-        active = await _fetch_active_run_job(conn, run_id)
+        active = await _fetch_active_run_job(conn, run_id, project_id)
         if active:
             return WorkflowJobEnqueue(created=False, job=_row_to_record(active), durable=True)
-    logger.warning("workflow_jobs active index rejected insert but no active job was found for %s", run_id)
+    logger.warning("No eligible workflow job for run %s", run_id)
     raise WorkflowQueueError("Unable to enqueue workflow job.")
 
 
@@ -98,7 +112,7 @@ async def claim_next_workflow_job() -> WorkflowJobRecord | None:
             WITH next_job AS (
                 SELECT j.job_id
                 FROM workflow_jobs j
-                JOIN workflow_runs wr ON wr.run_id = j.run_id
+                JOIN workflow_runs wr ON wr.run_id = j.run_id AND wr.project_id = j.project_id
                 WHERE j.status = 'queued'
                   AND j.available_at <= NOW()
                   AND j.attempt_count < j.max_attempts
@@ -163,6 +177,7 @@ async def get_queue_posture() -> dict[str, Any]:
             "queued_job_count": 0,
             "running_job_count": 0,
             "failed_job_count": 0,
+            "orphaned_job_count": 0,
             "retry_policy": _retry_policy_summary(),
             "api_process_background_draining": True,
             "message": "Workflow queue table is unavailable; see server logs.",
@@ -175,6 +190,7 @@ async def get_queue_posture() -> dict[str, Any]:
             "queued_job_count": 0,
             "running_job_count": 0,
             "failed_job_count": 0,
+            "orphaned_job_count": 0,
             "retry_policy": _retry_policy_summary(),
             "api_process_background_draining": True,
             "message": "Workflow queue is inactive because Postgres is unavailable.",
@@ -182,8 +198,10 @@ async def get_queue_posture() -> dict[str, Any]:
 
     try:
         counts = await count_workflow_jobs()
-    except WorkflowQueueError:
-        logger.warning("Unable to count workflow queue jobs", exc_info=True)
+    except Exception as exc:
+        # The run table or permission to read it may be missing even if
+        # the jobs table exists. Keep the rest of preflight available.
+        logger.warning("Unable to count workflow queue jobs (%s)", type(exc).__name__)
         return {
             "status": "fail",
             "durable_queue_active": False,
@@ -191,37 +209,55 @@ async def get_queue_posture() -> dict[str, Any]:
             "queued_job_count": 0,
             "running_job_count": 0,
             "failed_job_count": 0,
+            "orphaned_job_count": 0,
             "retry_policy": _retry_policy_summary(),
             "api_process_background_draining": True,
             "message": "Workflow queue counts are unavailable; see server logs.",
         }
 
+    orphaned = counts.get("orphaned", 0)
     return {
-        "status": "ok",
+        "status": "degraded" if orphaned else "ok",
         "durable_queue_active": True,
         "worker_callable": True,
         "queued_job_count": counts.get("queued", 0),
         "running_job_count": counts.get("running", 0),
         "failed_job_count": counts.get("failed", 0),
+        "orphaned_job_count": orphaned,
         "retry_policy": _retry_policy_summary(),
         "api_process_background_draining": True,
-        "message": "Workflow jobs are persisted in Postgres and drained by the API process.",
+        "message": (
+            "Orphaned or exhausted jobs are excluded from active counts and will not be retried."
+            if orphaned else "Workflow jobs are persisted in Postgres and drained by the API process."
+        ),
     }
 
 
 async def count_workflow_jobs() -> dict[str, int]:
+    counts = dict.fromkeys((*ACTIVE_JOB_STATUSES, *TERMINAL_JOB_STATUSES, "orphaned"), 0)
     pool = await _get_ready_pool()
     if pool is None:
-        return {status: 0 for status in ("queued", "running", "succeeded", "failed")}
+        return counts
+    # The current attempt is counted when claimed. A running job on its
+    # last attempt is still active while its matching run remains active.
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
             SELECT status, COUNT(*) AS count
-            FROM workflow_jobs
+            FROM (
+                SELECT CASE
+                    WHEN j.status IN ('queued', 'running') AND wr.run_id IS NULL THEN 'orphaned'
+                    WHEN j.status = 'queued' AND j.attempt_count >= j.max_attempts THEN 'orphaned'
+                    ELSE j.status
+                END AS status
+                FROM workflow_jobs j
+                LEFT JOIN workflow_runs wr
+                  ON wr.run_id = j.run_id AND wr.project_id = j.project_id
+                 AND wr.status IN ('queued', 'running')
+            ) jobs
             GROUP BY status
             """
         )
-    counts = {status: 0 for status in ("queued", "running", "succeeded", "failed")}
     for row in rows or []:
         counts[str(_row_get(row, "status"))] = int(_row_get(row, "count") or 0)
     return counts
@@ -327,17 +363,19 @@ async def _ensure_schema(pool) -> None:
     _schema_ready_for_pool.add(pool_key)
 
 
-async def _fetch_active_run_job(conn, run_id: str):
+async def _fetch_active_run_job(conn, run_id: str, project_id: str):
     return await conn.fetchrow(
         """
         SELECT job_id, run_id, project_id, status, attempt_count, max_attempts,
                created_at, available_at, started_at, finished_at, error_summary
         FROM workflow_jobs
-        WHERE run_id = $1::uuid AND status IN ('queued', 'running')
+        WHERE run_id = $1::uuid AND project_id = $2
+          AND (status = 'running' OR (status = 'queued' AND attempt_count < max_attempts))
         ORDER BY created_at DESC
         LIMIT 1
         """,
         run_id,
+        project_id,
     )
 
 
@@ -362,7 +400,12 @@ async def _update_job(
                     ELSE finished_at
                 END,
                 error_summary = $4
-            WHERE job_id = $1::uuid
+            WHERE job_id = $1::uuid AND status IN ('queued', 'running')
+              AND EXISTS (
+                  SELECT 1 FROM workflow_runs wr
+                  WHERE wr.run_id = workflow_jobs.run_id AND wr.project_id = workflow_jobs.project_id
+                    AND wr.status IN ('queued', 'running')
+              )
             RETURNING job_id, run_id, project_id, status, attempt_count, max_attempts,
                       created_at, available_at, started_at, finished_at, error_summary
             """,

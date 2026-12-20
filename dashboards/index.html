@@ -4599,10 +4599,10 @@ async function onHashChange() {
   renderProjects();
 
   if (projectId) {
-    if (projectChanged) await loadProject(projectId);
-    // Re-resolve the requested tab once the project type is known (a cold deep
-    // link to the Automation ROI tab cannot be validated before the load).
-    state.activeTab = normalizeWorkspaceTab(tab);
+    if (projectChanged && !(await loadProject(projectId))) return;
+    // Resolve the latest tab after loading the project type. The operator
+    // can switch tabs on the same project while its first request is pending.
+    state.activeTab = normalizeWorkspaceTab(parseHash().tab);
     renderMain();
     if ((state.activeTab === 'overview' || state.activeTab === 'trace') && state.project) {
       await loadDecisionPlane(projectId);
@@ -5104,6 +5104,10 @@ function renderLearningEngineFallback(priors, deltas) {
    Project-scoped loaders
    ═══════════════════════════════════════════════════════════════════════ */
 async function loadProject(pid) {
+  if (!pid || pid !== state.selectedProjectId) return false;
+  const request = Symbol('project');
+  state.projectRequest = request;
+  const isCurrent = () => pid === state.selectedProjectId && state.projectRequest === request;
   try {
     const optionalGet = (path) => apiGet(path)
       .then(data => ({ data, error: null }))
@@ -5127,6 +5131,7 @@ async function loadProject(pid) {
       optionalGet(`/projects/${pid}/clarifications`),
       optionalGet(`/projects/${pid}/overview`),
     ]);
+    if (!isCurrent()) return false;
     state.project = {
       fullState,
       budget: budgetRes.data,
@@ -5146,20 +5151,32 @@ async function loadProject(pid) {
       overview: overviewRes.data,
       overviewError: overviewRes.error,
       report: null,
+      reportFreshnessWarning: '',
     };
   } catch (e) {
+    if (!isCurrent()) return false;
     state.project = { error: e.message };
     toast('Could not load project: ' + e.message, 'err');
   }
+  return true;
 }
 
 async function loadReport(pid) {
-  if (!state.project) return;
+  const project = state.project;
+  if (!project || pid !== state.selectedProjectId) return;
+  // A refresh or a project switch can supersede an in-flight request.
+  const request = Symbol('report');
+  project.reportRequest = request;
+  const isCurrent = () => project === state.project && pid === state.selectedProjectId && project.reportRequest === request;
   try {
     const res = await apiGet(`/projects/${pid}/report`);
-    state.project.report = res?.report || '';
+    if (!isCurrent()) return;
+    project.report = res?.report || '';
+    project.reportFreshnessWarning = res?.report_freshness?.warning || '';
   } catch (e) {
-    state.project.report = null; // 404 = not generated yet
+    if (!isCurrent()) return;
+    project.report = null; // 404 = not generated yet
+    project.reportFreshnessWarning = '';
   }
 }
 
@@ -7600,6 +7617,7 @@ function renderReportQualityNotice() {
 function renderReportStub() {
   const fs = state.project?.fullState;
   const md = state.project?.report;
+  const warning = state.project?.reportFreshnessWarning;
   const hasReport = typeof md === 'string' && md.length > 0;
   const reportPhase = fs?.phase_status?.report || 'pending';
   const reportReadiness = hasReport
@@ -7621,6 +7639,7 @@ function renderReportStub() {
 
   return `
     <div class="rpt">
+      ${warning ? `<div class="export-profile-warning visible" role="status">${escapeHtml(warning)}</div>` : ''}
       ${renderReportRerunNotice()}
       ${renderReportQualityNotice()}
       <div class="rpt-head">
@@ -9499,7 +9518,7 @@ async function refresh() {
     // roiMutate(); the global refresh must not reload or rerender the ROI
     // workspace underneath it while state.roi.busy is true.
     if (state.activeTab === AUTOMATION_ROI_TAB && state.roi.busy) return;
-    await loadProject(state.selectedProjectId);
+    if (!(await loadProject(state.selectedProjectId))) return;
     if (state.activeTab === 'overview' || state.activeTab === 'trace') await loadDecisionPlane(state.selectedProjectId);
     if (state.activeTab === 'report') await loadReport(state.selectedProjectId);
     if (state.activeTab === 'workflow' && state.project && !state.project.calibration) {
