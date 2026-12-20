@@ -13,11 +13,12 @@ import uuid
 import logging
 from datetime import datetime
 from contextlib import asynccontextmanager
+from functools import wraps
 from typing import Any
 
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from cdp.citation_resolvability import (
@@ -124,6 +125,7 @@ from config import APP_VERSION, OPERATOR_AUTH_HEADER, get_operator_auth_config
 import decision_integrity
 import ledger_scheduler
 import prediction_ledger
+import report_freshness
 from version import get_git_sha
 import store
 import state_coherence
@@ -175,6 +177,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(store.ProjectWriteConflict)
+async def project_write_conflict(request: Request, exc: store.ProjectWriteConflict):
+    return JSONResponse(status_code=409, content={"detail": "Project changed. Reload before saving."})
+
+
+@app.exception_handler(store.ProjectStoreUnavailable)
+async def project_store_unavailable(request: Request, exc: store.ProjectStoreUnavailable):
+    return JSONResponse(status_code=503, content={"detail": "Project storage is unavailable."})
 
 
 @app.middleware("http")
@@ -593,7 +605,12 @@ async def get_full_state(project_id: str):
     if not state:
         raise HTTPException(404, "Project not found")
     ensure_decision_objects(state, trigger="api.state")
-    return state.model_dump(mode="json")
+    payload = state.model_dump(mode="json")
+    if _report_awaits_acceptance(state):
+        payload["report"] = None
+        payload["report_awaiting_acceptance"] = True
+        payload["report_acceptance_retryable"] = _has_acceptance_receipt(state)
+    return payload
 
 
 @app.get("/projects/{project_id}/evidence-review", response_model=EvidenceReviewPayload)
@@ -636,12 +653,48 @@ async def get_clarifications(project_id: str):
     return _clarification_response(state)
 
 
+# Exclude competing snapshot edits from the first read through the last
+# side effect (including file and prediction writes). Operator controls use
+# their own atomic merge and must remain available during a phase.
+_editing_projects: set[str] = set()
+
+
+def _project_edit(handler):
+    @wraps(handler)
+    async def guarded(project_id: str, *args, **kwargs):
+        if store.DATABASE_URL:
+            try:
+                project_id = str(uuid.UUID(project_id))
+            except ValueError:
+                raise HTTPException(404, "Project not found") from None
+        if project_id in _editing_projects:
+            raise HTTPException(409, "Project is being edited. Retry the request.")
+        _editing_projects.add(project_id)
+        try:
+            if not store.DATABASE_URL:
+                return await handler(project_id, *args, **kwargs)
+            pool = await store._project_pool()
+            # Each short edit uses one lock connection and may need another
+            # for existing store/ledger operations. Leave pool capacity for them.
+            if len(_editing_projects) > pool.get_max_size() // 2:
+                raise HTTPException(503, "Project edits are busy. Retry the request.")
+            async with pool.acquire() as conn, conn.transaction():
+                acquired = await conn.fetchval(
+                    "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+                    "project-edit:" + project_id,
+                )
+                if not acquired:
+                    raise HTTPException(409, "Project is being edited. Retry the request.")
+                return await handler(project_id, *args, **kwargs)
+        finally:
+            _editing_projects.discard(project_id)
+    return guarded
+
+
 @app.post("/projects/{project_id}/clarifications/cycles", dependencies=[Depends(require_operator_auth)])
+@_project_edit
 async def create_clarification_cycle(project_id: str):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
-    await _ensure_project_not_running(project_id)
+    state = await _load_idle_project(project_id)
 
     generated = generate_clarification_cycle(state)
     latest = latest_clarification_cycle(state)
@@ -656,11 +709,9 @@ async def create_clarification_cycle(project_id: str):
 
 
 @app.post("/projects/{project_id}/clarifications/answers", dependencies=[Depends(require_operator_auth)])
+@_project_edit
 async def answer_clarification(project_id: str, req: ClarificationAnswerRequest):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
-    await _ensure_project_not_running(project_id)
+    state = await _load_idle_project(project_id)
 
     status = (req.status or "").strip().lower()
     try:
@@ -794,11 +845,9 @@ async def get_knowledge_retrieval_phase(project_id: str, phase: str):
 
 
 @app.post("/projects/{project_id}/knowledge/sources", dependencies=[Depends(require_operator_auth)])
+@_project_edit
 async def upsert_knowledge_source(project_id: str, req: KnowledgeSourceUpsertRequest):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
-    await _ensure_project_not_running(project_id)
+    state = await _load_idle_project(project_id)
 
     ensure_knowledge_layer(state)
     source = upsert_source_entry(
@@ -842,11 +891,9 @@ async def upsert_knowledge_source(project_id: str, req: KnowledgeSourceUpsertReq
 
 
 @app.post("/projects/{project_id}/knowledge/sync", dependencies=[Depends(require_operator_auth)])
+@_project_edit
 async def sync_project_knowledge(project_id: str, req: KnowledgeSyncRequest):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
-    await _ensure_project_not_running(project_id)
+    state = await _load_idle_project(project_id)
     if not req.sources:
         raise HTTPException(400, "sources must contain at least one source sync payload")
 
@@ -883,11 +930,9 @@ async def sync_project_knowledge(project_id: str, req: KnowledgeSyncRequest):
 
 
 @app.post("/projects/{project_id}/knowledge/sync/{source_id}", dependencies=[Depends(require_operator_auth)])
+@_project_edit
 async def sync_project_knowledge_source(project_id: str, source_id: str, req: KnowledgeSourceSyncRequest):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
-    await _ensure_project_not_running(project_id)
+    state = await _load_idle_project(project_id)
 
     try:
         job = sync_offline_source(
@@ -929,10 +974,20 @@ async def upload_project_file(
     sheet_name: str = Form(""),
     mapping_json: str = Form(""),
 ):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
-    await _ensure_project_not_running(project_id)
+    # Buffer the request outside the edit lock. Read the latest state only
+    # after the upload finishes so an intervening edit is retained.
+    content = await file.read()
+    return await _ingest_project_file(
+        project_id, file, content, actor, role, import_mode, sheet_name, mapping_json,
+    )
+
+
+@_project_edit
+async def _ingest_project_file(
+    project_id: str, file: UploadFile, content: bytes, actor: str, role: str,
+    import_mode: str, sheet_name: str, mapping_json: str,
+):
+    state = await _load_idle_project(project_id)
 
     normalized_import_mode = (import_mode or "knowledge").strip().lower()
     if normalized_import_mode not in {"knowledge", "structured_import"}:
@@ -940,7 +995,6 @@ async def upload_project_file(
 
     mapping = _parse_upload_mapping_json(mapping_json)
     try:
-        content = await file.read()
         result = ingest_uploaded_file(
             state,
             filename=file.filename or "upload.bin",
@@ -984,11 +1038,9 @@ async def upload_project_file(
 
 
 @app.delete("/projects/{project_id}/files/{file_id}", dependencies=[Depends(require_operator_auth)])
+@_project_edit
 async def delete_project_file(project_id: str, file_id: str):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
-    await _ensure_project_not_running(project_id)
+    state = await _load_idle_project(project_id)
     manifest = get_uploaded_file_manifest(state, file_id)
     if manifest is None:
         raise HTTPException(404, "Uploaded file not found")
@@ -1020,28 +1072,26 @@ async def delete_project_file(project_id: str, file_id: str):
 
 
 @app.post("/projects/{project_id}/run", dependencies=[Depends(require_operator_auth)])
-async def run_full_workflow(project_id: str, background_tasks: BackgroundTasks):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
+@_project_edit
+async def run_full_workflow(project_id: str, background_tasks: BackgroundTasks, accept_only: bool = False):
     if project_id in running:
         raise HTTPException(409, "Workflow already running")
     recovery = await workflow_run_state.recover_stale_project_run(project_id)
     if recovery.status == "fail":
         logger.error("Unable to recover stale workflow run state for project %s", project_id)
         raise HTTPException(503, workflow_run_state.WorkflowRunStateError.public_message)
-    await _ensure_project_not_running(project_id)
+    state = await _load_idle_project(project_id)
     if is_workflow_complete(state):
+        if store.DATABASE_URL and not state.analysis_generation_id:
+            await _retry_completed_analysis(state)
+            return {"status": "accepted", "project_id": project_id}
         return {"status": "already_complete", "project_id": project_id}
+    if accept_only:
+        # The dashboard may have read a complete checkpoint just before a
+        # concurrent edit. An acceptance request must never launch phases.
+        raise HTTPException(409, "Analysis changed. Review the pending phases before running.")
 
-    try:
-        acquisition = await workflow_run_state.create_workflow_run(project_id, code_version=APP_VERSION)
-    except workflow_run_state.WorkflowRunStateError as exc:
-        logger.error("Unable to acquire workflow run state for project %s", project_id, exc_info=True)
-        raise HTTPException(503, exc.public_message) from exc
-    if not acquisition.created:
-        raise HTTPException(409, "Workflow already running")
-
+    acquisition = await _acquire_project_run(project_id)
     if acquisition.durable:
         try:
             await workflow_queue.enqueue_workflow_job(acquisition.run.run_id, project_id)
@@ -1064,12 +1114,82 @@ async def run_full_workflow(project_id: str, background_tasks: BackgroundTasks):
     return {"status": "started", "project_id": project_id, "run_id": acquisition.run.run_id}
 
 
+async def _acquire_project_run(project_id: str):
+    try:
+        acquisition = await workflow_run_state.create_workflow_run(project_id, code_version=APP_VERSION)
+    except workflow_run_state.WorkflowRunStateError as exc:
+        logger.error("Unable to acquire workflow run state for project %s", project_id, exc_info=True)
+        raise HTTPException(503, exc.public_message) from exc
+    if not acquisition.created:
+        raise HTTPException(409, "Workflow already running")
+    return acquisition
+
+
+@_project_edit
+async def _reserve_manual_phase(project_id: str, phase: str):
+    # Share the unique active-run constraint with /run and release the edit
+    # transaction before the first provider call.
+    state = await _load_idle_project(project_id)
+    if phase not in get_workflow_phase_sequence(state.project_type):
+        raise HTTPException(400, "Unknown phase for this project.")
+    acquisition = await _acquire_project_run(project_id)
+    return state, acquisition.run.run_id
+
+
+def _new_usage(run_id: str) -> dict:
+    return {"run_id": run_id, "total_tokens": 0, "total_cost_usd": 0.0, "llm_call_count": 0}
+
+
+async def _settle_interrupted_usage(project_id: str, usage: dict) -> None:
+    if not usage["llm_call_count"]:
+        return
+    try:
+        await store.reconcile_usage(project_id, usage)
+    except Exception:
+        # A lost acknowledgement can follow a committed transaction. Retry
+        # only settlement, with precisely the same receipt, never the call.
+        await store.reconcile_usage(project_id, usage)
+
+
 @app.post("/projects/{project_id}/phase", dependencies=[Depends(require_operator_auth)])
 async def run_single_phase_endpoint(project_id: str, req: RunPhaseRequest):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
-    await _ensure_project_not_running(project_id)
+    state, run_id = await _reserve_manual_phase(project_id, req.phase)
+    project_id = state.project_id
+    usage = _new_usage(run_id)
+    state._phase_usage = usage
+    running.add(project_id)
+    try:
+        async with workflow_run_state.manual_phase_lease(run_id, project_id):
+            if not await workflow_run_state.mark_run_running(run_id, current_phase=req.phase):
+                raise HTTPException(409, "Manual phase reservation expired.")
+            async with workflow_run_state.workflow_owner(run_id, project_id):
+                result = await _execute_manual_phase(state, req)
+            if result["status"] == PhaseStatus.COMPLETED.value:
+                terminal = await workflow_run_state.mark_run_succeeded(run_id, current_phase=req.phase)
+            else:
+                terminal = await workflow_run_state.mark_run_failed(
+                    run_id, current_phase=req.phase, error="Manual phase did not complete."
+                )
+            if terminal is None:
+                raise HTTPException(409, "Manual phase reservation expired.")
+            return result
+    except BaseException:
+        # Even if the lease was lost, a response may already have incurred
+        # usage. Never give an expired writer authority over phase outputs.
+        try:
+            await _settle_interrupted_usage(project_id, usage)
+        finally:
+            await _safe_mark_workflow_run(
+                workflow_run_state.mark_run_failed, run_id, error="Manual phase interrupted."
+            )
+        raise
+    finally:
+        state._phase_usage = None
+        running.discard(project_id)
+
+
+async def _execute_manual_phase(state: ProjectState, req: RunPhaseRequest):
+    project_id = state.project_id
     expected_base_generation_id = await _current_generation_id(state)
     state.analysis_generation_id = ""
 
@@ -1100,7 +1220,10 @@ async def run_single_phase_endpoint(project_id: str, req: RunPhaseRequest):
     ):
         with observability.trace_phase(project_id, req.phase, {"trigger": "manual"}):
             updated = await run_phase_node(state, req.phase)
-    await store.save(updated)
+    if state._phase_usage and state._phase_usage["llm_call_count"]:
+        from policy import log_policy_event
+        log_policy_event(updated, "manual_usage_saved", dict(state._phase_usage))
+    await _save_checkpoint(updated, expected_base_generation_id)
     if is_workflow_complete(updated):
         await _accept_completed_analysis(updated, expected_base_generation_id)
     phase_status = updated.phase_status.get(req.phase)
@@ -1111,11 +1234,9 @@ async def run_single_phase_endpoint(project_id: str, req: RunPhaseRequest):
 
 
 @app.patch("/projects/{project_id}/input", dependencies=[Depends(require_operator_auth)])
+@_project_edit
 async def patch_project_input(project_id: str, req: PatchProjectInputRequest):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
-    await _ensure_project_not_running(project_id)
+    state = await _load_idle_project(project_id)
 
     updates = req.model_dump(exclude_unset=True)
     if not updates:
@@ -1180,15 +1301,13 @@ async def patch_project_input(project_id: str, req: PatchProjectInputRequest):
 
 
 @app.patch("/projects/{project_id}/phase-output/{phase}", dependencies=[Depends(require_operator_auth)])
+@_project_edit
 async def patch_phase_output(project_id: str, phase: str, payload: Any = Body(...)):
     phase = phase.strip().lower()
     if phase not in EDITABLE_PHASES:
         raise HTTPException(400, f"phase must be one of {sorted(EDITABLE_PHASES)}")
 
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
-    await _ensure_project_not_running(project_id)
+    state = await _load_idle_project(project_id)
 
     validated, changed_field_paths = _validate_phase_payload(phase, payload)
     if phase == "strategy":
@@ -1220,11 +1339,9 @@ async def patch_phase_output(project_id: str, phase: str, payload: Any = Body(..
 
 
 @app.post("/projects/{project_id}/imports/csv", dependencies=[Depends(require_operator_auth)])
+@_project_edit
 async def import_csv(project_id: str, req: CSVImportRequest):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
-    await _ensure_project_not_running(project_id)
+    state = await _load_idle_project(project_id)
 
     connector = CONNECTOR_REGISTRY.get("csv")
     if connector is None:
@@ -1290,21 +1407,38 @@ async def check_phase_gate(project_id: str, phase: str):
     return check_gate(state, phase)
 
 
-@app.get("/projects/{project_id}/report")
-async def get_report(project_id: str):
+def _report_awaits_acceptance(state: ProjectState) -> bool:
+    # STALE, FAILED and other phase labels cannot establish provenance.
+    # An accepted historical copy may remain readable after a display edit.
+    return bool(
+        state.report and state.effective_input_snapshot_id and not state.analysis_generation_id
+        and not (state._accepted_history and state.phase_status.get("report") == PhaseStatus.STALE)
+    )
+
+
+async def _load_delivery_state(project_id: str) -> ProjectState:
     state = await store.load(project_id)
     if not state:
         raise HTTPException(404, "Project not found")
+    if _report_awaits_acceptance(state):
+        raise HTTPException(409, "Analysis not accepted for this input. Review before delivery.")
+    return state
+
+
+@app.get("/projects/{project_id}/report")
+async def get_report(project_id: str):
+    state = await _load_delivery_state(project_id)
     if not state.report:
         raise HTTPException(404, "Report not generated yet")
-    return {"report": state.report}
+    return {
+        "report": state.report,
+        "report_freshness": report_freshness.report_freshness_manifest(state),
+    }
 
 
 @app.get("/projects/{project_id}/export/{fmt}")
 async def export_project(project_id: str, fmt: str):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
+    state = await _load_delivery_state(project_id)
 
     fmt = fmt.strip().lower()
     if fmt == "docx":
@@ -1326,9 +1460,7 @@ async def export_project(project_id: str, fmt: str):
 
 @app.get("/projects/{project_id}/export")
 async def export_project_profile(project_id: str, profile: str = "report", format: str | None = None):
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "Project not found")
+    state = await _load_delivery_state(project_id)
     if not format:
         raise HTTPException(400, "format is required")
 
@@ -1353,7 +1485,9 @@ async def list_projects():
 
 
 @app.delete("/projects/{project_id}", dependencies=[Depends(require_operator_auth)])
+@_project_edit
 async def delete_project(project_id: str):
+    await _ensure_project_not_running(project_id)
     ok = await store.delete(project_id)
     if ok:
         delete_project_uploads(project_id)
@@ -1638,17 +1772,16 @@ async def kill_project(project_id: str, req: KillSwitchRequest):
     This is the deterministic enforcement primitive — the LLM cannot
     disarm or bypass it. Returns 200 even if the project is already
     halted (idempotent)."""
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "project not found")
+    async with store.edit_operator_controls(project_id) as state:
+        if not state:
+            raise HTTPException(404, "project not found")
 
-    from policy import trigger_kill_switch, log_policy_event
-    trigger_kill_switch(state, reason=req.reason, triggered_by=req.triggered_by)
-    log_policy_event(state, "kill_switch_triggered", {
-        "reason": req.reason,
-        "triggered_by": req.triggered_by,
-    })
-    await store.save(state)
+        from policy import trigger_kill_switch, log_policy_event
+        trigger_kill_switch(state, reason=req.reason, triggered_by=req.triggered_by)
+        log_policy_event(state, "kill_switch_triggered", {
+            "reason": req.reason,
+            "triggered_by": req.triggered_by,
+        })
 
     return {
         "project_id": project_id,
@@ -1672,22 +1805,21 @@ async def set_risk_classification(project_id: str, req: RiskClassificationReques
     if req.classification not in valid:
         raise HTTPException(400, f"classification must be one of {valid}")
 
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "project not found")
+    async with store.edit_operator_controls(project_id) as state:
+        if not state:
+            raise HTTPException(404, "project not found")
 
-    state.risk_classification = req.classification
-    state.risk_classification_rationale = req.rationale
-    state.risk_classification_set_by = req.set_by
+        state.risk_classification = req.classification
+        state.risk_classification_rationale = req.rationale
+        state.risk_classification_set_by = req.set_by
 
-    from policy import log_policy_event
-    log_policy_event(state, "risk_classification_set", {
-        "classification": req.classification,
-        "rationale": req.rationale,
-        "set_by": req.set_by,
-    })
-    ensure_decision_objects(state, trigger="api.risk_classification")
-    await store.save(state)
+        from policy import log_policy_event
+        log_policy_event(state, "risk_classification_set", {
+            "classification": req.classification,
+            "rationale": req.rationale,
+            "set_by": req.set_by,
+        })
+        ensure_decision_objects(state, trigger="api.risk_classification")
 
     return {
         "project_id": project_id,
@@ -1730,27 +1862,26 @@ async def set_budget_caps(project_id: str, req: BudgetCapsRequest):
     """Update budget caps for a project. Only fields provided in the
     request are updated; omitted fields keep their existing values.
     Caps cannot be set below current consumption."""
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "project not found")
+    async with store.edit_operator_controls(project_id) as state:
+        if not state:
+            raise HTTPException(404, "project not found")
 
-    caps = state.budget_caps
-    consumed = state.budget_consumed
+        caps = state.budget_caps
+        consumed = state.budget_consumed
 
-    updates = req.dict(exclude_unset=True)
-    for key, value in updates.items():
-        if value is None:
-            continue
-        # Sanity check: cannot set cap below current consumption
-        if key == "max_total_tokens" and value < consumed.get("total_tokens", 0):
-            raise HTTPException(400, f"cannot set max_total_tokens below current consumption {consumed['total_tokens']}")
-        if key == "max_total_cost_usd" and value < consumed.get("total_cost_usd", 0.0):
-            raise HTTPException(400, f"cannot set max_total_cost_usd below current consumption {consumed['total_cost_usd']}")
-        caps[key] = value
+        updates = req.model_dump(exclude_unset=True)
+        for key, value in updates.items():
+            if value is None:
+                continue
+            # Sanity check: cannot set cap below current consumption
+            if key == "max_total_tokens" and value < consumed.get("total_tokens", 0):
+                raise HTTPException(400, f"cannot set max_total_tokens below current consumption {consumed['total_tokens']}")
+            if key == "max_total_cost_usd" and value < consumed.get("total_cost_usd", 0.0):
+                raise HTTPException(400, f"cannot set max_total_cost_usd below current consumption {consumed['total_cost_usd']}")
+            caps[key] = value
 
-    from policy import log_policy_event
-    log_policy_event(state, "budget_caps_updated", updates)
-    await store.save(state)
+        from policy import log_policy_event
+        log_policy_event(state, "budget_caps_updated", updates)
 
     return {"project_id": project_id, "caps": caps}
 
@@ -1760,26 +1891,25 @@ async def grant_approval(project_id: str, req: ApprovalRequest):
     """Grant HITL approval for a specific action on a project. Required
     for irreversible_internal actions on high-risk projects and for any
     irreversible_external action."""
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "project not found")
+    async with store.edit_operator_controls(project_id) as state:
+        if not state:
+            raise HTTPException(404, "project not found")
 
-    if state.approvals_granted is None:
-        state.approvals_granted = {}
-    state.approvals_granted[req.action] = {
-        "approved_by": req.approved_by,
-        "rationale": req.rationale,
-        "granted_at": datetime.now().isoformat(),
-    }
+        if state.approvals_granted is None:
+            state.approvals_granted = {}
+        state.approvals_granted[req.action] = {
+            "approved_by": req.approved_by,
+            "rationale": req.rationale,
+            "granted_at": datetime.now().isoformat(),
+        }
 
-    from policy import log_policy_event
-    log_policy_event(state, "approval_granted", {
-        "action": req.action,
-        "approved_by": req.approved_by,
-        "rationale": req.rationale,
-    })
-    ensure_decision_objects(state, trigger=f"api.approval:{req.action}")
-    await store.save(state)
+        from policy import log_policy_event
+        log_policy_event(state, "approval_granted", {
+            "action": req.action,
+            "approved_by": req.approved_by,
+            "rationale": req.rationale,
+        })
+        ensure_decision_objects(state, trigger=f"api.approval:{req.action}")
 
     return {"project_id": project_id, "action": req.action, "approved": True}
 
@@ -1791,50 +1921,49 @@ async def reset_breakers(project_id: str, req: ResetBreakersRequest):
     This clears the project-wide consecutive failure counter used by the
     budget gate and/or closes one or more persisted phase breakers.
     """
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "project not found")
+    async with store.edit_operator_controls(project_id) as state:
+        if not state:
+            raise HTTPException(404, "project not found")
 
-    budget_before = 0
-    budget_after = 0
-    reset_phases: list[str] = []
-
-    if req.reset_budget_failures:
-        if state.budget_consumed is None:
-            state.budget_consumed = {}
-        budget_before = state.budget_consumed.get("consecutive_failures", 0)
-        state.budget_consumed["consecutive_failures"] = 0
+        budget_before = 0
         budget_after = 0
-    else:
-        budget_after = (state.budget_consumed or {}).get("consecutive_failures", 0)
+        reset_phases: list[str] = []
 
-    if req.reset_phase_breakers:
-        if state.phase_breakers is None:
-            state.phase_breakers = {}
-        targets = [req.phase] if req.phase else list(state.phase_breakers.keys())
-        for phase_name in targets:
-            if not phase_name:
-                continue
-            state.phase_breakers[phase_name] = {
-                "state": "closed",
-                "failure_count": 0,
-                "last_failure_at": None,
-                "opened_at": None,
-            }
-            reset_phases.append(phase_name)
+        if req.reset_budget_failures:
+            if state.budget_consumed is None:
+                state.budget_consumed = {}
+            budget_before = state.budget_consumed.get("consecutive_failures", 0)
+            state.budget_consumed["consecutive_failures"] = 0
+            budget_after = 0
+        else:
+            budget_after = (state.budget_consumed or {}).get("consecutive_failures", 0)
 
-    from policy import log_policy_event
-    log_policy_event(state, "circuit_breaker_reset", {
-        "phase": req.phase or "all_persisted",
-        "reset_budget_failures": req.reset_budget_failures,
-        "reset_phase_breakers": req.reset_phase_breakers,
-        "budget_consecutive_failures_before": budget_before,
-        "budget_consecutive_failures_after": budget_after,
-        "reset_phases": reset_phases,
-        "reset_by": req.reset_by,
-        "rationale": req.rationale,
-    })
-    await store.save(state)
+        if req.reset_phase_breakers:
+            if state.phase_breakers is None:
+                state.phase_breakers = {}
+            targets = [req.phase] if req.phase else list(state.phase_breakers.keys())
+            for phase_name in targets:
+                if not phase_name:
+                    continue
+                state.phase_breakers[phase_name] = {
+                    "state": "closed",
+                    "failure_count": 0,
+                    "last_failure_at": None,
+                    "opened_at": None,
+                }
+                reset_phases.append(phase_name)
+
+        from policy import log_policy_event
+        log_policy_event(state, "circuit_breaker_reset", {
+            "phase": req.phase or "all_persisted",
+            "reset_budget_failures": req.reset_budget_failures,
+            "reset_phase_breakers": req.reset_phase_breakers,
+            "budget_consecutive_failures_before": budget_before,
+            "budget_consecutive_failures_after": budget_after,
+            "reset_phases": reset_phases,
+            "reset_by": req.reset_by,
+            "rationale": req.rationale,
+        })
 
     return {
         "project_id": project_id,
@@ -1859,6 +1988,16 @@ async def get_policy_audit(project_id: str):
         "risk_classification": state.risk_classification,
         "kill_switch_active": state.kill_switch_active,
     }
+
+
+async def _load_idle_project(project_id: str) -> ProjectState:
+    # The caller holds the edit lock against new starts. An existing worker
+    # could still finish at any point, so check it BEFORE reading its output.
+    await _ensure_project_not_running(project_id)
+    state = await store.load(project_id)
+    if not state:
+        raise HTTPException(404, "Project not found")
+    return state
 
 
 async def _ensure_project_not_running(project_id: str) -> None:
@@ -2168,13 +2307,6 @@ async def _safe_mark_workflow_run(mark_func, *args, **kwargs) -> None:
         logger.error("Unable to update workflow run state", exc_info=True)
 
 
-async def _safe_mark_workflow_job(mark_func, *args, **kwargs) -> None:
-    try:
-        await mark_func(*args, **kwargs)
-    except Exception:
-        logger.error("Unable to update workflow queue job state", exc_info=True)
-
-
 async def _drain_workflow_queue(max_jobs: int = 1):
     for _ in range(max(1, int(max_jobs or 1))):
         try:
@@ -2192,34 +2324,18 @@ async def _execute_workflow_job(job: workflow_queue.WorkflowJobRecord):
     try:
         await _run_workflow(job.project_id, job.run_id, job_id=job.job_id)
         record = await workflow_run_state.get_workflow_run(job.run_id)
-        if record and record.status == "succeeded":
-            await _safe_mark_workflow_job(workflow_queue.mark_job_succeeded, job.job_id)
-            return
-        if record and record.status == "failed":
-            await _safe_mark_workflow_job(
-                workflow_queue.mark_job_failed,
-                job.job_id,
-                error=record.error_summary or "Workflow run failed.",
-            )
+        # run_state closes the job and its run in a single transaction. Never
+        # compensate a failed commit by writing just one of those records.
+        if record and record.status in workflow_run_state.TERMINAL_RUN_STATUSES:
             return
         await _safe_mark_workflow_run(
             workflow_run_state.mark_run_failed,
             job.run_id,
-            error="Workflow job finished without a terminal run state.",
-        )
-        await _safe_mark_workflow_job(
-            workflow_queue.mark_job_failed,
-            job.job_id,
             error="Workflow job finished without a terminal run state.",
         )
     except Exception as exc:
         logger.error("Workflow queue job failed unexpectedly", exc_info=True)
-        await _safe_mark_workflow_run(
-            workflow_run_state.mark_run_failed,
-            job.run_id,
-            error=exc,
-        )
-        await _safe_mark_workflow_job(workflow_queue.mark_job_failed, job.job_id, error=exc)
+        await _safe_mark_workflow_run(workflow_run_state.mark_run_failed, job.run_id, error=exc)
     finally:
         running.discard(job.project_id)
 
@@ -2255,25 +2371,19 @@ def _phase_failure_detail_value(detail, key: str) -> str:
 
 
 async def _run_workflow(project_id: str, run_id: str | None = None, *, job_id: str = ""):
-    """Run a workflow inside a telemetry run scope.
-
-    The scope binds project/run/job identity and opens (then reconciles) one
-    telemetry run, without threading a parameter through the orchestrator's phase
-    functions. With telemetry off it costs one context-variable set and a no-op
-    session; `_run_workflow_sequence_for_run` below is the previous body,
-    unmodified.
-    """
+    """Bind telemetry and write ownership to the same worker task."""
     async with telemetry_scope(
         entry_point=ENTRY_POINT_API_WORKFLOW_RUN,
         project_id=project_id,
         run_id=run_id or "",
         job_id=job_id,
     ):
-        await _run_workflow_sequence_for_run(project_id, run_id)
+        async with workflow_run_state.workflow_owner(run_id, project_id):
+            await _run_workflow_sequence_for_run(project_id, run_id)
 
 
 async def _current_generation_id(state: ProjectState) -> str | None:
-    pool = await store._get_pool()
+    pool = await store._project_pool()
     if pool is None:
         return None
     coherence_ready = await state_coherence.schema_available(pool)
@@ -2291,12 +2401,55 @@ async def _current_generation_id(state: ProjectState) -> str | None:
     return str(current["id"]) if current is not None else None
 
 
+async def _save_checkpoint(state: ProjectState, expected_base: str | None) -> None:
+    if store.DATABASE_URL and is_workflow_complete(state):
+        await store.save(state, pending_acceptance={
+            "base": expected_base,
+            "snapshot": state_coherence.effective_input_identity(state).snapshot_id,
+            "workflow": state_coherence.workflow_fingerprint(state, code_version=APP_VERSION),
+        })
+    else:
+        await store.save(state, checkpoint=True)
+
+
+def _has_acceptance_receipt(state: ProjectState) -> bool:
+    receipt = state._pending_acceptance
+    return bool(
+        receipt and "base" in receipt
+        and receipt.get("snapshot") == state.effective_input_snapshot_id
+        and receipt.get("workflow") == state_coherence.workflow_fingerprint(state, code_version=APP_VERSION)
+        and state_coherence.is_complete_analysis(state)
+    )
+
+
+async def _retry_completed_analysis(state: ProjectState) -> None:
+    """POST /run may finish a pending acceptance, never rerun its phases."""
+    if not _has_acceptance_receipt(state):
+        raise HTTPException(409, "Analysis not accepted. Review the input and completed phases.")
+    receipt = state._pending_acceptance
+    pool = await store._project_pool()
+    current = await state_coherence.current_generation(
+        pool, state.project_id, state_coherence.primary_decision_id(state)
+    )
+    if current and state_coherence.matches_interrupted_promotion(current, state, receipt):
+        # Promotion committed but saving the working copy failed. Rebind
+        # the exact accepted result instead of creating a duplicate.
+        state.analysis_generation_id = str(current["id"])
+        await store.save(state, rebind=True)
+    elif (str(current["id"]) if current else None) == receipt["base"]:
+        await _accept_completed_analysis(state, receipt["base"])
+    else:
+        raise HTTPException(409, "The accepted analysis changed. Review the pending result.")
+    if not state.analysis_generation_id:
+        raise HTTPException(409, "The input changed during acceptance. Review the pending result.")
+
+
 async def _accept_completed_analysis(
     state: ProjectState,
     expected_base_generation_id: str | None,
 ) -> None:
     """Validate and atomically accept one explicitly requested completed run."""
-    pool = await store._get_pool()
+    pool = await store._project_pool()
     if pool is None:
         await store.save(state)
         return
@@ -2318,25 +2471,20 @@ async def _accept_completed_analysis(
     )
     try:
         await state_coherence.validate_candidate(pool, candidate.generation_id)
-        await state_coherence.promote_candidate(
-            pool,
-            candidate.generation_id,
-            expected_base_generation_id=expected_base_generation_id,
-        )
+        state.analysis_generation_id = candidate.generation_id
+        state.effective_input_snapshot_id = candidate.snapshot_id
+        await store.save(state, promotion=candidate)
     except Exception:
         try:
             await state_coherence.abandon_candidate(
                 pool, candidate.generation_id, failed=True
             )
         except state_coherence.StateCoherenceError:
-            # Promotion may already have committed before a later persistence
-            # failure; accepted generations are intentionally immutable.
+            # A lost commit acknowledgement may hide a successful transaction.
+            # Never demote an already accepted generation.
             pass
         state.analysis_generation_id = ""
         raise
-    state.analysis_generation_id = candidate.generation_id
-    state.effective_input_snapshot_id = candidate.snapshot_id
-    await store.save(state)
 
 
 async def _run_workflow_sequence_for_run(project_id: str, run_id: str | None = None):
@@ -2353,30 +2501,47 @@ async def _run_workflow_sequence_for_run(project_id: str, run_id: str | None = N
                 )
             return
         current_phase = state.current_phase or ""
+        if run_id:
+            # Recovery may have closed the run after the job was claimed.
+            started = await workflow_run_state.mark_run_running(run_id, current_phase=current_phase)
+            if started is None:
+                return
         expected_base_generation_id = await _current_generation_id(state)
         state.analysis_generation_id = ""
-        if run_id:
-            await _safe_mark_workflow_run(
-                workflow_run_state.mark_run_running,
-                run_id,
-                current_phase=current_phase,
-            )
+
+        async def require_active_run() -> None:
+            # A phase may outlive its run. Stop at this boundary instead of
+            # writing its output over a replacement or starting another phase.
+            if run_id and await workflow_run_state.mark_run_phase(run_id, current_phase) is None:
+                raise workflow_run_state.WorkflowRunStateError("Workflow run is no longer active.")
+
+        # Only this run's unsettled delta. A run may span many paid phases.
+        usage = dict(_new_usage(run_id), batch=0) if run_id else None
+        state._phase_usage = usage
 
         async def persist_workflow_state(updated_state: ProjectState) -> None:
             nonlocal current_phase
             current_phase = updated_state.current_phase or current_phase
-            if run_id:
-                await _safe_mark_workflow_run(
-                    workflow_run_state.mark_run_phase,
-                    run_id,
-                    current_phase,
-                )
-            await store.save(updated_state)
+            await require_active_run()
+            if usage and usage["llm_call_count"]:
+                from policy import log_policy_event
+                # The receipt and the updated budget commit together. If the
+                # acknowledgement is lost, settlement finds the receipt.
+                log_policy_event(updated_state, "workflow_usage_saved", dict(usage))
+            await _save_checkpoint(updated_state, expected_base_generation_id)
+            if usage and usage["llm_call_count"]:
+                usage.update(_new_usage(run_id), batch=usage["batch"] + 1)
 
-        with observability.trace_phase(project_id, "full_workflow", {"trigger": "api"}):
-            final_state = await run_workflow_sequence(state, persist_state=persist_workflow_state)
+        try:
+            with observability.trace_phase(project_id, "full_workflow", {"trigger": "api"}):
+                final_state = await run_workflow_sequence(state, persist_state=persist_workflow_state)
+        finally:
+            state._phase_usage = None
+            if usage:
+                await _settle_interrupted_usage(project_id, usage)
         current_phase = final_state.current_phase or current_phase
         if is_workflow_complete(final_state):
+            await require_active_run()
             await _accept_completed_analysis(final_state, expected_base_generation_id)
             if run_id:
                 await _safe_mark_workflow_run(

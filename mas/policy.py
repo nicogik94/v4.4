@@ -469,10 +469,20 @@ def record_consumption_to_state(state, tokens: int, cost_usd: float, success: bo
     consumed_dict["total_tokens"] = consumed_dict.get("total_tokens", 0) + tokens
     consumed_dict["total_cost_usd"] = consumed_dict.get("total_cost_usd", 0.0) + cost_usd
     consumed_dict["llm_call_count"] = consumed_dict.get("llm_call_count", 0) + 1
+    usage = getattr(state, "_phase_usage", None)
+    if usage is not None:
+        usage["total_tokens"] += tokens
+        usage["total_cost_usd"] += cost_usd
+        usage["llm_call_count"] += 1
+    pending = getattr(state, "_pending_failure_times", None)
     if success:
         consumed_dict["consecutive_failures"] = 0
+        if pending is not None:
+            pending.clear()
     else:
         consumed_dict["consecutive_failures"] = consumed_dict.get("consecutive_failures", 0) + 1
+        if pending is not None:
+            pending.append(time.time())
 
 
 def start_wall_clock(state) -> None:

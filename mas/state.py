@@ -3,7 +3,7 @@ v4 Multi-Agent System — State Models (Shared Blackboard)
 All project data flows through this typed state. Each agent reads scoped slices and writes structured outputs.
 """
 from __future__ import annotations
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 from typing import Optional, Any, get_args, get_origin
 from datetime import datetime
 from enum import Enum
@@ -1491,6 +1491,25 @@ class ProjectState(BaseModel):
     # The operator and any compliance reviewer reads this to verify
     # the deterministic enforcement layer worked correctly.
     policy_audit_log: list[dict] = Field(default_factory=list)
+
+    # Append-only prefix already observed by this working copy. Never serialized
+    # into snapshots, reports or analysis fingerprints. None for offline inputs.
+    _stored_policy_events: int | None = PrivateAttr(default=None)
+    # Only full snapshot saves advance this revision. Operator-only changes
+    # can still be reconciled into a working copy of the same revision.
+    _edit_revision: int = PrivateAttr(default=0)
+    # Sticky on a detached copy, including changes observed between attempts.
+    _analysis_input_changed: bool = PrivateAttr(default=False)
+    # Usage accrued since this worker's last durable checkpoint. Never
+    # difference the project totals, which include concurrent settlements.
+    _phase_usage: dict | None = PrivateAttr(default=None)
+    # Local suffix only. An operator can reset failures during an attempt.
+    _pending_failure_times: list[float] = PrivateAttr(default_factory=list)
+    # Storage-only receipt, never part of the public state or generation hash.
+    _pending_acceptance: dict | None = PrivateAttr(default=None)
+    # Only the storage layer may attest that a stale report was previously
+    # accepted for the same substantive inputs.
+    _accepted_history: bool = PrivateAttr(default=False)
 
     @model_validator(mode="before")
     @classmethod

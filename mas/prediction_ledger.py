@@ -943,6 +943,9 @@ async def sync_predictions(state: Any, *, pool: Any = None) -> dict[str, Any]:
     try:
         pool = pool if pool is not None else await _pool()
         if pool is None:
+            from runtime.run_state import lock_active_workflow
+
+            await lock_active_workflow(None, project_id)
             result = _memory_sync(project_id, predictions, keep_keys, ledger)
         else:
             result = await _pg_sync(pool, project_id, predictions, keep_keys, ledger)
@@ -1019,9 +1022,12 @@ async def withdraw_predictions(state: Any, *, reason: str, pool: Any = None) -> 
     project_id = _text(getattr(state, "project_id", ""))
     if not getattr(state, "prediction_ledger", None) or not project_id:
         return {"status": "skipped"}
+    from runtime.run_state import lock_active_workflow
+
     try:
         pool = pool if pool is not None else await _pool()
         if pool is None:
+            await lock_active_workflow(None, project_id)
             superseded = []
             for key, row in _memory_rows.get(project_id, {}).items():
                 if row["status"] == STATUS_PENDING:
@@ -1029,7 +1035,8 @@ async def withdraw_predictions(state: Any, *, reason: str, pool: Any = None) -> 
                     row["superseded_at"] = datetime.now(timezone.utc)
                     superseded.append(key)
         else:
-            async with _acquire(pool) as conn:
+            async with _acquire(pool) as conn, conn.transaction():
+                await lock_active_workflow(conn, project_id)
                 superseded = [row["prediction_key"] for row in await conn.fetch(_SUPERSEDE_SQL, project_id, [])]
     except Exception as exc:
         logger.warning(f"withdrawing predictions failed for {project_id}: {type(exc).__name__}")
@@ -1154,6 +1161,9 @@ async def _pg_sync(
     created, reinstated, updated, superseded, skipped_manual = [], [], [], [], []
     async with _acquire(pool) as conn:
         async with conn.transaction():
+            from runtime.run_state import lock_active_workflow
+
+            await lock_active_workflow(conn, project_id)
             manual = {row["hypothesis_id"] for row in await conn.fetch(_MANUALLY_RESOLVED_SQL, project_id)}
             to_write = []
             for prediction in predictions:

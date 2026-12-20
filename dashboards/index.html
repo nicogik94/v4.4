@@ -4120,7 +4120,7 @@ const resolveApiBase = () => {
 };
 
 let apiConfig = resolveApiBase();
-let API_BASE = normalizeApiBase(apiConfig.url);
+const API_BASE = normalizeApiBase(apiConfig.url);
 const apiUrl = () => API_BASE;
 
 let currentConnState = 'connecting';
@@ -4152,19 +4152,35 @@ function updateConnStatus(stateStr) {
 }
 function applyApiBaseInput(refreshAfter = true) {
   const input = $('api-url');
+  if (input?.disabled) return;
   const next = normalizeApiBase(input?.value);
   if (!next) {
     if (input) input.value = API_BASE;
     toast('API base URL is required.', 'err');
     return;
   }
-  API_BASE = next;
+  if (next !== API_BASE) {
+    if (!confirm('Switch API server? This reloads the dashboard and discards unsaved drafts.')) {
+      input.value = API_BASE;
+      return;
+    }
+    // Switch servers in a fresh document. A form, draft or late response
+    // from this server must never acquire a new origin, even for the same ID.
+    const url = new URL(window.location.href);
+    url.searchParams.delete('api');
+    localStorage.setItem(API_BASE_STORAGE_KEY, next);
+    // Avoid a second change event if Enter also moves focus off the input.
+    if (url.href !== window.location.href) window.history.replaceState(null, '', url.href);
+    input.disabled = true;
+    window.location.reload();
+    return;
+  }
   apiConfig = { url: next, source: 'manual' };
   localStorage.setItem(API_BASE_STORAGE_KEY, next);
   if (input) input.value = next;
   healthPassing = false;
   updateConnStatus('connecting');
-  if (refreshAfter) refresh();
+  if (refreshAfter) refreshNow();
 }
 if ($('api-url')) $('api-url').value = API_BASE;
 updateConnStatus('connecting');
@@ -4173,7 +4189,9 @@ async function handleApiError(path, r) {
   console.error(`Endpoint failed: ${path} → ${r.status}`);
   if (healthPassing) updateConnStatus('partial');
   else updateConnStatus('unavailable');
-  throw new Error(`${path} → ${r.status}: ${await r.text().catch(() => '')}`);
+  const error = new Error(`${path} → ${r.status}: ${await r.text().catch(() => '')}`);
+  error.status = r.status;
+  throw error;
 }
 
 async function handleNetworkError(path, e) {
@@ -4183,19 +4201,44 @@ async function handleNetworkError(path, e) {
   throw e;
 }
 
-async function apiGet(path) {
+// Bound the whole read, including decoding the response body. Racing the
+// deadline releases the refresh even if a transport ignores cancellation.
+async function readWithDeadline(read, ms = 8000) {
+  const controller = new AbortController();
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('Read timed out'));
+      controller.abort();
+    }, ms);
+  });
   try {
-    const r = await fetch(apiUrl() + path);
-    if (!r.ok) return handleApiError(path, r);
-    return await r.json();
-  } catch (e) {
-    return handleNetworkError(path, e);
+    return await Promise.race([read(controller.signal), timeout]);
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+async function apiGet(path, signal) {
+  const read = async signal => {
+    try {
+      const r = await fetch(apiUrl() + path, { signal });
+      if (signal.aborted) throw new Error('Read cancelled');
+      if (!r.ok) return handleApiError(path, r);
+      return await r.json();
+    } catch (e) {
+      if (signal.aborted) throw e;
+      return handleNetworkError(path, e);
+    }
+  };
+  // Project details already share a deadline and cancellation signal.
+  return signal ? read(signal) : readWithDeadline(read);
 }
 async function apiPost(path, body, extraHeaders) {
   try {
+    const signal = path.endsWith('/kill') ? AbortSignal.timeout?.(15000) : undefined;
     const r = await fetch(apiUrl() + path, {
-      method: 'POST',
+      method: 'POST', signal,
       headers: { 'Content-Type': 'application/json', ...(extraHeaders || {}) },
       body: JSON.stringify(body || {}),
     });
@@ -4315,6 +4358,10 @@ const state = {
   projectFilter: '',
   learningEngine: null,
   refreshTimer: null,
+  refreshRequest: null,
+  projectRequest: null,
+  killModal: null,
+  killRequests: new Map(),
   // Project-scoped data, loaded when a project is selected.
   project: null,                 // { fullState, budget, workspace, audit }
   // Decision plane state.
@@ -4584,42 +4631,44 @@ async function onHashChange() {
   const { projectId, tab } = parseHash();
   const validTab = normalizeWorkspaceTab(tab);
   const projectChanged = projectId !== state.selectedProjectId;
-  const tabChanged = validTab !== state.activeTab;
 
   state.selectedProjectId = projectId;
   state.activeTab = validTab;
 
   if (projectChanged) {
     // Reset project-scoped state whenever project changes.
+    state.selection = Symbol('selection');
     state.project = null;
+    state.projectRequest = null;
+    state.refreshRequest = null;
+    if (state.killModal) closeKillModal();
+    if (state.palette?.open) closePalette();
     state.dp = { events: [], filter: 'all', selectedEventId: null, cursorFrom: null, cursorTo: null, diff: null, approvals: [], policyDecisions: [] };
     state.roi = freshRoiState();
+    // Retire both panes synchronously, before waiting for the new project.
+    if (projectId) renderMain();
   }
 
   renderProjects();
 
   if (projectId) {
-    if (projectChanged) await loadProject(projectId);
-    // Re-resolve the requested tab once the project type is known (a cold deep
-    // link to the Automation ROI tab cannot be validated before the load).
-    state.activeTab = normalizeWorkspaceTab(tab);
+    if (projectChanged && !(await loadProject(projectId))) return;
     renderMain();
-    if ((state.activeTab === 'overview' || state.activeTab === 'trace') && state.project) {
+    const project = state.project;
+    const activeTab = state.activeTab;
+    if (!project?.fullState || project.loadingDetails) return;
+    if (activeTab === 'overview' || activeTab === 'trace') {
       await loadDecisionPlane(projectId);
-      renderMain();
-    }
-    if (state.activeTab === 'workflow' && state.project && !state.project.calibration) {
+    } else if (activeTab === 'workflow' && !project.calibration) {
       await loadCalibration(projectId);
-      renderMain();
-    }
-    if (state.activeTab === 'report' && state.project && state.project.report == null) {
+    } else if (activeTab === 'report' && project.report == null) {
       await loadReport(projectId);
-      renderMain();
-    }
-    if (state.activeTab === AUTOMATION_ROI_TAB && state.project && state.roi.workspace == null && !state.roi.error) {
+    } else if (activeTab === AUTOMATION_ROI_TAB && state.roi.workspace == null && !state.roi.error) {
       await loadAutomationRoiWorkspace(projectId);
-      renderMain();
+    } else {
+      return;
     }
+    if (project === state.project && activeTab === state.activeTab) renderMain();
   } else {
     renderMain();
   }
@@ -4631,12 +4680,11 @@ window.addEventListener('hashchange', onHashChange);
    ═══════════════════════════════════════════════════════════════════════ */
 async function fetchRuntimeDiagnostic(path) {
   try {
-    const controller = new AbortController();
-    const id = setTimeout(() => controller.abort(), 5000);
-    const r = await fetch(apiUrl() + path, { signal: controller.signal });
-    clearTimeout(id);
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return { ok: true, body: await r.json() };
+    return await readWithDeadline(async signal => {
+      const r = await fetch(apiUrl() + path, { signal });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return { ok: true, body: await r.json() };
+    }, 5000);
   } catch (error) {
     return { ok: false, error };
   }
@@ -4805,12 +4853,14 @@ function syncRuntimeHealthPanel() {
   if (next) panel.replaceWith(next);
 }
 async function loadHealth() {
+  const request = state.healthRequest = Symbol('health');
   updateConnStatus('connecting');
   const [health, preflight, readiness] = await Promise.all([
     fetchRuntimeDiagnostic('/health'),
     fetchRuntimeDiagnostic('/runtime/preflight'),
     fetchRuntimeDiagnostic('/runtime/release-readiness'),
   ]);
+  if (state.healthRequest !== request) return;
   state.runtimeDiagnostics = { health, preflight, readiness, updatedAt: new Date().toISOString() };
   if (health.ok) {
     const h = health.body || {};
@@ -4948,10 +4998,12 @@ function renderPortfolioFilterControl(context = 'portfolio') {
    (GET /predictions/due-summary). Optional: an error leaves the counter hidden
    and never blocks the project list. */
 async function loadPredictionDueSummary() {
+  const request = state.predictionRequest = Symbol('predictions');
   try {
-    state.predictionDue = await apiGet('/predictions/due-summary');
+    const due = await apiGet('/predictions/due-summary');
+    if (state.predictionRequest === request) state.predictionDue = due;
   } catch {
-    state.predictionDue = null;
+    if (state.predictionRequest === request) state.predictionDue = null;
   }
 }
 
@@ -4972,14 +5024,17 @@ function renderPredictionDueCount() {
 }
 
 async function loadProjects() {
+  const request = state.queueRequest = Symbol('queue');
   try {
     state.portfolioDeltasError = null;
     const [queue] = await Promise.all([apiGet('/projects/queue'), loadPredictionDueSummary()]);
+    if (state.queueRequest !== request) return;
     state.projects = Array.isArray(queue) ? queue : [];
     state.portfolioDeltas = [];
     renderProjects();
     if (!state.selectedProjectId) renderMain();
   } catch (e) {
+    if (state.queueRequest !== request) return;
     state.projects = [];
     state.portfolioDeltas = [];
     state.portfolioDeltasError = e;
@@ -5057,14 +5112,15 @@ function renderProjects() {
    Learning Engine summary (sidebar rail)
    ═══════════════════════════════════════════════════════════════════════ */
 async function loadLearningEngine() {
+  const request = state.learningRequest = Symbol('learning');
   try {
     const [priors, deltas] = await Promise.all([
       apiGet('/calibration/priors').catch(() => null),
       apiGet('/calibration/deltas').catch(() => null),
     ]);
-    renderLearningEngineFallback(priors, deltas);
+    if (state.learningRequest === request) renderLearningEngineFallback(priors, deltas);
   } catch {
-    renderLearningEngineFallback(null, null);
+    if (state.learningRequest === request) renderLearningEngineFallback(null, null);
   }
 }
 
@@ -5104,10 +5160,27 @@ function renderLearningEngineFallback(priors, deltas) {
    Project-scoped loaders
    ═══════════════════════════════════════════════════════════════════════ */
 async function loadProject(pid) {
+  if (!pid || pid !== state.selectedProjectId) return false;
+  const request = Symbol('project');
+  const stopAtStart = state.killRequests?.get(pid);
+  state.projectRequest = request;
+  const isCurrent = () => pid === state.selectedProjectId && state.projectRequest === request;
+  const editingRoi = () => state.roi?.busy && state.activeTab === AUTOMATION_ROI_TAB;
+  // Include the required state read. A missing state must unblock the next
+  // automatic cycle even if all the optional reads have already finished.
+  const details = new AbortController();
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('Project details timed out'));
+      details.abort();
+    }, 8000);
+  });
   try {
-    const optionalGet = (path) => apiGet(path)
-      .then(data => ({ data, error: null }))
-      .catch(error => ({ data: null, error }));
+    const get = path => Promise.race([apiGet(path, details.signal), deadline]);
+    const optionalGet = path => get(path).then(
+      data => ({ data, error: null }), error => ({ data: null, error }),
+    );
     const [
       fullState,
       budgetRes,
@@ -5118,7 +5191,19 @@ async function loadProject(pid) {
       clarificationsRes,
       overviewRes,
     ] = await Promise.all([
-      apiGet(`/projects/${pid}/state`),
+      get(`/projects/${pid}/state`).then(project => {
+        if (!isCurrent()) return false;
+        if (editingRoi()) return false;
+        if (project?.project_id !== pid) throw new Error('Project identity mismatch');
+        // Publish only the stop action until the workspace is ready. Keep an
+        // existing workspace mounted during a refresh of the same project.
+        if (state.project?.fullState?.project_id !== pid) {
+          state.project = { fullState: project, loadingDetails: true };
+          renderMain();
+          if (state.palette?.open) renderPalette();
+        }
+        return project;
+      }),
       optionalGet(`/projects/${pid}/budget`),
       optionalGet(`/projects/${pid}/workspace`),
       optionalGet(`/projects/${pid}/policy-audit`),
@@ -5127,6 +5212,16 @@ async function loadProject(pid) {
       optionalGet(`/projects/${pid}/clarifications`),
       optionalGet(`/projects/${pid}/overview`),
     ]);
+    if (!isCurrent()) return false;
+    if (editingRoi() || !fullState) return false;
+    // A read started before a failed POST cannot resolve its outcome.
+    if (stopAtStart?.status === 'unknown' && state.killRequests?.get(pid) === stopAtStart) {
+      state.killRequests.delete(pid);
+    }
+    if (auditRes.data?.project_id && auditRes.data.project_id !== pid) {
+      auditRes.data = null;
+      auditRes.error = new Error('Policy audit project identity mismatch');
+    }
     state.project = {
       fullState,
       budget: budgetRes.data,
@@ -5146,21 +5241,53 @@ async function loadProject(pid) {
       overview: overviewRes.data,
       overviewError: overviewRes.error,
       report: null,
+      reportStatus: fullState.report_awaiting_acceptance ? 'blocked' : null,
+      reportFreshnessWarning: '',
     };
+    // A refresh can supersede the initial deep-link request. Whichever
+    // load wins now knows the project type and can validate the latest tab.
+    const route = parseHash();
+    if (route.projectId === pid) state.activeTab = normalizeWorkspaceTab(route.tab);
+    if (state.palette?.open) renderPalette();
   } catch (e) {
+    if (!isCurrent()) return false;
+    if (editingRoi()) return false;
     state.project = { error: e.message };
     toast('Could not load project: ' + e.message, 'err');
+  } finally {
+    clearTimeout(timer);
+    details.abort();
+    if (isCurrent()) state.projectRequest = null;
   }
+  return true;
 }
 
 async function loadReport(pid) {
-  if (!state.project) return;
+  const project = state.project;
+  if (!project || pid !== state.selectedProjectId) return;
+  // A refresh or a project switch can supersede an in-flight request.
+  const request = Symbol('report');
+  project.reportRequest = request;
+  const isCurrent = () => project === state.project && pid === state.selectedProjectId && project.reportRequest === request;
   try {
     const res = await apiGet(`/projects/${pid}/report`);
-    state.project.report = res?.report || '';
+    if (!isCurrent()) return;
+    project.report = res?.report || '';
+    project.reportStatus = 'ready';
+    project.reportFreshnessWarning = res?.report_freshness?.warning || '';
   } catch (e) {
-    state.project.report = null; // 404 = not generated yet
+    if (!isCurrent()) return;
+    project.report = null;
+    // Only an authoritative response can clear a known acceptance block.
+    if (e.status === 409) {
+      project.reportStatus = 'blocked';
+      // Retire a preview cached before the server revoked delivery.
+      if (project.fullState) project.fullState.report = null;
+    } else if (e.status === 404) project.reportStatus = 'missing';
+    else if (project.reportStatus !== 'blocked') project.reportStatus = 'unavailable';
+    project.reportFreshnessWarning = '';
   }
+  if (state.palette?.open) renderPalette();
 }
 
 /* ───────────────────────────────────────────────────────────────────────
@@ -5169,7 +5296,10 @@ async function loadReport(pid) {
    All fetches are fail-soft so the DB-not-configured case renders cleanly.
    ─────────────────────────────────────────────────────────────────────── */
 async function loadCalibration(pid) {
-  if (!state.project) return;
+  const project = state.project;
+  if (!project || pid !== state.selectedProjectId) return;
+  const request = Symbol('calibration');
+  project.calibrationRequest = request;
   const [projectCalibRes, priorsRes, frameworkRes, predictionsRes] = await Promise.all([
     apiGet(`/projects/${pid}/calibration`)
       .then(data => ({ data, error: null }))
@@ -5184,7 +5314,8 @@ async function loadCalibration(pid) {
       .then(data => ({ data, error: null }))
       .catch(error => ({ data: null, error })),
   ]);
-  state.project.calibration = {
+  if (project !== state.project || pid !== state.selectedProjectId || project.calibrationRequest !== request) return;
+  project.calibration = {
     projectCalib: projectCalibRes.data,
     projectCalibError: projectCalibRes.error,
     priors: priorsRes.data,
@@ -5237,16 +5368,30 @@ function renderMain() {
     return;
   }
 
-  // Prefer the detailed per-project state; fall back to the queue row while it's loading.
-  const proj = state.project?.fullState || state.projects.find(p => p.project_id === state.selectedProjectId);
-
-  if (!proj) {
+  // A queue row is not a loaded workspace. Keep forms and actions out of
+  // both panes until the response belongs to the selected project.
+  const proj = state.project?.fullState;
+  if (!state.project?.error && proj?.project_id !== state.selectedProjectId) {
     main.innerHTML = `
       <div class="empty-state">
         <div class="empty-icon">…</div>
         <h2><span class="loading-dots">Loading project</span></h2>
         <p>Fetching state, budget, workspace, and policy audit.</p>
       </div>`;
+    renderInspector();
+    return;
+  }
+
+  if (state.project?.loadingDetails) {
+    const stop = killSwitchView();
+    main.innerHTML = `
+      <div class="empty-state" data-workspace-project="${escapeHtml(proj.project_id)}">
+        <h2>${escapeHtml(proj.project_name || proj.project_id)}</h2>
+        <p><span class="loading-dots">Loading project details</span></p>
+        <button class="btn btn-danger" id="btn-kill" aria-label="Fire kill switch" ${stop.stopBlocked ? 'disabled' : ''}>■ ${stop.stopLabel}</button>
+      </div>`;
+    $('btn-kill')?.addEventListener('click', openKillModal);
+    renderInspector();
     return;
   }
 
@@ -5256,8 +5401,9 @@ function renderMain() {
         <div class="empty-icon">⚠</div>
         <h2>Could not load project</h2>
         <p>${escapeHtml(state.project.error)}</p>
-        <button class="btn btn-secondary" onclick="loadProject('${escapeHtml(state.selectedProjectId)}').then(renderMain)">Retry</button>
+        <button class="btn btn-secondary" onclick="loadProject(state.selectedProjectId).then(renderMain)">Retry</button>
       </div>`;
+    renderInspector();
     return;
   }
 
@@ -5268,7 +5414,7 @@ function renderMain() {
   main.innerHTML = `
     ${renderRuntimeReadinessPanel()}
     ${renderRuntimeHealthPanel()}
-    <div class="workstation">
+    <div class="workstation" data-workspace-project="${escapeHtml(proj.project_id)}">
       ${renderHero(proj, workspace, audit)}
       ${renderSanitizationAlert(proj.intake_sanitization_findings)}
       ${renderNextAction(proj, workspace, audit, state.project?.overview)}
@@ -5433,8 +5579,49 @@ function renderInputContractTags(workspace) {
   return `<span class="sep">·</span>${tags.map(t => `<span>${t}</span>`).join('<span class="sep">·</span>')}`;
 }
 
+// A positive signal takes precedence over an older negative read. Missing
+// evidence must not enable Run or prevent the operator from stopping.
+function killSwitchView(proj = state.project?.fullState, audit = state.project?.audit) {
+  const pid = proj?.project_id;
+  const local = state.killRequests?.get(pid)?.status;
+  const auditFlag = audit?.project_id && audit.project_id !== pid ? undefined : audit?.kill_switch_active;
+  const active = local === 'active' || proj?.kill_switch_active === true || auditFlag === true;
+  const pending = !active && local === 'pending';
+  const unknown = !active && !pending &&
+    (local === 'unknown' || (proj?.kill_switch_active !== false && auditFlag !== false));
+  const status = active ? 'active' : pending ? 'pending' : unknown ? 'unknown' : 'inactive';
+  return {
+    active, status,
+    runBlocked: status !== 'inactive',
+    stopBlocked: active || pending,
+    stopLabel: active ? 'Already killed' : pending ? 'Stop pending' : 'Emergency Stop',
+    runLabel: active ? 'Killed' : pending ? 'Stop pending' : unknown ? 'Check stop status' : 'Run',
+    badge: active ? '<strong style="color: var(--bad);">ACTIVE</strong>' : status,
+    notice: active ? 'Kill switch active — review policy audit before resuming.' :
+      pending ? 'Waiting for the server to confirm the stop.' :
+      unknown ? 'Stop status unavailable. Refresh before running.' : '',
+  };
+}
+
+// Keep acceptance distinct from starting a workflow. A blocked report
+// without a current receipt must never turn the primary action into a run.
+function workflowAction(stop = killSwitchView()) {
+  const blocked = state.project?.reportStatus === 'blocked';
+  const project = state.project?.fullState;
+  const phase = project?.phase_status?.report;
+  const accept = blocked && project?.report_acceptance_retryable === true && phase === 'completed';
+  const review = blocked && !accept;
+  return {
+    mode: accept ? 'accept' : review ? 'review' : 'run',
+    label: stop.runBlocked ? stop.runLabel : accept ? 'Accept analysis' : review ? 'Review required' : 'Run',
+    disabled: stop.runBlocked || review,
+    reviewedRun: review && !stop.runBlocked && ['pending', 'stale', 'failed'].includes(phase),
+  };
+}
+
 function renderHero(proj, workspace, audit) {
-  const killActive = !!(audit?.kill_switch_active);
+  const stop = killSwitchView(proj, audit);
+  const action = workflowAction(stop);
   const templateLabel = workspace?.template_label || proj.project_type || 'strategic_audit';
   const risk = proj.risk_classification || 'minimal_risk';
   return `
@@ -5454,17 +5641,17 @@ function renderHero(proj, workspace, audit) {
         </div>
         <div class="ws-hero-actions">
           <div class="dropdown">
-            <button class="btn btn-secondary" id="btn-export" aria-label="Export report">Export ▾</button>
+            <button class="btn btn-secondary" id="btn-export" aria-label="Export report" ${state.project?.reportStatus === 'blocked' ? 'disabled' : ''}>Export ▾</button>
             <div class="dropdown-menu" id="export-menu" role="menu">
               <button data-fmt="docx" role="menuitem">Download DOCX</button>
               <button data-fmt="pdf" role="menuitem">Download PDF</button>
             </div>
           </div>
-          <button class="btn btn-success" id="btn-run" aria-label="Run project" ${killActive ? 'disabled title="Killed — cannot run"' : ''}>
-            ${killActive ? '▶ Killed' : '▶ Run'}
+          <button class="btn btn-success" id="btn-run" data-run-mode="${action.mode}" ${action.disabled ? 'disabled' : ''}>
+            ▶ ${action.label}
           </button>
-          <button class="btn btn-danger" id="btn-kill" aria-label="Fire kill switch" ${killActive ? 'disabled' : ''}>
-            ${killActive ? '■ Already killed' : '■ Emergency Stop'}
+          <button class="btn btn-danger" id="btn-kill" aria-label="Fire kill switch" ${stop.stopBlocked ? 'disabled' : ''}>
+            ■ ${stop.stopLabel}
           </button>
         </div>
       </div>
@@ -5475,7 +5662,7 @@ function renderHero(proj, workspace, audit) {
 function renderNextAction(proj, workspace, audit, overview) {
   // Dashboard Tranche 1 — compact operator-guidance panel.
   // Read-only: derives from already-fetched state/workspace/overview. No control paths.
-  const killActive = !!(audit?.kill_switch_active);
+  const stop = killSwitchView(proj, audit);
   const currentPhase = proj?.current_phase || 'idle';
   const projectStatus = workspace?.project_status || proj?.status || '';
   const blockers = Array.isArray(workspace?.blocking_reasons) ? workspace.blocking_reasons.slice() : [];
@@ -5495,10 +5682,10 @@ function renderNextAction(proj, workspace, audit, overview) {
   }
 
   // Server already computes a good one when /overview is available.
-  let nextAction = overview?.next_operator_action || '';
+  const blocked = state.project?.reportStatus === 'blocked';
+  let nextAction = stop.notice || (blocked ? 'Report withheld. Review the inputs and analysis acceptance before delivery.' : overview?.next_operator_action) || '';
   if (!nextAction) {
-    if (killActive) nextAction = 'Kill switch active — review policy audit before resuming.';
-    else if (gateReasons.length) nextAction = 'Convergence gate blocked — add more context to the brief and re-run.';
+    if (gateReasons.length) nextAction = 'Convergence gate blocked — add more context to the brief and re-run.';
     else if (blockers.length) nextAction = `Resolve blocker: ${blockers[0]}`;
     else if (requiresApproval) nextAction = 'Review and resolve pending approvals before proceeding.';
     else if (importedPendingMsg) nextAction = importedPendingMsg;
@@ -5518,7 +5705,7 @@ function renderNextAction(proj, workspace, audit, overview) {
   if (workspace?.audit_refresh_needed_from_uploads) missing.push('Audit refresh needed from uploads');
   if (workspace?.strategy_refresh_needed_from_uploads) missing.push('Strategy refresh needed from uploads');
 
-  const tone = killActive || blockers.length || gateReasons.length ? 'bad' : (requiresApproval || missing.length || hasStaleDownstream ? 'warn' : 'info');
+  const tone = stop.runBlocked || blocked || blockers.length || gateReasons.length ? 'bad' : (requiresApproval || missing.length || hasStaleDownstream ? 'warn' : 'info');
   const icon = tone === 'bad' ? '■' : (tone === 'warn' ? '▲' : '→');
 
   return `
@@ -5536,7 +5723,7 @@ function renderNextAction(proj, workspace, audit, overview) {
           <ul class="wsna-list">
             ${blockers.slice(0, 3).map(b => `<li><strong>Blocker:</strong> ${escapeHtml(b)}</li>`).join('')}
             ${gateReasons.slice(0, 4).map(g => `<li><strong>Gate:</strong> ${escapeHtml(g)}</li>`).join('')}
-            ${gateReasons.length ? `<li style="color:var(--mute);font-style:italic;">Tip: provide a more detailed brief (goal, constraints, success criteria, unknowns) and re-run.</li>` : ''}
+            ${gateReasons.length && !blocked ? `<li style="color:var(--mute);font-style:italic;">Tip: provide a more detailed brief (goal, constraints, success criteria, unknowns) and re-run.</li>` : ''}
             ${missing.slice(0, 3).map(m => `<li><strong>Missing:</strong> ${escapeHtml(m)}</li>`).join('')}
           </ul>` : ''}
       </div>
@@ -7250,9 +7437,17 @@ function renderPendingPredictions(payload, error) {
   `;
 }
 
+// A detached or stale form must never resolve its target from the new selection.
+function formProjectId(event) {
+  const panel = event?.currentTarget?.closest('[data-workspace-project]');
+  const pid = panel?.dataset.workspaceProject;
+  return panel?.isConnected && pid && pid === state.selectedProjectId &&
+    pid === state.project?.fullState?.project_id ? pid : null;
+}
+
 async function onPredictionResolve(event) {
   const btn = event.currentTarget;
-  const pid = state.selectedProjectId;
+  const pid = formProjectId(event);
   const predictionId = btn?.dataset?.predictionId;
   if (!pid || !predictionId) return;
   const status = $('calib-pending-status');
@@ -7467,8 +7662,8 @@ function wireCalibration() {
   document.querySelectorAll('.calib-pred-resolve').forEach(b => b.addEventListener('click', onPredictionResolve));
 }
 
-async function onOutcomeSubmit() {
-  const pid = state.selectedProjectId;
+async function onOutcomeSubmit(event) {
+  const pid = formProjectId(event);
   if (!pid) return;
   const hypEl = $('calib-out-hyp');
   const hypManualEl = $('calib-out-hyp-manual');
@@ -7600,6 +7795,7 @@ function renderReportQualityNotice() {
 function renderReportStub() {
   const fs = state.project?.fullState;
   const md = state.project?.report;
+  const warning = state.project?.reportFreshnessWarning;
   const hasReport = typeof md === 'string' && md.length > 0;
   const reportPhase = fs?.phase_status?.report || 'pending';
   const reportReadiness = hasReport
@@ -7607,20 +7803,32 @@ function renderReportStub() {
     : (String(reportPhase).toLowerCase() === 'completed' ? 'Report phase reached' : 'Report not yet ready');
 
   if (!hasReport) {
+    const status = state.project?.reportStatus;
+    const action = workflowAction();
+    const [heading, message] = status === 'blocked'
+      ? ['Report awaiting acceptance', action.mode === 'accept'
+          ? 'Review the completed analysis before acceptance. Checking again only reads the report.'
+          : 'Delivery is blocked. Review the inputs and phase status. Checking again only reads the report.']
+      : status === 'missing'
+      ? ['Report not generated yet', 'This project has no generated report.']
+      : status === 'unavailable'
+      ? ['Report unavailable', 'The report could not be retrieved. Check the connection and try again.']
+      : ['Checking report status', 'Waiting for the server to confirm availability.'];
     return `
       <div class="view-stub">
         <div class="stub-tag">Report · ${escapeHtml(reportPhase)}</div>
-        <p style="font-size:11px; color:var(--ink-3); margin-bottom:8px;"><strong>${escapeHtml(reportReadiness)}</strong> (indicator only; verify report content before delivery).</p>
-        <h3>Report not generated yet</h3>
-        <p>The final report is produced by the <strong>report</strong> phase. Run the project through to completion to see the rendered deliverable here. DOCX / PDF export is available from the workstation header once the report exists.</p>
+        <h3>${heading}</h3>
+        <p>${message}</p>
         <div style="display: flex; gap: var(--sp-3); justify-content: center; margin-top: var(--sp-4);">
           <button class="btn btn-secondary" onclick="loadReport('${escapeHtml(state.selectedProjectId)}').then(renderMain)">Check again</button>
+          ${action.reviewedRun ? '<button class="btn btn-secondary" id="btn-run-reviewed">Run reviewed phases (may incur charges)</button>' : ''}
         </div>
       </div>`;
   }
 
   return `
     <div class="rpt">
+      ${warning ? `<div class="export-profile-warning visible" role="status">${escapeHtml(warning)}</div>` : ''}
       ${renderReportRerunNotice()}
       ${renderReportQualityNotice()}
       <div class="rpt-head">
@@ -7738,7 +7946,7 @@ function renderMarkdownBasic(src) {
 function renderAuditStub() {
   const pAudit = state.project?.audit;
   const events = state.dp.events || [];
-  const killActive = !!pAudit?.kill_switch_active;
+  const stop = killSwitchView();
   const logs = Array.isArray(pAudit?.audit_log) ? pAudit.audit_log.slice().reverse() : [];
 
   const eventsReversed = events.slice().reverse();
@@ -7749,13 +7957,13 @@ function renderAuditStub() {
         <div class="ev-kpi"><div class="ev-kpi-label">Policy entries</div><div class="ev-kpi-value mono">${fmtInt(logs.length)}</div></div>
         <div class="ev-kpi"><div class="ev-kpi-label">Decision events</div><div class="ev-kpi-value mono">${fmtInt(events.length)}</div></div>
         <div class="ev-kpi"><div class="ev-kpi-label">Approvals</div><div class="ev-kpi-value mono">${fmtInt(state.dp.approvals.length)}</div></div>
-        <div class="ev-kpi"><div class="ev-kpi-label">Kill switch</div><div class="ev-kpi-value">${killActive ? '<span style="color: var(--bad); font-weight: 700;">ACTIVE</span>' : 'inactive'}</div></div>
+        <div class="ev-kpi"><div class="ev-kpi-label">Kill switch</div><div class="ev-kpi-value" data-stop-badge>${stop.badge}</div></div>
       </div>
 
       <div class="dp-panel">
         <div class="dp-panel-head">
           <h4>Policy audit log</h4>
-          <span class="meta">${logs.length} entries · kill switch: ${killActive ? '<strong style="color: var(--bad);">active</strong>' : 'inactive'}</span>
+          <span class="meta">${logs.length} entries · kill switch: <span data-stop-badge>${stop.badge}</span></span>
         </div>
         ${logs.length === 0 ? `<div class="dp-tl-empty">No policy actions recorded.</div>` : `
           <div class="dp-table-wrap audit-events-scroll">
@@ -7817,7 +8025,7 @@ function renderInspector() {
       </div>`;
     return;
   }
-  if (!state.project || state.project.error) {
+  if (!state.project || state.project.error || state.project.loadingDetails || state.project.fullState?.project_id !== state.selectedProjectId) {
     pane.innerHTML = `<div class="inspector-empty"><div class="inspector-icon">…</div><h4>Inspector</h4><p>Waiting for project data.</p></div>`;
     return;
   }
@@ -7911,7 +8119,7 @@ function renderInspectorDecide() {
   const caps = budget.caps || {};
   const recent = state.dp.events.slice().reverse().slice(0, 8);
   const phaseConf = fs?.phase_confidence || {};
-  const killActive = !!state.project.audit?.kill_switch_active;
+  const stop = killSwitchView();
 
   return `
     <div class="ins-section">
@@ -7920,7 +8128,7 @@ function renderInspectorDecide() {
         <div class="ins-kv">
           <div class="k">phase</div><div class="v plain">${escapeHtml(fs?.current_phase || 'idle')}</div>
           <div class="k">risk</div><div class="v plain">${escapeHtml((fs?.risk_classification || 'minimal_risk').replace('_', ' '))}</div>
-          <div class="k">kill</div><div class="v plain">${killActive ? '<span style="color: var(--bad); font-weight: 700;">ACTIVE</span>' : 'inactive'}</div>
+          <div class="k">kill</div><div class="v plain">${stop.badge}</div>
           <div class="k">tokens</div><div class="v">${fmtInt(consumed.total_tokens)} / ${fmtInt(caps.max_total_tokens)}</div>
           <div class="k">cost</div><div class="v">$${Number(consumed.total_cost_usd || 0).toFixed(2)} / $${Number(caps.max_total_cost_usd || 0).toFixed(2)}</div>
           <div class="k">llm calls</div><div class="v">${fmtInt(consumed.llm_call_count)} / ${fmtInt(caps.max_llm_calls)}</div>
@@ -8097,6 +8305,15 @@ function renderExportProfileControl(reportExists) {
 }
 
 function renderInspectorReport() {
+  if (state.project.reportStatus === 'blocked') {
+    return `<div class="ins-section">
+      <div class="ins-section-head"><h5>Report awaiting acceptance</h5></div>
+      <div class="ins-cta">
+        <p>Exports are unavailable until the analysis is accepted for these inputs.</p>
+        <button class="btn btn-ghost btn-sm" data-reload-report>Refresh report</button>
+      </div>
+    </div>`;
+  }
   const fs = state.project.fullState;
   const dq = fs?.dq || {};
   const dqRows = [
@@ -8164,8 +8381,8 @@ function renderInspectorReport() {
 function renderInspectorAudit() {
   const events = state.dp.events;
   const approvals = state.dp.approvals;
-  const killActive = !!state.project.audit?.kill_switch_active;
-  const killReason = state.project.audit?.kill_switch_reason || '';
+  const stop = killSwitchView();
+  const killReason = state.project.fullState?.kill_switch_reason || state.project.audit?.kill_switch_reason || '';
 
   // Local chain verification (client-side): check prev_event_id chain.
   let chainOK = true;
@@ -8193,13 +8410,13 @@ function renderInspectorAudit() {
       </div>
     </div>
     <div class="ins-section">
-      <div class="ins-section-head"><h5>Kill switch</h5><span class="meta">${killActive ? '<strong style="color: var(--bad);">ACTIVE</strong>' : 'inactive'}</span></div>
+      <div class="ins-section-head"><h5>Kill switch</h5><span class="meta">${stop.badge}</span></div>
       <div class="ins-section-body">
-        ${killActive ? `
+        ${stop.active ? `
           <div class="ins-kv">
             <div class="k">reason</div><div class="v plain">${escapeHtml(killReason || '—')}</div>
-            <div class="k">by</div><div class="v plain">${escapeHtml(state.project.audit?.kill_switch_triggered_by || '—')}</div>
-          </div>` : `<div style="font-size: var(--fs-sm); color: var(--mute);">No kill switch active. Fire from the workstation header if needed.</div>`}
+            <div class="k">by</div><div class="v plain">${escapeHtml(state.project.fullState?.kill_switch_triggered_by || state.project.audit?.kill_switch_triggered_by || '—')}</div>
+          </div>` : `<div style="font-size: var(--fs-sm); color: var(--mute);">${stop.notice || 'No kill switch active. Fire from the workstation header if needed.'}</div>`}
       </div>
     </div>
     <div class="ins-section">
@@ -8270,6 +8487,7 @@ function wireInspector() {
    ═══════════════════════════════════════════════════════════════════════ */
 function wireHeroActions() {
   $('btn-run')?.addEventListener('click', onRunProject);
+  $('btn-run-reviewed')?.addEventListener('click', onRunProject);
   $('btn-kill')?.addEventListener('click', openKillModal);
   $('btn-export')?.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -8335,16 +8553,16 @@ function wireEvidence() {
 
   // Delete file buttons (per-row)
   document.querySelectorAll('.ev-asset-del[data-delete-file-id]').forEach(btn => {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', async event => {
+      const pid = formProjectId(event);
       const fid = btn.dataset.deleteFileId;
-      if (!fid) return;
+      if (!pid || !fid) return;
       if (!confirm('Delete this upload? It is removed from the project and its knowledge chunks are purged.')) return;
       btn.disabled = true;
       try {
-        await apiDelete(`/projects/${state.selectedProjectId}/files/${fid}`);
+        await apiDelete(`/projects/${pid}/files/${fid}`);
         toast('Upload deleted.', 'ok');
-        await loadProject(state.selectedProjectId);
-        renderMain();
+        if (await loadProject(pid)) renderMain();
       } catch (e) {
         toast('Delete failed: ' + e.message, 'err');
         btn.disabled = false;
@@ -8356,8 +8574,8 @@ function wireEvidence() {
   $('ev-brief-save')?.addEventListener('click', onBriefSave);
 }
 
-async function onBriefSave() {
-  const pid = state.selectedProjectId;
+async function onBriefSave(event) {
+  const pid = formProjectId(event);
   if (!pid) return;
   const btn = $('ev-brief-save');
   const status = $('ev-brief-status');
@@ -8394,8 +8612,7 @@ async function onBriefSave() {
       : 'Saved.';
     if (status) { status.textContent = msg; status.className = 'ev-brief-status ok'; }
     toast(msg, 'ok');
-    await loadProject(pid);
-    renderMain();
+    if (await loadProject(pid)) renderMain();
   } catch (e) {
     const info = classifyOperatorError(e, 'capability');
     if (status) { status.textContent = `Save failed: ${info.title}. ${info.detail}`; status.className = 'ev-brief-status err'; }
@@ -8406,8 +8623,8 @@ async function onBriefSave() {
   }
 }
 
-async function onUploadSubmit() {
-  const pid = state.selectedProjectId;
+async function onUploadSubmit(event) {
+  const pid = formProjectId(event);
   if (!pid) return;
   const file = $('ev-up-file')?.files?.[0];
   const role = $('ev-up-role')?.value || 'context';
@@ -8440,8 +8657,7 @@ async function onUploadSubmit() {
     const res = await apiFormPost(`/projects/${pid}/files`, fd);
     if (status) { status.textContent = `Added "${res.manifest?.original_name || file.name}".`; status.className = 'ev-upload-status ok'; }
     toast('Source added.', 'ok');
-    await loadProject(pid);
-    renderMain();
+    if (await loadProject(pid)) renderMain();
   } catch (e) {
     if (status) { status.textContent = 'Upload failed: ' + e.message; status.className = 'ev-upload-status err'; }
     toast('Upload failed: ' + e.message, 'err');
@@ -8451,8 +8667,8 @@ async function onUploadSubmit() {
   }
 }
 
-async function onMonitoringInputSubmit() {
-  const pid = state.selectedProjectId;
+async function onMonitoringInputSubmit(event) {
+  const pid = formProjectId(event);
   if (!pid) return;
   const status = $('ev-mon-status');
   const btn = $('ev-mon-save');
@@ -8503,8 +8719,7 @@ async function onMonitoringInputSubmit() {
     await apiPatch(`/projects/${pid}/input`, body);
     setStatus('Monitoring input saved.', 'ok');
     toast('Monitoring input saved.', 'ok');
-    await loadProject(pid);
-    renderMain();
+    if (await loadProject(pid)) renderMain();
   } catch (e) {
     const info = classifyOperatorError(e, 'capability');
     setStatus(`${info.title}. ${info.detail}`, 'err');
@@ -8546,8 +8761,7 @@ async function generateClarificationCycle(pid) {
   if (!pid) return;
   try {
     await apiPost(`/projects/${pid}/clarifications/cycles`, {});
-    await loadProject(pid);
-    renderMain();
+    if (await loadProject(pid)) renderMain();
     toast('Operator review support updated.', 'ok');
   } catch (e) {
     toast('Operator review support update failed: ' + e.message, 'err');
@@ -8567,8 +8781,7 @@ async function submitClarificationAnswer(pid, questionId, inputId) {
       answer_text: answerText,
       status: 'answered',
     });
-    await loadProject(pid);
-    renderMain();
+    if (await loadProject(pid)) renderMain();
     toast('Answer saved.', 'ok');
   } catch (e) {
     toast('Answer save failed: ' + e.message, 'err');
@@ -8582,8 +8795,7 @@ async function markClarificationUnavailable(pid, questionId) {
       question_id: questionId,
       status: 'unavailable',
     });
-    await loadProject(pid);
-    renderMain();
+    if (await loadProject(pid)) renderMain();
     toast('Marked unavailable.', 'ok');
   } catch (e) {
     toast('Mark unavailable failed: ' + e.message, 'err');
@@ -8593,54 +8805,133 @@ async function markClarificationUnavailable(pid, questionId) {
 /* ═══════════════════════════════════════════════════════════════════════
    Run / Kill / Export
    ═══════════════════════════════════════════════════════════════════════ */
-async function onRunProject() {
-  if (!state.selectedProjectId) return;
-  if (!confirm('Run the project? The orchestrator will advance through pending phases until it hits a gate, budget cap, or completes.')) return;
-  const btn = $('btn-run');
+async function onRunProject(event) {
+  const pid = event ? formProjectId(event) : state.selectedProjectId;
+  if (!pid || state.project?.loadingDetails || pid !== state.project?.fullState?.project_id ||
+      killSwitchView().runBlocked) return;
+  const selection = state.selection;
+  const isCurrent = () => selection === state.selection && pid === state.selectedProjectId;
+  const action = workflowAction();
+  const reviewed = event?.currentTarget?.id === 'btn-run-reviewed';
+  if (reviewed ? !action.reviewedRun : action.disabled) return;
+  const btn = $(reviewed ? 'btn-run-reviewed' : 'btn-run');
+  if (!btn || btn.disabled || (btn.dataset?.runMode && btn.dataset.runMode !== action.mode)) return;
+  const accept = action.mode === 'accept';
+  const prompt = accept
+    ? 'Accept the completed analysis for the current inputs? This only requests acceptance and cannot start phases.'
+    : reviewed
+    ? 'Have you reviewed the inputs and pending phases? Starting the workflow can incur provider charges.'
+    : 'Run the project? Running pending phases can incur provider charges.';
+  if (!confirm(prompt)) return;
+  if (!isCurrent() || killSwitchView().runBlocked || workflowAction().mode !== action.mode) return;
   btn.disabled = true;
-  btn.textContent = '▶ Starting…';
+  btn.textContent = accept ? 'Accepting…' : '▶ Starting…';
   try {
-    await apiPost(`/projects/${state.selectedProjectId}/run`, {});
-    toast('Run started.', 'ok');
-    await loadProject(state.selectedProjectId);
-    await loadDecisionPlane(state.selectedProjectId);
-    renderMain();
+    const path = `/projects/${pid}/run`;
+    const result = await apiPost(accept ? path + '?accept_only=true' : path, {});
+    if (!isCurrent()) return;
+    const message = result?.status === 'accepted' ? 'Completed analysis accepted.' :
+      result?.status === 'already_complete' ? 'Project already complete.' : 'Run started.';
+    toast(message, 'ok');
+    if (!(await loadProject(pid)) || !isCurrent()) return;
+    const project = state.project;
+    if (project?.fullState && (state.activeTab === 'report' ||
+        result?.status === 'accepted' || result?.status === 'already_complete')) {
+      await loadReport(pid);
+    }
+    if (!isCurrent() || state.project !== project) return;
+    await loadDecisionPlane(pid);
+    if (isCurrent() && state.project === project) renderMain();
   } catch (e) {
-    toast('Run failed: ' + e.message, 'err');
-    btn.disabled = false;
-    btn.textContent = '▶ Run';
+    if (!isCurrent()) return;
+    if (accept && e.status === 409) {
+      // A concurrent edit made the receipt stale. Never retry via normal /run.
+      toast('Acceptance refused. Refresh and review the inputs and phases.', 'err');
+      if (state.project?.fullState) state.project.fullState.report_acceptance_retryable = false;
+      renderMain();
+      return;
+    }
+    toast((accept ? 'Acceptance failed: ' : 'Run failed: ') + e.message, 'err');
+    const current = workflowAction();
+    btn.disabled = reviewed ? !current.reviewedRun : current.disabled;
+    btn.textContent = reviewed ? 'Run reviewed phases (may incur charges)' : '▶ ' + current.label;
   }
 }
 
-function openKillModal() {
-  if (!state.selectedProjectId) return;
+function openKillModal(event) {
+  const pid = event ? formProjectId(event) : state.selectedProjectId;
+  if (!pid || pid !== state.project?.fullState?.project_id || killSwitchView().stopBlocked) return;
+  // Each opening owns its button. An older request must never settle a
+  // different modal, even when the operator has returned to the same ID.
+  state.killModal = { pid };
+  $('kill-confirm').disabled = false;
+  $('kill-confirm').textContent = 'Fire kill switch';
   $('kill-modal').hidden = false;
   $('kill-reason').value = '';
   $('kill-reason').focus();
 }
 function closeKillModal() {
+  state.killModal = null;
   $('kill-modal').hidden = true;
   $('kill-reason').value = '';
 }
+// A refresh may have rendered a pending stop while its POST was in flight.
+// Patch every stop indicator without rebuilding unrelated forms or reopening
+// a dismissed dialog. Only the selected project's controls may change.
+function syncStopIndicators() {
+  const stop = killSwitchView();
+  const run = $('btn-run'), kill = $('btn-kill'), reviewed = $('btn-run-reviewed');
+  const action = workflowAction(stop);
+  if (run) { run.disabled = action.disabled; run.textContent = '▶ ' + action.label; }
+  if (reviewed) reviewed.disabled = !action.reviewedRun;
+  if (kill) { kill.disabled = stop.stopBlocked; kill.textContent = '■ ' + stop.stopLabel; }
+  const main = $('main-pane');
+  const next = main.querySelector('.ws-next-action');
+  if (next) {
+    const { fullState, workspace, audit, overview } = state.project;
+    next.outerHTML = renderNextAction(fullState, workspace, audit, overview);
+  }
+  main.querySelectorAll('[data-stop-badge]').forEach(badge => { badge.innerHTML = stop.badge; });
+  if (state.activeTab === 'overview' || state.activeTab === 'trace') renderInspector();
+  if (state.palette?.open) renderPalette();
+}
+
 async function confirmKill() {
+  const modal = state.killModal;
+  const pid = modal?.pid;
+  if (!pid || pid !== state.selectedProjectId || pid !== state.project?.fullState?.project_id ||
+      killSwitchView().stopBlocked) return;
   const reason = $('kill-reason').value.trim();
   if (!reason) { toast('A reason is required to fire the kill switch.', 'err'); return; }
   const btn = $('kill-confirm');
+  const requests = state.killRequests ??= new Map();
+  requests.set(pid, { status: 'pending' });
   btn.disabled = true;
   btn.textContent = 'Firing…';
+  syncStopIndicators();
   try {
-    await apiPost(`/projects/${state.selectedProjectId}/kill`, { reason, triggered_by: 'operator-console-v5' });
-    toast('Kill switch fired. Project halted.', 'ok');
-    closeKillModal();
-    await loadProject(state.selectedProjectId);
-    await loadDecisionPlane(state.selectedProjectId);
-    renderMain();
+    const result = await apiPost(`/projects/${pid}/kill`, { reason, triggered_by: 'operator-console-v5' });
+    if (result?.project_id !== pid || result.kill_switch_active !== true) {
+      throw new Error('The server did not confirm this stop.');
+    }
+    requests.set(pid, { status: 'active' });
   } catch (e) {
-    toast('Kill failed: ' + e.message, 'err');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Fire kill switch';
+    // A timeout does not prove the server rejected the stop. Require a
+    // fresh read before Run and keep an explicit stop retry available.
+    requests.set(pid, { status: 'unknown' });
   }
+  if (pid !== state.selectedProjectId || pid !== state.project?.fullState?.project_id) return;
+  syncStopIndicators();
+  if (modal !== state.killModal) return;
+  if (!killSwitchView().active) {
+    toast('Stop not confirmed. Refresh the status or retry the stop.', 'err');
+    btn.disabled = false;
+    btn.textContent = 'Retry stop';
+    return;
+  }
+  toast('Kill switch confirmed.', 'ok');
+  closeKillModal();
+  await refreshNow();
 }
 
 function downloadExport(pid, fmt) {
@@ -8843,21 +9134,28 @@ function pruneRoiDrafts() {
 }
 
 async function loadAutomationRoiWorkspace(pid) {
+  if (pid !== state.selectedProjectId) return;
+  const request = Symbol('roi');
+  state.roi.request = request;
   state.roi.loading = true;
   state.roi.error = null;
   try {
     const ws = await apiGet(`/projects/${encodeURIComponent(pid)}/automation-roi/workspace`);
+    if (state.roi.request !== request) return;
     state.roi.workspace = ws;
     pruneRoiDrafts();
   } catch (e) {
+    if (state.roi.request !== request) return;
     state.roi.workspace = null;
     state.roi.error = classifyRoiError(e, 'workspace');
   } finally {
-    state.roi.loading = false;
+    if (state.roi.request === request) state.roi.loading = false;
   }
 }
 
 async function loadRoiResult(resultId) {
+  const roi = state.roi;
+  const isCurrent = () => roi === state.roi && roi.activeResultId === resultId;
   state.roi.activeResultId = resultId;
   state.roi.operatorResult = null;
   state.roi.clientPreview = null;
@@ -8865,19 +9163,25 @@ async function loadRoiResult(resultId) {
   const pid = state.selectedProjectId;
   const base = `/projects/${encodeURIComponent(pid)}/automation-roi/calculations/${encodeURIComponent(resultId)}`;
   try {
-    state.roi.operatorResult = await apiGet(base);
+    const result = await apiGet(base);
+    if (!isCurrent()) return;
+    roi.operatorResult = result;
   } catch (e) {
-    state.roi.previewError = classifyRoiError(e, 'record');
+    if (!isCurrent()) return;
+    roi.previewError = classifyRoiError(e, 'record');
     renderMain();
     return;
   }
   // The client-safe preview is ALWAYS the existing authoritative endpoint — the
   // browser never derives a "safe" view from operator data.
   try {
-    state.roi.clientPreview = await apiGet(`${base}/client`);
+    const preview = await apiGet(`${base}/client`);
+    if (!isCurrent()) return;
+    roi.clientPreview = preview;
   } catch (e) {
-    state.roi.clientPreview = null;
-    state.roi.previewError = classifyRoiError(e, 'preview');
+    if (!isCurrent()) return;
+    roi.clientPreview = null;
+    roi.previewError = classifyRoiError(e, 'preview');
   }
   renderMain();
 }
@@ -8886,6 +9190,7 @@ async function loadRoiResult(resultId) {
 async function roiMutate({ path, body, confirmMsg, headers }) {
   if (state.roi.busy) return false;
   if (confirmMsg && !window.confirm(confirmMsg)) return false;
+  const roi = state.roi;
   state.roi.busy = true;
   renderMain();
   let ok = false;
@@ -8897,10 +9202,13 @@ async function roiMutate({ path, body, confirmMsg, headers }) {
   } finally {
     // Always reload authoritative workspace state after success OR failure, so the
     // UI never diverges from the server (a lost/timed-out response self-heals).
-    if (state.selectedProjectId) await loadAutomationRoiWorkspace(state.selectedProjectId);
-    state.roi.busy = false;
-    renderMain();
+    if (roi === state.roi) {
+      if (state.selectedProjectId) await loadAutomationRoiWorkspace(state.selectedProjectId);
+      roi.busy = false;
+      if (roi === state.roi) renderMain();
+    }
   }
+  if (roi !== state.roi) return false;
   return ok;
 }
 
@@ -9482,37 +9790,56 @@ function renderInspectorAutomationRoi() {
    Main refresh cycle
    ═══════════════════════════════════════════════════════════════════════ */
 async function refresh() {
-  // Capture the operator's unsaved Automation ROI drafts (candidate-fact form AND
-  // pending freeze selections) synchronously BEFORE the first await, so rebuilding
-  // the workspace never loses in-progress entries.
-  if (state.activeTab === AUTOMATION_ROI_TAB) {
-    captureRoiFactDraft();
-    captureRoiFreezeDraft();
-  }
-  const now = new Date();
-  $('last-refresh').textContent = `updated ${now.toLocaleTimeString()}`;
-  await loadHealth();
-  await loadProjects();
-  await loadLearningEngine();
-  if (state.selectedProjectId) {
-    // A ROI mutation in flight owns its own authoritative reload + render via
-    // roiMutate(); the global refresh must not reload or rerender the ROI
-    // workspace underneath it while state.roi.busy is true.
-    if (state.activeTab === AUTOMATION_ROI_TAB && state.roi.busy) return;
-    await loadProject(state.selectedProjectId);
-    if (state.activeTab === 'overview' || state.activeTab === 'trace') await loadDecisionPlane(state.selectedProjectId);
-    if (state.activeTab === 'report') await loadReport(state.selectedProjectId);
-    if (state.activeTab === 'workflow' && state.project && !state.project.calibration) {
-      await loadCalibration(state.selectedProjectId);
+  // A slow refresh can span several timer ticks. Do not replace it on
+  // every tick, or no response will ever reach the screen.
+  if (state.refreshRequest) return;
+  const request = Symbol('refresh');
+  state.refreshRequest = request;
+  try {
+    // Capture the operator's unsaved Automation ROI drafts (candidate-fact form AND
+    // pending freeze selections) synchronously BEFORE the first await, so rebuilding
+    // the workspace never loses in-progress entries.
+    if (state.activeTab === AUTOMATION_ROI_TAB) {
+      captureRoiFactDraft();
+      captureRoiFreezeDraft();
     }
-    // Re-check immediately before ROI workspace load + final render: a Freeze (or
-    // other) mutation may have begun during the awaits above, flipping busy.
-    if (state.activeTab === AUTOMATION_ROI_TAB && state.roi.busy) return;
-    if (state.activeTab === AUTOMATION_ROI_TAB && isAutomationRoiProject()) {
-      await loadAutomationRoiWorkspace(state.selectedProjectId);
+    const now = new Date();
+    $('last-refresh').textContent = `updated ${now.toLocaleTimeString()}`;
+    await loadHealth();
+    if (state.refreshRequest !== request) return;
+    await Promise.all([loadProjects(), loadLearningEngine()]);
+    if (state.refreshRequest === request && state.selectedProjectId) {
+      // A ROI mutation in flight owns its own authoritative reload + render via
+      // roiMutate(); the global refresh must not reload or rerender the ROI
+      // workspace underneath it while state.roi.busy is true.
+      if (state.activeTab === AUTOMATION_ROI_TAB && state.roi.busy) return;
+      if (!(await loadProject(state.selectedProjectId))) return;
+      if (!state.project?.error) {
+        if (state.activeTab === 'overview' || state.activeTab === 'trace') await loadDecisionPlane(state.selectedProjectId);
+        else if (state.activeTab === 'report') await loadReport(state.selectedProjectId);
+        else if (state.activeTab === 'workflow' && state.project && !state.project.calibration) {
+          await loadCalibration(state.selectedProjectId);
+        }
+      }
+      if (state.refreshRequest !== request) return;
+      // Re-check immediately before ROI workspace load + final render: a Freeze (or
+      // other) mutation may have begun during the awaits above, flipping busy.
+      if (state.activeTab === AUTOMATION_ROI_TAB && state.roi.busy) return;
+      if (!state.project?.error && state.activeTab === AUTOMATION_ROI_TAB && isAutomationRoiProject()) {
+        await loadAutomationRoiWorkspace(state.selectedProjectId);
+      }
+      if (state.refreshRequest === request && !(state.activeTab === AUTOMATION_ROI_TAB && state.roi.busy)) renderMain();
     }
-    renderMain();
+  } finally {
+    if (state.refreshRequest === request) state.refreshRequest = null;
   }
+}
+
+function refreshNow() {
+  // An explicit retry may supersede a stalled read.
+  state.refreshRequest = null;
+  state.projectRequest = null;
+  return refresh();
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -9536,18 +9863,29 @@ function closePalette() {
 
 function paletteBuildItems() {
   const items = [];
-  const hasProject = !!state.selectedProjectId;
+  const canStop = !!state.selectedProjectId && state.project?.fullState?.project_id === state.selectedProjectId;
+  const hasProject = canStop && !state.project.loadingDetails;
+  const stop = killSwitchView();
 
   // Actions — depend on project + tab
   items.push({ group: 'Actions', icon: '+', title: 'New project', sub: 'Open the create-project modal', run: () => { closePalette(); openNewProjectModal(); } });
-  items.push({ group: 'Actions', icon: '↻', title: 'Refresh now', sub: 'Reload health, queue, learning engine, and current project', run: () => { closePalette(); refresh(); } });
+  items.push({ group: 'Actions', icon: '↻', title: 'Refresh now', sub: 'Reload health, queue, learning engine, and current project', run: () => { closePalette(); refreshNow(); } });
   if (hasProject) {
-    const killActive = !!state.project?.audit?.kill_switch_active;
-    items.push({ group: 'Actions', icon: '▶', title: killActive ? 'Run project (blocked — kill switch active)' : 'Run project', sub: 'Advance through pending phases', disabled: killActive, run: () => { closePalette(); onRunProject(); } });
-    items.push({ group: 'Actions', icon: '■', title: killActive ? 'Kill switch already active' : 'Fire kill switch', sub: 'Halt immediately; reason required', disabled: killActive, run: () => { closePalette(); openKillModal(); } });
+    const action = workflowAction(stop);
+    const title = stop.runBlocked ? `Run project (blocked — stop ${stop.status})` :
+      action.mode === 'run' ? 'Run project' : action.label;
+    items.push({ group: 'Actions', icon: '▶', title,
+      sub: stop.notice || (action.mode === 'run' ? 'Advance through pending phases' : 'Review acceptance before delivery'),
+      disabled: action.disabled, run: () => { closePalette(); onRunProject(); } });
+  }
+  if (canStop) {
+    items.push({ group: 'Actions', icon: '■', title: stop.stopBlocked ? stop.stopLabel : 'Fire kill switch', sub: 'Halt immediately; reason required', disabled: stop.stopBlocked, run: () => { closePalette(); openKillModal(); } });
+  }
+  if (hasProject) {
     const reportExists = typeof state.project?.report === 'string' && state.project.report.length > 0;
-    items.push({ group: 'Actions', icon: '⤓', title: reportExists ? 'Download DOCX' : 'Download DOCX (no report yet)', sub: '/projects/{id}/export?profile=report&format=docx', disabled: !reportExists, run: () => { closePalette(); downloadExport(state.selectedProjectId, 'docx'); } });
-    items.push({ group: 'Actions', icon: '⤓', title: reportExists ? 'Download PDF' : 'Download PDF (no report yet)', sub: '/projects/{id}/export?profile=report&format=pdf', disabled: !reportExists, run: () => { closePalette(); downloadExport(state.selectedProjectId, 'pdf'); } });
+    const unavailable = state.project.reportStatus === 'blocked' ? 'awaiting acceptance' : 'report unavailable';
+    items.push({ group: 'Actions', icon: '⤓', title: reportExists ? 'Download DOCX' : `Download DOCX (${unavailable})`, sub: '/projects/{id}/export?profile=report&format=docx', disabled: !reportExists, run: () => { closePalette(); downloadExport(state.selectedProjectId, 'docx'); } });
+    items.push({ group: 'Actions', icon: '⤓', title: reportExists ? 'Download PDF' : `Download PDF (${unavailable})`, sub: '/projects/{id}/export?profile=report&format=pdf', disabled: !reportExists, run: () => { closePalette(); downloadExport(state.selectedProjectId, 'pdf'); } });
   }
 
   // Tabs — only when a project is selected
@@ -9704,7 +10042,7 @@ function paletteExecute() {
 /* ═══════════════════════════════════════════════════════════════════════
    Event wiring
    ═══════════════════════════════════════════════════════════════════════ */
-$('btn-refresh').addEventListener('click', () => refresh());
+$('btn-refresh').addEventListener('click', refreshNow);
 $('api-url').addEventListener('change', () => applyApiBaseInput());
 $('api-url').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
@@ -9778,7 +10116,9 @@ document.addEventListener('keydown', (e) => {
    ═══════════════════════════════════════════════════════════════════════ */
 onHashChange();      // pick up any initial #/project/... deep link
 refresh();
-state.refreshTimer = setInterval(refresh, 15000);
+state.refreshTimer = setInterval(() => {
+  if (!state.projectRequest) refresh();
+}, 15000);
 </script>
 </body>
 </html>

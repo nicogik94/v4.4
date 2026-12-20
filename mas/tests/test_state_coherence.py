@@ -254,7 +254,7 @@ def test_pre_w8_project_state_deserializes_with_empty_compatibility_bindings():
     assert restored.analysis_generation_id == ""
 
 
-def test_completed_operator_run_is_validated_then_promoted_before_persistence():
+def test_completed_operator_run_is_validated_before_atomic_acceptance():
     state = make_completed_state("22222222-2222-4222-8222-222222222222")
     candidate = AnalysisGenerationIdentity(
         generation_id="33333333-3333-4333-8333-333333333333",
@@ -270,23 +270,23 @@ def test_completed_operator_run_is_validated_then_promoted_before_persistence():
     async def validated(*args, **kwargs):
         calls.append("validated")
 
-    async def promoted(*args, **kwargs):
-        calls.append("promoted")
-
-    async def saved(*args, **kwargs):
-        calls.append("saved")
+    async def saved(working, *, promotion):
+        assert promotion is candidate
+        assert working.analysis_generation_id == candidate.generation_id
+        assert working.effective_input_snapshot_id == candidate.snapshot_id
+        calls.append("promoted_and_saved")
 
     with (
         patch("api.store._get_pool", new=AsyncMock(return_value=object())),
         patch("api.state_coherence.schema_available", new=AsyncMock(return_value=True)),
         patch("api.state_coherence.create_candidate", new=AsyncMock(return_value=candidate)),
         patch("api.state_coherence.validate_candidate", new=validated),
-        patch("api.state_coherence.promote_candidate", new=promoted),
+        patch("api.state_coherence.promote_candidate", side_effect=AssertionError("split promotion")),
         patch("api.store.save", new=saved),
     ):
         asyncio.run(api._accept_completed_analysis(state, None))
 
-    assert calls == ["validated", "promoted", "saved"]
+    assert calls == ["validated", "promoted_and_saved"]
     assert state.analysis_generation_id == candidate.generation_id
     assert state.effective_input_snapshot_id == candidate.snapshot_id
 

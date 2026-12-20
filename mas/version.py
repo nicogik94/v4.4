@@ -15,36 +15,22 @@ APP_VERSION = "4.4.0"
 def get_git_sha() -> str:
     """Return a short git SHA for provenance stamping.
 
-    Resolution order:
-    1. V4_GIT_SHA env var (explicit override)
-    2. GIT_SHA env var
-    3. GITHUB_SHA env var (set automatically in GitHub Actions)
-    4. git rev-parse --short HEAD if .git is reachable
-    5. "unknown"
+    Prefer a complete SHA in the same order as build provenance. An
+    abbreviated override is only a fallback in a checkout-less deployment.
     """
-    for var in ("V4_GIT_SHA", "GIT_SHA", "GITHUB_SHA"):
-        value = os.getenv(var, "").strip()
-        if value:
+    short = ""
+    for var in (*_ENV_OVERRIDE_NAMES, "GITHUB_SHA"):
+        value = os.getenv(var, "").strip().lower()
+        if normalize_exact_sha(value):
             return value[:12]
+        if not short and re.fullmatch(r"[0-9a-f]{7,39}", value):
+            short = value[:12]
 
-    try:
-        repo_root = _find_repo_root()
-        if repo_root is not None:
-            result = subprocess.run(
-                ["git", "rev-parse", "--short", "HEAD"],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=2,
-                cwd=str(repo_root),
-            )
-            sha = result.stdout.strip()
-            if sha:
-                return sha
-    except Exception:
-        pass
-
-    return "unknown"
+    if _find_repo_root() is not None:
+        exact = normalize_exact_sha(_git_head_sha(timeout=2))
+        if exact:
+            return exact[:12]
+    return short or "unknown"
 
 
 def _find_repo_root() -> Path | None:
@@ -69,8 +55,8 @@ def _find_repo_root() -> Path | None:
 # container stamped whatever it could see, which was nothing), and the SHA was
 # never written to the project state, so it could not survive the run.
 #
-# ``get_git_sha`` above is unchanged: /health and /runtime/preflight keep their
-# short-SHA display behaviour. The helpers below are the strict provenance
+# /health, /runtime/preflight and reports use the short display SHA above.
+# The helpers below are the strict provenance
 # contract used for evidence:
 #   * an exact 40-character commit id, or the empty string;
 #   * ``git_sha_status`` is ``exact`` or ``unavailable`` — never collapsed, never
@@ -250,14 +236,14 @@ def _resolve_exact_sha(environ: Mapping[str, str]) -> tuple[str, str]:
     return "", SOURCE_UNAVAILABLE
 
 
-def _git_head_sha() -> str:
+def _git_head_sha(*, timeout: int = 15) -> str:
     """``git rev-parse HEAD`` from the package root, or ``""``."""
     try:
         completed = subprocess.run(
-            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
+            ["git", "--no-pager", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=timeout,
             check=False,
         )
     except Exception:  # noqa: BLE001 - provenance never breaks a run

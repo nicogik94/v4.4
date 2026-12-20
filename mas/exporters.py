@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from xml.sax.saxutils import escape
 import re
 from typing import Any
+from urllib.parse import unquote
 
 from docx import Document
 from docx.shared import Pt
@@ -478,7 +479,11 @@ def export_project_profile_bytes(state: ProjectState, profile: str, format: str)
                 "profile=decision_memo_pilot_plan requires generated "
                 "report_output_mode=decision_memo_pilot_plan"
             )
-        markdown = _decision_memo_pilot_plan_export_markdown(state)
+        markdown = _prepend_report_freshness_warning(
+            _decision_memo_pilot_plan_export_markdown(state),
+            state,
+            current_code_version=current_version,
+        )
     elif profile_name == "client_dossier":
         markdown = build_client_dossier_markdown(state, current_code_version=current_version, citations=citations)
     else:
@@ -1202,19 +1207,183 @@ def _citation_appendix_markdown(blocks: _CitationBlocks) -> str:
     )
 
 
-def _safe_document_excerpt(summary: str) -> str:
-    # If redaction would change the quote, cite only the file and locator.
+_MAX_DOCUMENT_EXCERPT_CHARS = 220
+# Only values in a small public navigation grammar may pass through intact.
+# A list of credential names cannot cover opaque vendor-specific query keys.
+_URL_QUERY_START = re.compile(r"[?#](?=[^?#])")
+_QUERY_FIELD = re.compile(r"[?&#;][^?&#;\s=]+=")
+_PUBLIC_FIELD = r"(?:page=[0-9]{1,6}|lang=[a-z]{2}(?:-[a-z]{2})?|(?:chunk|row)=[0-9]{1,9}(?:-[0-9]{1,9})?)"
+_PUBLIC_QUERY = re.compile(rf"(?:[?&#;]{_PUBLIC_FIELD})+", re.I)
+_PENDING_VALUE = re.compile(_QUERY_FIELD.pattern + r"(?:Basic|Bearer)?\Z", re.I)
+_SPACED_EQUALS = re.compile(r"\s+=")
+_SPACED_FIELD = re.compile(r"\s+([\w.%\[\]-]+)\s*=")
+_VALUE_OPENERS = ("(", "[", "<", '"', "'")
+# Closing punctuation can occur *inside* a value. Only opening delimiters
+# require special handling, because a wrapped value can contain whitespace.
+_LINK_PART = re.compile(r"""(?:[^\s<"'|(\[]|(?<!=)'|(?<!=)\[[\w.-]*\](?=\s*=))+""")
+# A compact token copied from a wrapped line can continue across either dot.
+# Only look at a private assignment, never reflow surrounding report prose.
+_COMPACT_VALUE = re.compile(
+    r"\s*(?:(?:Basic|Bearer)\s+)?(?:[A-Za-z0-9_-]+\s*\.\s*){2}[A-Za-z0-9_-]+[^\s|&;#?]*",
+    re.I,
+)
+# A pasted value may be wrapped, quoted, or start on the following line.
+# Stop at the next field so a later, separately wrapped value is checked too.
+_LINK_VALUE = re.compile(
+    r"""\s*(?:(?:Basic|Bearer)\s+)?"""
+    r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|<[^<>\r\n]*>|\([^()\r\n]*\)|\[[^\]\r\n]*\])?"""
+    r"""[^\s|&;#?]*""",
+    re.I,
+)
+
+
+def _redact_private_links(text: str) -> str:
+    """Filter query assignments and userinfo before generic secret redaction."""
+    pieces = []
+    cursor = scan = 0
+    while part := _LINK_PART.search(text, scan):
+        url = unquote(part.group()).replace("&amp;", "&")
+        scan = part.end()
+        # Pasted or wrapped queries can have whitespace on either side of
+        # the key. Track offsets in the input, not in its decoded version.
+        if url.endswith(("?", "#", "&", ";")) and (field := _SPACED_FIELD.match(text, scan)):
+            url += field.group(1) + "="
+            scan = field.end()
+        elif (equals := _SPACED_EQUALS.match(text, scan)) and re.search(r"[?&#;][^?&#;\s=]+\Z", url):
+            url += "="
+            scan = equals.end()
+        # Treat opaque URL query strings as private too. A bare question
+        # mark or a Markdown heading in prose is not a URL.
+        link = "/" in url or re.search(r"\.\w+[?#]|\?[\w%+~-]", url)
+        query = (_URL_QUERY_START.search(url) if link else None) or _QUERY_FIELD.search(url)
+        opener = text[scan:scan + 1] in _VALUE_OPENERS
+        # A delimiter inside a private value does not turn its suffix into
+        # public prose, even if that suffix resembles a navigation field.
+        continuation = bool(pieces) and part.start() == cursor
+        if not continuation and not re.search(r"(?:https?:)?//[^/?#\s]+@", url, re.I):
+            if not query or (not opener and _PUBLIC_QUERY.fullmatch(url[query.start():].rstrip(".,)>]"))):
+                continue
+        pieces.extend((text[cursor:part.start()], REDACTED))
+        equals = text.rfind("=", part.start(), scan)
+        compact = _COMPACT_VALUE.match(text, equals + 1) if equals >= 0 else None
+        if compact and compact.end() > scan:
+            scan = compact.end()
+        elif opener or _PENDING_VALUE.search(url):
+            # Resume exactly where this value ends. The same token can
+            # continue with another "&field=" and a second wrapped value.
+            scan = _LINK_VALUE.match(text, scan).end()
+        cursor = scan
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _safe_document_text(summary: str) -> str:
+    # Check the entire text before selecting an excerpt. A credential may
+    # begin earlier than the passage or continue into the next chunk.
     text = " ".join(summary.split())
     if (
         _redact_unsafe_string(text) != text
+        or re.search(r"[?&#;]\s+[^?&#;\s=]+\s*=", unquote(text))
         or _suppress_client_internal_locator_tokens(text) != text
         or re.search(r"[\x00-\x1f]|\b[\w.+-]+@[\w.-]+\.[\w-]+", text)
-        or re.search(r"(?<!\w)/(?:home|Users|mnt|root|workspace|tmp|var|opt|Volumes)/", text)
+        # Absolute and explicitly relative paths can have arbitrary roots.
+        # Ignore separators within URLs, dates, fractions and other words.
+        or re.search(r"(?<![\w./~-])(?:\.{1,2}|~)?/[^\s/]+(?:/[^\s/]+|\.[a-zA-Z0-9]+)", text)
     ):
         return ""
-    if len(text) > 220:
-        text = text[:220].rsplit(" ", 1)[0] + "…"
     return text
+
+
+def _safe_document_excerpt(summary: str) -> str:
+    text = _safe_document_text(summary)
+    if len(text) > _MAX_DOCUMENT_EXCERPT_CHARS:
+        text = text[:_MAX_DOCUMENT_EXCERPT_CHARS].rsplit(" ", 1)[0] + "…"
+    return text
+
+
+# A sentence fragment after a period may still be governed by a prohibition,
+# condition or exception preceding a title. Veto such cuts regardless of the
+# title's spelling. This never edits an intact, short paragraph.
+_QUALIFIED_PREFIX = re.compile(
+    r"\b(?:no|not|never|without|unless|except|only|cannot|"
+    r"forbid\w*|prohibit\w*|ni|nor|nunca|jamás|ning[uú]n\w*|nadie|sin|salvo|excepto|"
+    r"si|s[oó]lo|[uú]nicamente|proh[ií]b\w*|impid\w*|deneg\w*)\b",
+    re.I,
+)
+
+
+def _passage_boundary(before: str, after: str) -> bool:
+    if not before or not after:
+        return True  # document edge
+    if not before.endswith((".", "!", "?")) or not after[0].isupper():
+        return False
+    if not before.endswith("."):
+        return True
+    # A hard chunk boundary or a blank line can follow an abbreviation.
+    # Never discard the start of a condition by splitting at earlier dots.
+    clause = re.split(r"\n\s*\n", before)[-1]
+    ending = re.search(r"\b(\w+)\.$", clause)
+    if not ending or (ending.start() and clause[ending.start() - 1] == "."):
+        return False
+    word = ending.group(1)
+    if _QUALIFIED_PREFIX.search(clause):
+        return False
+    # A period after a determiner and a single word is ambiguous even when
+    # the word is long and lowercase. Prefer the locator to guessing a title.
+    if re.search(r"\b(?:el|la|los|las|al|del|the|to|by|of)\s+$", clause[:ending.start()], re.I):
+        return False
+    # Standalone words such as section headings may start with a capital.
+    # Assess the final word locally only after checking the full qualifier.
+    standalone = not ending.start() or re.search(r"[.!?]\s+\Z", clause[:ending.start()]) is not None
+    return len(word) > 3 and (word.islower() or (standalone and len(word) > 6))
+
+
+def _citation_excerpt(chunks: list[str], index: int, claim: str) -> str:
+    """Keep a short chunk whole. In a long one, require a unique literal anchor.
+
+    The marker only identifies the chunk. Never turn the model's words into
+    a quotation, or clip a qualifying condition to meet the length limit.
+    """
+    summary = chunks[index]
+    previous = chunks[index - 1] if index else ""
+    following = chunks[index + 1] if index + 1 < len(chunks) else ""
+    text = _safe_document_text(summary)
+    if not text:
+        return ""
+    if (
+        len(text) <= _MAX_DOCUMENT_EXCERPT_CHARS
+        and _passage_boundary(previous, text)
+        and _passage_boundary(text, following)
+    ):
+        return text
+
+    # Even a short chunk may start mid-word but contain a later, complete
+    # paragraph. Only quote it if it passes both boundary checks below.
+    # Subject-only overlap can point to an unrelated paragraph. Accept the
+    # literal claim, or its last three words at the end of a source sentence.
+    literal = " ".join(claim.casefold().split()).strip('«»“”"…*.!?')
+    ending = re.search(r"\b\w+ \w+ \w+$", literal)
+    if not ending:
+        return ""
+    exact = re.compile(r"\b" + re.escape(literal) + r"\b")
+    suffix = re.compile(r"\b" + re.escape(ending.group()) + r"(?=[.!?](?:\s|$)|$)")
+    # Punctuation inside a paragraph is not a structural boundary. An
+    # abbreviation or a chain of titles can leave an apparently literal
+    # match that reverses the original meaning. Keep the complete paragraph
+    # or retain only the locator, even for a unique exact match.
+    paragraphs = [" ".join(block.split()) for block in re.split(r"\n\s*\n", summary)]
+    passages = [previous, *paragraphs, following]
+    match = ""
+    for i, passage in enumerate(paragraphs, 1):
+        folded = passage.casefold()
+        if not (exact.search(folded) or suffix.search(folded)):
+            continue
+        if match or len(passage) > _MAX_DOCUMENT_EXCERPT_CHARS:
+            return ""
+        if not (_passage_boundary(passages[i - 1], passage) and _passage_boundary(passage, passages[i + 1])):
+            return ""
+        match = passage
+    return _safe_document_text(match)
 
 
 def _client_knowledge(state: ProjectState) -> dict[tuple[str, str], RetrievalEligibleItem]:
@@ -1227,8 +1396,8 @@ def _client_knowledge(state: ProjectState) -> dict[tuple[str, str], RetrievalEli
 
 def _quotable_document_sources(
     state: ProjectState, allowed: dict[tuple[str, str], RetrievalEligibleItem],
-) -> set[str]:
-    """Keep locators, but withhold quotes if a credential spans chunks."""
+) -> dict[str, list[str]]:
+    """Return ordered projections only for fully authorized, safe sources."""
     layer = state.knowledge_layer
     expected = {f.source_id: f.parse_summary.chunk_count for f in layer.uploaded_files}
     parts: dict[str, list[tuple[int, str]]] = {}
@@ -1237,10 +1406,13 @@ def _quotable_document_sources(
             continue
         record = allowed.get((item.source_id, item.item_id))
         index = item.structured_payload.get("chunk_index")
-        if record and type(index) is int and record.projection.summary == item.summary.strip():
+        if (
+            record and type(index) is int and record.projection.summary
+            and record.projection.summary == item.summary.strip()
+        ):
             parts.setdefault(item.source_id, []).append((index, record.projection.summary))
 
-    quotable = set()
+    quotable: dict[str, list[str]] = {}
     for source, chunks in parts.items():
         # A missing or excluded neighbour could contain the credential key.
         if len(chunks) != expected.get(source):
@@ -1250,8 +1422,8 @@ def _quotable_document_sources(
             continue
         # Hard cuts can split a word. Paragraph boundaries can strip a space.
         texts = [text for _, text in chunks]
-        if all(_safe_document_excerpt(sep.join(texts)) for sep in ("", " ")):
-            quotable.add(source)
+        if all(_safe_document_text(sep.join(texts)) for sep in ("", " ")):
+            quotable[source] = texts
     return quotable
 
 
@@ -1273,7 +1445,7 @@ def _render_document_citations(
     spanish = str(state.report_output_language or state.output_language).startswith("es")
     label = "Fuente" if spanish else "Source"
     unresolved = "[Referencia sin resolver]" if spanish else "[Unresolved reference]"
-    references: dict[tuple[str, str], int] = {}
+    references: dict[tuple[str, str, str], int] = {}
     entries: list[str] = []
 
     def replace(match: re.Match[str]) -> str:
@@ -1289,26 +1461,41 @@ def _render_document_citations(
         key = (evidence_id, locator)
         if not record or projected_citation(item, record) != key:
             return unresolved
-        if key not in references:
+        filename = record.projection.source_name
+        excerpt = ""
+        if category == "uploaded_document":
+            position = anchor = locator.replace("chunk=", "fragmento " if spanish else "chunk ")
+            if item.source_id in quotable:
+                # A preceding line or sentence may refer to a different claim.
+                start = markdown.rfind("\n", 0, match.start()) + 1
+                line = re.sub(EVIDENCE_CITATION_MARKER_REGEX, "", markdown[start:match.start()])
+                claim = re.split(r"(?<=[.!?])\s+|\|", line.rstrip())[-1]
+                excerpt = _citation_excerpt(
+                    quotable[item.source_id], item.structured_payload["chunk_index"] - 1, claim,
+                )
+        else:
+            # Table summaries are generated descriptions, not quotations.
+            sheet, _, rows = locator.rpartition("row=")
+            position = anchor = ("filas " if spanish else "rows ") + rows
+            if sheet:
+                name = sheet.removeprefix("sheet=").removesuffix(";")
+                anchor = ("hoja " if spanish else "sheet ") + name + ", " + anchor
+
+        # File and sheet names are untrusted. Avoid even local account names
+        # and hidden line breaks. Deduplicate only after withholding the quote.
+        source = _safe_document_text(f"{filename} — {anchor}")
+        if not filename or not source or re.search(r"[/\\@\x00-\x1f\x7f]", f"{filename}{anchor}"):
+            source = position
+            excerpt = ""
+
+        # Distinct claims can legitimately point to different passages in one chunk.
+        reference = (evidence_id, locator, excerpt)
+        if reference not in references:
             number = len(references) + 1
-            references[key] = number
-            filename = record.projection.source_name
-            if category == "uploaded_document":
-                anchor = locator.replace("chunk=", "fragmento " if spanish else "chunk ")
-                excerpt = _safe_document_excerpt(record.projection.summary) if item.source_id in quotable else ""
-            else:
-                # Table summaries are generated descriptions, not quotations.
-                sheet, _, rows = locator.rpartition("row=")
-                anchor = ("filas " if spanish else "rows ") + rows
-                if sheet:
-                    name = sheet.removeprefix("sheet=").removesuffix(";")
-                    anchor = ("hoja " if spanish else "sheet ") + name + ", " + anchor
-                excerpt = ""
-            source = _suppress_client_internal_locator_tokens(_redact_unsafe_string(f"{filename} — {anchor}"))
-            source = " ".join(source.split())
+            references[reference] = number
             quote = f" «{excerpt}»" if excerpt else ""
             entries.append(f"[{label} {number}] {source}.{quote}")
-        return f"[{label} {references[key]}]"
+        return f"[{label} {references[reference]}]"
 
     rendered = re.sub(EVIDENCE_CITATION_MARKER_REGEX, replace, str(markdown or ""))
     if entries:
@@ -3296,7 +3483,8 @@ def _as_pdf_text(text: str) -> str:
 
 
 def _build_dossier_blocks(state: ProjectState) -> list[dict]:
-    return _markdown_to_blocks(build_operator_dossier_markdown(state, include_freshness=False))
+    markdown = build_operator_dossier_markdown(state, include_freshness=False)
+    return _markdown_to_blocks(_prepend_report_freshness_warning(markdown, state))
 
     blocks: list[dict] = []
 
@@ -4876,6 +5064,10 @@ def _is_sensitive_key(key: str) -> bool:
 
 def _redact_unsafe_string(value: str) -> str:
     text = str(value or "")
+    # Include relative and protocol-relative links. An apostrophe can be
+    # part of a path. Keep adjacent Markdown text and public links intact.
+    if any(char in text for char in ("?", "#", "&", ";", "%", "@")):
+        text = _redact_private_links(text)
     # Recognize quoted JSON keys and values, and the scheme preceding an
     # authorization header's value. Excerpts reject the whole passage on a hit.
     text = re.sub(
@@ -4889,7 +5081,7 @@ def _redact_unsafe_string(value: str) -> str:
     text = re.sub(r"(?i)\b[A-Z]:[\\/][^\s|]+", REDACTED, text)
     text = re.sub(r"\\\\[A-Za-z0-9_.-]+\\[^\s|]+", REDACTED, text)
     text = re.sub(r"file://[^\s|]+", REDACTED, text)
-    text = re.sub(r"(?<!https:)(?<!http:)\b/(Users|home|mnt|var|tmp|root|workspace|Volumes|opt)/[^\s|]+", REDACTED, text)
+    text = re.sub(r"(?<![\w./-])/(Users|home|mnt|var|tmp|root|workspace|Volumes|opt|private|srv)/[^\s|]+", REDACTED, text)
     return text
 
 

@@ -1,8 +1,11 @@
 """Durable workflow run state and active-run guards."""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import asyncio
 import logging
 import os
 import re
@@ -60,6 +63,123 @@ class WorkflowRunRecoveryResult:
 
 class WorkflowRunStateError(RuntimeError):
     public_message = "Workflow run state is unavailable. Check server-side runtime storage."
+
+
+# Workers and manual phases set this context for the life of their reservation.
+# Never hold a transaction across an LLM call.
+_owner: ContextVar[tuple[str, str] | None] = ContextVar("workflow_owner", default=None)
+
+
+@asynccontextmanager
+async def workflow_owner(run_id: str | None, project_id: str):
+    token = _owner.set((run_id, project_id) if run_id else None)
+    try:
+        yield
+    finally:
+        _owner.reset(token)
+
+
+# Keep the advisory lock on a dedicated session, never on a borrowed
+# connection or in an open transaction across a provider call. A process
+# failure closes the session, restoring normal stale-run recovery.
+_MANUAL_HEARTBEAT_SECONDS = 60
+_manual_session: ContextVar[Any] = ContextVar("manual_phase_session", default=None)
+
+
+def require_manual_phase_lease() -> None:
+    """Stop new attempts on lease loss. In-flight usage can still be saved."""
+    session = _manual_session.get()
+    if session is not None and session.is_closed():
+        raise WorkflowRunStateError("Manual phase lease lost.")
+
+
+async def _touch_manual_phase(session, run_id: str, project_id: str) -> bool:
+    result = await session.execute(
+        """
+        UPDATE workflow_runs SET heartbeat_at = NOW()
+        WHERE run_id = $1::uuid AND project_id = $2 AND status IN ('queued', 'running')
+        """,
+        run_id, project_id,
+    )
+    return result == "UPDATE 1"
+
+
+async def _renew_manual_phase(session, run_id: str, project_id: str) -> None:
+    while not session.is_closed():
+        await asyncio.sleep(_MANUAL_HEARTBEAT_SECONDS)
+        try:
+            if not await _touch_manual_phase(session, run_id, project_id):
+                return
+        except Exception as exc:
+            # A transient SQL timeout does not release the session lock.
+            # Do not cancel an already dispatched, potentially billed call.
+            logger.warning("Manual phase heartbeat failed (%s)", type(exc).__name__)
+
+
+@asynccontextmanager
+async def manual_phase_lease(run_id: str, project_id: str):
+    """Keep a live manual phase out of stale recovery in every API process."""
+    if not store.DATABASE_URL:
+        # The in-memory backend never reclaims runs by age.
+        yield
+        return
+
+    import asyncpg
+
+    pool = await _get_ready_pool()
+    async with pool.acquire() as conn:
+        search_path = await conn.fetchval("SHOW search_path")
+    session = await asyncpg.connect(
+        store.DATABASE_URL, server_settings={"search_path": search_path},
+        timeout=10, command_timeout=10,
+    )
+    try:
+        held = await session.fetchval(
+            "SELECT pg_try_advisory_lock(hashtextextended('manual-phase:' || $1::uuid::text, 0))",
+            run_id,
+        )
+        # Recovery might already have committed while this connection opened.
+        if not held or not await _touch_manual_phase(session, run_id, project_id):
+            raise WorkflowRunStateError("Manual phase reservation unavailable.")
+        token = _manual_session.set(session)
+        heartbeat = asyncio.create_task(_renew_manual_phase(session, run_id, project_id))
+        try:
+            yield
+        finally:
+            _manual_session.reset(token)
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+    finally:
+        # This is not a pool connection. Closing it also drops the lock on
+        # cancellation, including a cancellation during the acquisition.
+        await session.close(timeout=5)
+
+
+async def lock_active_workflow(conn, project_id: str | None = None) -> str | None:
+    """Fence a write in the caller's transaction, including after a long pause."""
+    owner = _owner.get()
+    if owner is None:
+        return
+    run_id, expected = owner
+    if project_id is not None and project_id != expected:
+        raise WorkflowRunStateError("Workflow project mismatch.")
+    if conn is None:
+        # A database outage must not turn a durable write into a memory write.
+        run = _memory_runs.get(run_id)
+        active = run and run.project_id == expected and run.status in ACTIVE_RUN_STATUSES
+    else:
+        active = await conn.fetchval(
+            """
+            SELECT 1 FROM workflow_runs
+            WHERE run_id = $1::uuid AND project_id = $2 AND status IN ('queued', 'running')
+            FOR UPDATE
+            """,
+            run_id,
+            expected,
+        )
+    if not active:
+        raise WorkflowRunStateError("Workflow run is no longer active.")
+    return run_id
 
 
 async def create_workflow_run(project_id: str, *, code_version: str | None = None) -> WorkflowRunAcquisition:
@@ -229,7 +349,7 @@ async def recover_stale_active_runs(
         )
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, store._transaction(conn):
             recovered_rows = await conn.fetch(
                 """
                 WITH stale AS (
@@ -241,6 +361,7 @@ async def recover_stale_active_runs(
                             < NOW() - ($1::int * INTERVAL '1 second')
                     ORDER BY COALESCE(heartbeat_at, started_at, created_at) ASC
                     LIMIT $2::int
+                    FOR UPDATE SKIP LOCKED
                 )
                 UPDATE workflow_runs wr
                 SET status = 'failed',
@@ -249,6 +370,10 @@ async def recover_stale_active_runs(
                     error_summary = $4
                 FROM stale
                 WHERE wr.run_id = stale.run_id
+                  -- Only take transaction locks for the bounded candidate set.
+                  AND pg_try_advisory_xact_lock(
+                      hashtextextended('manual-phase:' || stale.run_id::text, 0)
+                  )
                 RETURNING wr.run_id
                 """,
                 threshold,
@@ -256,6 +381,7 @@ async def recover_stale_active_runs(
                 excluded,
                 ABANDONED_RUN_ERROR_SUMMARY,
             )
+            await _close_active_jobs(conn, recovered_rows)
             stale_remaining = await conn.fetchval(
                 """
                 SELECT COUNT(*)
@@ -492,7 +618,7 @@ def clear_memory_run_state() -> None:
 
 async def _get_ready_pool():
     try:
-        pool = await store._get_pool()
+        pool = await store._project_pool()
         if pool is None:
             return None
         await _ensure_schema(pool)
@@ -573,24 +699,56 @@ async def _insert_workflow_run(conn, project_id: str, code_version: str):
     )
 
 
-async def _recover_stale_project_run_with_conn(conn, project_id: str, threshold: int) -> int:
-    row = await conn.fetchrow(
+async def _close_active_jobs(conn, runs) -> None:
+    """Close jobs only for runs just transitioned in this transaction."""
+    if not runs:
+        return
+    # Recovery and terminal transitions hold the run row lock. Close only
+    # the checkpoint that still belongs to that exact failed run.
+    failed = [row["run_id"] for row in runs if row.get("status", "failed") == "failed"]
+    if failed:
+        await store.close_failed_phases(conn, failed)
+    # Older deployments may still have run tracking without the queue table.
+    if not await conn.fetchval("SELECT to_regclass('workflow_jobs') IS NOT NULL"):
+        return
+    await conn.execute(
         """
-        UPDATE workflow_runs
-        SET status = 'failed',
-            finished_at = NOW(),
-            heartbeat_at = NOW(),
-            error_summary = $3
-        WHERE project_id = $1
-          AND status IN ('queued', 'running')
-          AND COALESCE(heartbeat_at, started_at, created_at)
-                < NOW() - ($2::int * INTERVAL '1 second')
-        RETURNING run_id
+        UPDATE workflow_jobs j
+        SET status = wr.status, finished_at = wr.finished_at, error_summary = wr.error_summary
+        FROM workflow_runs wr
+        WHERE wr.run_id = ANY($1::uuid[])
+          AND wr.status IN ('succeeded', 'failed')
+          AND j.run_id = wr.run_id AND j.project_id = wr.project_id
+          AND j.status IN ('queued', 'running')
         """,
-        project_id,
-        threshold,
-        ABANDONED_RUN_ERROR_SUMMARY,
+        [row["run_id"] for row in runs],
     )
+
+
+async def _recover_stale_project_run_with_conn(conn, project_id: str, threshold: int) -> int:
+    async with store._transaction(conn):
+        row = await conn.fetchrow(
+            """
+            UPDATE workflow_runs
+            SET status = 'failed',
+                finished_at = NOW(),
+                heartbeat_at = NOW(),
+                error_summary = $3
+            WHERE project_id = $1
+              AND status IN ('queued', 'running')
+              AND COALESCE(heartbeat_at, started_at, created_at)
+                    < NOW() - ($2::int * INTERVAL '1 second')
+              AND pg_try_advisory_xact_lock(
+                  hashtextextended('manual-phase:' || run_id::text, 0)
+              )
+            RETURNING run_id
+            """,
+            project_id,
+            threshold,
+            ABANDONED_RUN_ERROR_SUMMARY,
+        )
+        if row:
+            await _close_active_jobs(conn, [row])
     return 1 if row else 0
 
 
@@ -630,7 +788,7 @@ async def _update_run(
             touch_heartbeat=touch_heartbeat,
         )
 
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, store._transaction(conn):
         row = await conn.fetchrow(
             """
             UPDATE workflow_runs
@@ -649,7 +807,7 @@ async def _update_run(
                     WHEN $7 THEN NOW()
                     ELSE heartbeat_at
                 END
-            WHERE run_id = $1::uuid
+            WHERE run_id = $1::uuid AND status IN ('queued', 'running')
             RETURNING run_id, project_id, status, current_phase, created_at,
                       started_at, finished_at, heartbeat_at, error_summary, code_version
             """,
@@ -661,6 +819,8 @@ async def _update_run(
             error_summary,
             touch_heartbeat,
         )
+        if row and set_finished:
+            await _close_active_jobs(conn, [row])
     return _row_to_record(row) if row else None
 
 
@@ -699,7 +859,7 @@ def _update_memory_run(
     touch_heartbeat: bool,
 ) -> WorkflowRunRecord | None:
     existing = _memory_runs.get(run_id)
-    if existing is None:
+    if existing is None or existing.status not in ACTIVE_RUN_STATUSES:
         return None
     next_status = status or existing.status
     record = WorkflowRunRecord(

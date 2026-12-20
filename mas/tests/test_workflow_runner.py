@@ -3366,6 +3366,80 @@ class TestPhaseBookkeeping(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated.monitor.commitment_score, 81)
         self.assertNotIn("monitor", updated.phase_failure_details)
 
+    async def test_acknowledged_stop_blocks_next_phase_before_routing(self):
+        with patch.dict(store._mem, {}, clear=True):
+            state = ProjectState(project_id="stop-before-phase", project_name="Test", brief="Example")
+            await store.save(state)
+            worker = await store.load(state.project_id)
+            await api.kill_project(state.project_id, api.KillSwitchRequest(reason="Halt"))
+            with patch("orchestrator.call_llm", new_callable=AsyncMock) as call:
+                result = await run_phase_node(worker, "classify")
+            call.assert_not_awaited()
+            self.assertEqual(result.phase_status["classify"], PhaseStatus.FAILED)
+            self.assertTrue(result.kill_switch_active)
+            self.assertNotIn("_stored_policy_events", result.model_dump())
+
+    async def test_operator_changes_block_retry_and_survive_later_successful_save(self):
+        for control in ("kill_switch", "budget"):
+            with self.subTest(control=control), patch.dict(store._mem, {}, clear=True):
+                state = make_completed_state("operator-during-" + control)
+                state.phase_status["monitor"] = PhaseStatus.PENDING
+                state.monitor = None
+                await store.save(state)
+                worker = await store.load(state.project_id)
+                decisions = []
+
+                async def simulated_route(*args, before_attempt, **kwargs):
+                    # Use the same hook the gateway calls for each candidate.
+                    decisions.append(await before_attempt.check(None, 0, 0.01))
+                    if control == "kill_switch":
+                        await api.kill_project(state.project_id, api.KillSwitchRequest(reason="Halt"))
+                    else:
+                        await api.set_budget_caps(state.project_id, api.BudgetCapsRequest(max_total_cost_usd=0))
+                    decisions.append(await before_attempt.check(None, 0, 0.01))
+                    return LLMResponse(
+                        ok=False, error="Denied", error_type=control,
+                        model_used="", provider_used="", attempt_count=0,
+                    )
+
+                with patch("orchestrator.call_llm", side_effect=simulated_route), patch(
+                    "priors.get_prior_hint", new=AsyncMock(return_value="")
+                ):
+                    updated = await run_phase_node(worker, "monitor")
+                self.assertIsNone(decisions[0])
+                self.assertEqual(decisions[1]["category"], control)
+                self.assertEqual(updated.phase_status["monitor"], PhaseStatus.FAILED)
+                await store.save(updated)
+                await store.save(updated)
+                final = await store.load(state.project_id)
+                event = "kill_switch_triggered" if control == "kill_switch" else "budget_caps_updated"
+                self.assertEqual(sum(e["event_type"] == event for e in final.policy_audit_log), 1)
+                self.assertEqual(final.budget_consumed["llm_call_count"], 0)
+
+    async def test_unavailable_controls_cannot_authorize_a_call_or_acknowledge_an_edit(self):
+        with patch.dict(store._mem, {}, clear=True):
+            state = ProjectState(project_id="unavailable", project_name="Test", brief="Example")
+            await store.save(state)
+            worker = await store.load(state.project_id)
+            with patch.object(store, "DATABASE_URL", "configured"), patch.object(
+                store, "_get_pool", new=AsyncMock(return_value=None)
+            ), patch("orchestrator.call_llm", new_callable=AsyncMock) as call:
+                with self.assertRaises(RuntimeError):
+                    await run_phase_node(worker, "classify")
+                call.assert_not_awaited()
+                with self.assertRaises(store.ProjectStoreUnavailable):
+                    await store.save(ProjectState(project_id="not-created"))
+                self.assertNotIn("not-created", store._mem)
+                with self.assertRaises(store.ProjectStoreUnavailable):
+                    await store.load(state.project_id)
+                with self.assertRaises(store.ProjectStoreUnavailable):
+                    await store.list_all()
+                with self.assertRaises(store.ProjectStoreUnavailable):
+                    await store.delete(state.project_id)
+                self.assertIn(state.project_id, store._mem)
+                with self.assertRaises(store.ProjectStoreUnavailable):
+                    await api.kill_project(state.project_id, api.KillSwitchRequest(reason="Test"))
+
     async def test_pre_attempt_governance_denial_fails_without_retry_or_fallback(self):
         state = make_completed_state("pre-attempt-governance")
         state.phase_status["monitor"] = PhaseStatus.PENDING
@@ -3796,10 +3870,19 @@ class _RunStateConn:
         self.now = RECOVERY_NOW
 
     async def execute(self, query, *args):
+        if "UPDATE workflow_jobs j" in query and "FROM workflow_runs wr" in query:
+            for run_id in args[0]:
+                run = self.rows[run_id]
+                job_id = self.active_jobs_by_run.pop(run_id, None)
+                if job_id:
+                    for field in ("status", "finished_at", "error_summary"):
+                        self.jobs[job_id][field] = run[field]
         return "OK"
 
     async def fetchval(self, query, *args):
         normalized = " ".join(query.split()).upper()
+        if "TO_REGCLASS('WORKFLOW_JOBS')" in normalized:
+            return True
         if "COALESCE(HEARTBEAT_AT" in normalized:
             threshold = self._threshold_arg(args, 0)
             excluded = self._excluded_projects(args)
@@ -4402,6 +4485,89 @@ class TestApiRunWorkflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(succeeded.current_phase, "report")
         self.assertIsNotNone(succeeded.finished_at)
         self.assertFalse(await workflow_run_state.has_active_project_run("run-state-project"))
+
+    async def test_late_worker_cannot_restart_a_failed_run_or_release_its_replacement(self):
+        state = ProjectState(project_id="lost-run", project_name="Lost", brief="Worker was delayed")
+        state.analysis_generation_id = "previously-accepted"
+        original = (await workflow_run_state.create_workflow_run(state.project_id)).run
+        terminal = await workflow_run_state.mark_run_failed(original.run_id, error="interrupted")
+        replacement = (await workflow_run_state.create_workflow_run(state.project_id)).run
+
+        with patch("api.store.load", new=AsyncMock(return_value=state)), patch(
+            "api.run_workflow_sequence", new_callable=AsyncMock
+        ) as execute:
+            await api._run_workflow(state.project_id, original.run_id)
+        execute.assert_not_awaited()
+        self.assertEqual(state.analysis_generation_id, "previously-accepted")
+        self.assertIsNone(await workflow_run_state.mark_run_phase(original.run_id, "audit"))
+        self.assertIsNone(await workflow_run_state.mark_run_succeeded(original.run_id))
+        self.assertEqual(await workflow_run_state.get_workflow_run(original.run_id), terminal)
+        self.assertEqual(await workflow_run_state.get_active_project_run(state.project_id), replacement)
+
+    async def test_late_phase_cannot_persist_or_promote_after_recovery(self):
+        for late_save in (True, False):
+            with self.subTest(late_save=late_save):
+                state = make_completed_state(f"late-phase-{late_save}")
+                run = (await workflow_run_state.create_workflow_run(state.project_id)).run
+
+                async def delayed_result(snapshot, persist_state):
+                    await workflow_run_state.mark_run_failed(run.run_id, error="interrupted")
+                    if late_save:
+                        await persist_state(snapshot)
+                    return snapshot
+
+                with (
+                    patch("api.store.load", new=AsyncMock(return_value=state)),
+                    patch("api.run_workflow_sequence", side_effect=delayed_result),
+                    patch("api.store.save", new_callable=AsyncMock) as save,
+                    patch("api._accept_completed_analysis", new_callable=AsyncMock) as accept,
+                ):
+                    await api._run_workflow(state.project_id, run.run_id)
+                save.assert_not_awaited()
+                accept.assert_not_awaited()
+                closed = await workflow_run_state.get_workflow_run(run.run_id)
+                self.assertEqual(closed.status, "failed")
+                self.assertEqual(closed.error_summary, "interrupted")
+
+    async def test_late_phase_cannot_mutate_a_cached_checkpoint(self):
+        state = ProjectState(project_id="cached-run", project_name="Cached", brief="Original")
+        run = (await workflow_run_state.create_workflow_run(state.project_id)).run
+        observed = []
+
+        async def delayed_result(snapshot, persist_state):
+            snapshot.brief = "Checkpoint"
+            observed.append(api.store._mem[state.project_id].brief)
+            await persist_state(snapshot)
+            await workflow_run_state.mark_run_failed(run.run_id, error="interrupted")
+            snapshot.brief = "Discard this result"
+            snapshot.phase_status["audit"] = PhaseStatus.FAILED
+            await persist_state(snapshot)
+
+        with patch.dict(api.store._mem, {state.project_id: state}), patch(
+            "api.run_workflow_sequence", side_effect=delayed_result
+        ):
+            await api._run_workflow(state.project_id, run.run_id)
+            cached = api.store._mem[state.project_id]
+            self.assertEqual(observed, ["Original"])
+            self.assertEqual(cached.brief, "Checkpoint")
+            self.assertNotEqual(cached.phase_status.get("audit"), PhaseStatus.FAILED)
+
+    async def test_active_memory_run_can_save_and_accept_completed_analysis(self):
+        state = make_completed_state("memory-success")
+        run = (await workflow_run_state.create_workflow_run(state.project_id)).run
+
+        async def finish(snapshot, persist_state):
+            await persist_state(snapshot)
+            return snapshot
+
+        with (
+            patch("api.store.load", new=AsyncMock(return_value=state)),
+            patch("api.run_workflow_sequence", side_effect=finish),
+            patch("api.store.save", new_callable=AsyncMock) as save,
+        ):
+            await api._run_workflow(state.project_id, run.run_id)
+        self.assertEqual(save.await_count, 2)
+        self.assertEqual((await workflow_run_state.get_workflow_run(run.run_id)).status, "succeeded")
 
     async def test_duplicate_active_run_is_blocked_after_local_running_set_is_lost(self):
         state = ProjectState(project_id="durable-duplicate", project_name="Duplicate", brief="Run once")

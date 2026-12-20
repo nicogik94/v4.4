@@ -471,6 +471,51 @@ class TestRuntimePreflight(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queue["running_job_count"], 0)
         self.assertEqual(queue["failed_job_count"], 0)
 
+    async def test_queue_preflight_survives_missing_access_to_runs(self):
+        conn = _SchemaAwareConn()
+        conn.fetch = AsyncMock(side_effect=PermissionError("private diagnostic"))
+        with patch.object(workflow_queue, "_get_ready_pool", new=AsyncMock(return_value=_SchemaAwarePool(conn))):
+            with self.assertLogs(workflow_queue.logger, level="WARNING") as logs:
+                posture = await workflow_queue.get_queue_posture()
+        self.assertEqual(posture["status"], "fail")
+        self.assertFalse(posture["durable_queue_active"])
+        self.assertNotIn("private diagnostic", str(posture) + str(logs.output))
+
+    async def test_orphaned_jobs_are_reported_separately_without_mutating_history(self):
+        import sqlite3
+
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE workflow_runs (run_id TEXT, project_id TEXT, status TEXT);
+            CREATE TABLE workflow_jobs (
+                run_id TEXT, project_id TEXT, status TEXT, attempt_count INT, max_attempts INT
+            );
+            INSERT INTO workflow_runs VALUES
+                ('a', 'one', 'failed'), ('b', 'two', 'succeeded'),
+                ('c', 'three', 'running'), ('d', 'four', 'queued');
+            INSERT INTO workflow_jobs VALUES
+                ('a', 'one', 'running', 1, 1), ('b', 'two', 'queued', 0, 1),
+                ('c', 'three', 'running', 1, 1), ('d', 'four', 'queued', 1, 1),
+                ('c', 'other', 'queued', 0, 1), ('missing', 'five', 'queued', 0, 1),
+                ('old', 'six', 'failed', 1, 1);
+            PRAGMA query_only = ON;
+        """)
+        conn = _SchemaAwareConn()
+        conn.fetch = AsyncMock(side_effect=lambda query: db.execute(query).fetchall())
+        pool = _SchemaAwarePool(conn)
+        with patch.object(workflow_queue, "_get_ready_pool", new=AsyncMock(return_value=pool)):
+            posture = await workflow_queue.get_queue_posture()
+
+        self.assertEqual(posture["status"], "degraded")
+        self.assertTrue(posture["durable_queue_active"])
+        self.assertEqual(posture["queued_job_count"], 0)
+        self.assertEqual(posture["running_job_count"], 1)
+        self.assertEqual(posture["failed_job_count"], 1)
+        self.assertEqual(posture["orphaned_job_count"], 5)
+        self.assertFalse(posture["retry_policy"]["automatic_retries"])
+
     async def test_run_state_schema_ensure_is_idempotent_for_same_pool(self):
         conn = _SchemaAwareConn()
         pool = _SchemaAwarePool(conn)

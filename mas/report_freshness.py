@@ -10,17 +10,18 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import os
-from pathlib import Path
 import re
-import subprocess
 from typing import Any
 
-from config import APP_VERSION
+from version import APP_VERSION, get_git_sha
 
 
 UNKNOWN_CODE_VERSION = "unknown"
 CODE_VERSION_ENV_VARS = ("V4_CODE_VERSION", "GIT_COMMIT", "COMMIT_SHA", "SOURCE_VERSION")
 SAFE_CODE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+RELEASE_ONLY_RE = re.compile(r"^[vV]?\d+\.\d+\.\d+$")
+GIT_REVISION_RE = re.compile(r"(?:[0-9a-f]{12}|[0-9a-f]{40})", re.I)
 
 GENERIC_FRESHNESS_WARNING = (
     "Freshness check: report generation metadata is missing or incomplete. "
@@ -59,31 +60,15 @@ class ReportFreshness:
 
 
 def current_code_version() -> str:
+    """Match /health when a Git revision is available, including in containers."""
+    revision = get_git_sha()
+    if revision != UNKNOWN_CODE_VERSION:
+        return revision
     for name in CODE_VERSION_ENV_VARS:
         version = _sanitize_code_version(os.getenv(name))
         if version:
             return version
-
-    app_version = _sanitize_code_version(APP_VERSION)
-    if app_version:
-        return app_version
-
-    repo_root = _detect_repo_root()
-    if repo_root is None:
-        return UNKNOWN_CODE_VERSION
-
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=2,
-            cwd=str(repo_root),
-        )
-        return _sanitize_code_version(result.stdout) or UNKNOWN_CODE_VERSION
-    except Exception:
-        return UNKNOWN_CODE_VERSION
+    return _sanitize_code_version(APP_VERSION) or UNKNOWN_CODE_VERSION
 
 
 def report_sha256(report: str | None) -> str:
@@ -112,7 +97,7 @@ def assess_report_freshness(
     current_version: str | None = None,
 ) -> ReportFreshness:
     raw_report = getattr(state, "report", None) or ""
-    version = current_version or current_code_version()
+    version = _sanitize_code_version(current_version or current_code_version()) or UNKNOWN_CODE_VERSION
     if not raw_report:
         return ReportFreshness(status="no_report", current_code_version=version)
 
@@ -126,10 +111,13 @@ def assess_report_freshness(
             break
 
     metadata = matching_metadata or latest_metadata
-    old_version = str((metadata or {}).get("code_version") or "")
-    generated_at = str((metadata or {}).get("generated_at") or "")
+    # The API and operator downloads expose this projection of historical events.
+    # Keep their raw details in the audit log only.
+    old_version = _sanitize_code_version((metadata or {}).get("code_version"))
+    generated_at = _safe_generated_at((metadata or {}).get("generated_at"))
+    comparable = matching_metadata and _known(old_version) and _known(version)
 
-    if matching_metadata and _known(old_version) and _known(version) and old_version == version:
+    if comparable and _same_code_version(old_version, version):
         return ReportFreshness(
             status="fresh",
             current_code_version=version,
@@ -141,7 +129,7 @@ def assess_report_freshness(
             is_fresh=True,
         )
 
-    if matching_metadata and _known(old_version) and _known(version) and old_version != version:
+    if comparable:
         warning = VERSIONED_FRESHNESS_WARNING.format(
             old_version=old_version,
             current_version=version,
@@ -158,6 +146,13 @@ def assess_report_freshness(
         )
 
     if matching_metadata:
+        warning = UNVERIFIED_VERSION_WARNING
+        if RELEASE_ONLY_RE.fullmatch(old_version):
+            warning = (
+                f"Freshness check: only product release {old_version} was recorded. "
+                "The generating Git revision is unverified. "
+                "Regenerate from the current branch before client delivery."
+            )
         return ReportFreshness(
             status="unproven",
             current_code_version=version,
@@ -166,7 +161,7 @@ def assess_report_freshness(
             generated_at=generated_at,
             metadata_found=True,
             matching_report_hash=True,
-            warning=UNVERIFIED_VERSION_WARNING,
+            warning=warning,
         )
 
     if latest_metadata:
@@ -222,25 +217,39 @@ def _iter_report_generation_details(state: Any):
         yield details
 
 
-def _known(version: str | None) -> bool:
-    return bool(version) and version != UNKNOWN_CODE_VERSION
+def _known(version: str) -> bool:
+    # A release label can cover multiple commits, even when both labels match.
+    return bool(version) and version.lower() != UNKNOWN_CODE_VERSION and not RELEASE_ONLY_RE.fullmatch(version)
 
 
-def _sanitize_code_version(value: str | None) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    if not SAFE_CODE_VERSION_RE.fullmatch(text):
+def _same_code_version(generated: str, current: str) -> bool:
+    if generated == current:
+        return True
+    # Legacy GIT_COMMIT stamps can be full SHAs. Compare against the 12-digit
+    # display SHA without truncating two full IDs or matching label prefixes.
+    if not (GIT_REVISION_RE.fullmatch(generated) and GIT_REVISION_RE.fullmatch(current)):
+        return False
+    short, long = sorted((generated.lower(), current.lower()), key=len)
+    return long.startswith(short)
+
+
+def _sanitize_code_version(value: object) -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    if not SAFE_CODE_VERSION_RE.fullmatch(text) or re.search(r"\bsk-[A-Za-z0-9_-]{8,}", text, re.I):
         return ""
     return text
 
 
-def _detect_repo_root() -> Path | None:
-    start = Path(__file__).resolve()
-    for candidate in (start.parent, *start.parents):
-        if (candidate / ".git").exists():
-            return candidate
-    return None
+def _safe_generated_at(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?", value
+    ):
+        return ""
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    return value
 
 
 def _utc_now() -> str:
