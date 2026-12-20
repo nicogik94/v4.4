@@ -924,6 +924,37 @@ class TestCodeVersionFreshness(unittest.TestCase):
         self.assertIn(sha[:12], freshness.warning)
         self.assertIn("b" * 12, freshness.warning)
 
+    def test_legacy_full_sha_and_display_sha_compare_without_restamping(self):
+        sha = "0123456789abcdef" * 2 + "01234567"
+        for old, current, expected in (
+            (sha.upper(), sha[:12], "fresh"),
+            (sha[:12], sha, "fresh"),
+            (sha, sha[:12] + "f" * 28, "stale"),
+            (sha, "f" * 12, "stale"),
+            ("deployment01", "deployment01" + "f" * 28, "stale"),
+            ("v4.4.0", "v4.4.0", "unproven"),
+        ):
+            with self.subTest(old=old, current=current):
+                state = make_export_state("legacy-git-stamp")
+                _attach_report_generation_metadata(state, code_version=old)
+                result = report_freshness.report_freshness_manifest(state, current_version=current)
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["generated_code_version"], old)
+                self.assertEqual(result["generated_at"], "2026-05-01T00:00:00Z")
+                self.assertEqual(state.policy_audit_log[-1]["details"]["code_version"], old)
+
+    def test_freshness_rejects_unsafe_overrides_and_invalid_timestamps(self):
+        state = make_export_state("unsafe-version")
+        _attach_report_generation_metadata(state, code_version="build-1", generated_at="2026-15-40T00:00:00Z")
+        result = report_freshness.report_freshness_manifest(state, current_version="unsafe/path")
+        self.assertEqual(result["current_code_version"], "unknown")
+        self.assertEqual(result["generated_at"], "")
+        self.assertEqual(result["status"], "unproven")
+        with patch("report_freshness.get_git_sha", return_value="unknown"):
+            env = {"V4_CODE_VERSION": "sk-synthetic-label", "SOURCE_VERSION": "build-2"}
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(report_freshness.current_code_version(), "build-2")
+
     def test_git_fallbacks_keep_health_and_generation_aligned(self):
         for name in ("GIT_SHA", "GITHUB_SHA"):
             with self.subTest(source=name), patch.dict(os.environ, {name: "a" * 40}, clear=True):
@@ -3810,6 +3841,25 @@ class TestProfileExportApi(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("Git revision is unverified", " ".join(extract(result.body).split()))
         self.assertEqual(state.report, raw_report)
         self.assertEqual(state.policy_audit_log[-1]["details"]["code_version"], "4.4.0")
+
+    async def test_report_and_operator_download_omit_unsafe_historical_metadata(self):
+        state = make_export_state("unsafe-history")
+        _attach_report_generation_metadata(state, code_version="build-1")
+        details = state.policy_audit_log[-1]["details"]
+        details.update(code_version="/private/synthetic-build", generated_at="synthetic@example.invalid")
+        before = dict(details)
+        with patch("api.store.load", new=AsyncMock(return_value=state)):
+            response = await api.get_report(state.project_id)
+            freshness = response["report_freshness"]
+            self.assertEqual(freshness["status"], "unproven")
+            self.assertEqual(freshness["generated_code_version"], "")
+            self.assertEqual(freshness["generated_at"], "")
+            download = await api.export_project_profile(state.project_id, profile="operator_dossier", format="docx")
+            exported = _docx_text(download.body)
+            for value in (before["code_version"], before["generated_at"]):
+                self.assertNotIn(value, str(response))
+                self.assertNotIn(value, exported)
+        self.assertEqual(details, before)
 
     async def test_legacy_export_route_still_returns_attachments(self):
         state = make_export_state("legacy-route")

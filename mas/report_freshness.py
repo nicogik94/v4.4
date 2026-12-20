@@ -20,7 +20,8 @@ UNKNOWN_CODE_VERSION = "unknown"
 CODE_VERSION_ENV_VARS = ("V4_CODE_VERSION", "GIT_COMMIT", "COMMIT_SHA", "SOURCE_VERSION")
 SAFE_CODE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
-RELEASE_ONLY_RE = re.compile(r"^\d+\.\d+\.\d+$")
+RELEASE_ONLY_RE = re.compile(r"^[vV]?\d+\.\d+\.\d+$")
+GIT_REVISION_RE = re.compile(r"(?:[0-9a-f]{12}|[0-9a-f]{40})", re.I)
 
 GENERIC_FRESHNESS_WARNING = (
     "Freshness check: report generation metadata is missing or incomplete. "
@@ -96,7 +97,7 @@ def assess_report_freshness(
     current_version: str | None = None,
 ) -> ReportFreshness:
     raw_report = getattr(state, "report", None) or ""
-    version = current_version or current_code_version()
+    version = _sanitize_code_version(current_version or current_code_version()) or UNKNOWN_CODE_VERSION
     if not raw_report:
         return ReportFreshness(status="no_report", current_code_version=version)
 
@@ -110,10 +111,13 @@ def assess_report_freshness(
             break
 
     metadata = matching_metadata or latest_metadata
-    old_version = str((metadata or {}).get("code_version") or "")
-    generated_at = str((metadata or {}).get("generated_at") or "")
+    # The API and operator downloads expose this projection of historical events.
+    # Keep their raw details in the audit log only.
+    old_version = _sanitize_code_version((metadata or {}).get("code_version"))
+    generated_at = _safe_generated_at((metadata or {}).get("generated_at"))
+    comparable = matching_metadata and _known(old_version) and _known(version)
 
-    if matching_metadata and _known(old_version) and _known(version) and old_version == version:
+    if comparable and _same_code_version(old_version, version):
         return ReportFreshness(
             status="fresh",
             current_code_version=version,
@@ -125,7 +129,7 @@ def assess_report_freshness(
             is_fresh=True,
         )
 
-    if matching_metadata and _known(old_version) and _known(version) and old_version != version:
+    if comparable:
         warning = VERSIONED_FRESHNESS_WARNING.format(
             old_version=old_version,
             current_version=version,
@@ -213,19 +217,39 @@ def _iter_report_generation_details(state: Any):
         yield details
 
 
-def _known(version: str | None) -> bool:
+def _known(version: str) -> bool:
     # A release label can cover multiple commits, even when both labels match.
-    value = _sanitize_code_version(version)
-    return bool(value) and value != UNKNOWN_CODE_VERSION and not RELEASE_ONLY_RE.fullmatch(value)
+    return bool(version) and version.lower() != UNKNOWN_CODE_VERSION and not RELEASE_ONLY_RE.fullmatch(version)
 
 
-def _sanitize_code_version(value: str | None) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    if not SAFE_CODE_VERSION_RE.fullmatch(text):
+def _same_code_version(generated: str, current: str) -> bool:
+    if generated == current:
+        return True
+    # Legacy GIT_COMMIT stamps can be full SHAs. Compare against the 12-digit
+    # display SHA without truncating two full IDs or matching label prefixes.
+    if not (GIT_REVISION_RE.fullmatch(generated) and GIT_REVISION_RE.fullmatch(current)):
+        return False
+    short, long = sorted((generated.lower(), current.lower()), key=len)
+    return long.startswith(short)
+
+
+def _sanitize_code_version(value: object) -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    if not SAFE_CODE_VERSION_RE.fullmatch(text) or re.search(r"\bsk-[A-Za-z0-9_-]{8,}", text, re.I):
         return ""
     return text
+
+
+def _safe_generated_at(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?", value
+    ):
+        return ""
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    return value
 
 
 def _utc_now() -> str:

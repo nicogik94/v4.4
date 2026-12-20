@@ -1217,7 +1217,9 @@ def _safe_document_text(summary: str) -> str:
         _redact_unsafe_string(text) != text
         or _suppress_client_internal_locator_tokens(text) != text
         or re.search(r"[\x00-\x1f]|\b[\w.+-]+@[\w.-]+\.[\w-]+", text)
-        or re.search(r"(?<!\w)/(?:home|Users|mnt|root|workspace|tmp|var|opt|Volumes)/", text)
+        # Absolute and explicitly relative paths can have arbitrary roots.
+        # Ignore separators within URLs, dates, fractions and other words.
+        or re.search(r"(?<![\w./~-])(?:\.{1,2}|~)?/[^\s/]+(?:/[^\s/]+|\.[a-zA-Z0-9]+)", text)
     ):
         return ""
     return text
@@ -1230,7 +1232,7 @@ def _safe_document_excerpt(summary: str) -> str:
     return text
 
 
-def _citation_excerpt(summary: str, claim: str) -> str:
+def _citation_excerpt(summary: str, claim: str, *, has_next_chunk: bool) -> str:
     """Keep a short chunk whole. In a long one, require a unique literal anchor.
 
     The marker only identifies the chunk. Never turn the model's words into
@@ -1262,6 +1264,9 @@ def _citation_excerpt(summary: str, claim: str) -> str:
             if match or len(passage) > _MAX_DOCUMENT_EXCERPT_CHARS:
                 return ""
             match = passage
+    # A hard cut at the chunk boundary may have dropped a condition.
+    if has_next_chunk and text.endswith(match) and not match.endswith((".", "!", "?")):
+        return ""
     return _safe_document_text(match)
 
 
@@ -1275,8 +1280,8 @@ def _client_knowledge(state: ProjectState) -> dict[tuple[str, str], RetrievalEli
 
 def _quotable_document_sources(
     state: ProjectState, allowed: dict[tuple[str, str], RetrievalEligibleItem],
-) -> set[str]:
-    """Keep locators, but withhold quotes if a credential spans chunks."""
+) -> dict[str, int]:
+    """Return chunk counts only for fully authorized, safe sources."""
     layer = state.knowledge_layer
     expected = {f.source_id: f.parse_summary.chunk_count for f in layer.uploaded_files}
     parts: dict[str, list[tuple[int, str]]] = {}
@@ -1288,7 +1293,7 @@ def _quotable_document_sources(
         if record and type(index) is int and record.projection.summary == item.summary.strip():
             parts.setdefault(item.source_id, []).append((index, record.projection.summary))
 
-    quotable = set()
+    quotable: dict[str, int] = {}
     for source, chunks in parts.items():
         # A missing or excluded neighbour could contain the credential key.
         if len(chunks) != expected.get(source):
@@ -1299,7 +1304,7 @@ def _quotable_document_sources(
         # Hard cuts can split a word. Paragraph boundaries can strip a space.
         texts = [text for _, text in chunks]
         if all(_safe_document_text(sep.join(texts)) for sep in ("", " ")):
-            quotable.add(source)
+            quotable[source] = len(chunks)
     return quotable
 
 
@@ -1346,7 +1351,10 @@ def _render_document_citations(
                 start = markdown.rfind("\n", 0, match.start()) + 1
                 line = re.sub(EVIDENCE_CITATION_MARKER_REGEX, "", markdown[start:match.start()])
                 claim = re.split(r"(?<=[.!?])\s+|\|", line.rstrip())[-1]
-                excerpt = _citation_excerpt(record.projection.summary, claim)
+                excerpt = _citation_excerpt(
+                    record.projection.summary, claim,
+                    has_next_chunk=item.structured_payload["chunk_index"] < quotable[item.source_id],
+                )
         else:
             # Table summaries are generated descriptions, not quotations.
             sheet, _, rows = locator.rpartition("row=")
@@ -1355,17 +1363,18 @@ def _render_document_citations(
                 name = sheet.removeprefix("sheet=").removesuffix(";")
                 anchor = ("hoja " if spanish else "sheet ") + name + ", " + anchor
 
+        # File and sheet names are untrusted. Avoid even local account names
+        # and hidden line breaks. Deduplicate only after withholding the quote.
+        source = _safe_document_text(f"{filename} — {anchor}")
+        if not filename or not source or re.search(r"[/\\@\x00-\x1f\x7f]", f"{filename}{anchor}"):
+            source = position
+            excerpt = ""
+
         # Distinct claims can legitimately point to different passages in one chunk.
         reference = (evidence_id, locator, excerpt)
         if reference not in references:
             number = len(references) + 1
             references[reference] = number
-            # Both file and sheet names are untrusted. Keep only the validated
-            # numeric position if either label includes a path or private text.
-            source = _safe_document_text(f"{filename} — {anchor}")
-            if not filename or not source or "/" in source or "\\" in source:
-                source = position
-                excerpt = ""
             quote = f" «{excerpt}»" if excerpt else ""
             entries.append(f"[{label} {number}] {source}.{quote}")
         return f"[{label} {references[reference]}]"
@@ -4950,7 +4959,7 @@ def _redact_unsafe_string(value: str) -> str:
     text = re.sub(r"(?i)\b[A-Z]:[\\/][^\s|]+", REDACTED, text)
     text = re.sub(r"\\\\[A-Za-z0-9_.-]+\\[^\s|]+", REDACTED, text)
     text = re.sub(r"file://[^\s|]+", REDACTED, text)
-    text = re.sub(r"(?<!https:)(?<!http:)\b/(Users|home|mnt|var|tmp|root|workspace|Volumes|opt)/[^\s|]+", REDACTED, text)
+    text = re.sub(r"(?<![\w./-])/(Users|home|mnt|var|tmp|root|workspace|Volumes|opt|private|srv)/[^\s|]+", REDACTED, text)
     return text
 
 

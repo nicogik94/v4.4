@@ -1,6 +1,8 @@
 """Durable workflow run state and active-run guards."""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
@@ -60,6 +62,46 @@ class WorkflowRunRecoveryResult:
 
 class WorkflowRunStateError(RuntimeError):
     public_message = "Workflow run state is unavailable. Check server-side runtime storage."
+
+
+# Only the workflow worker sets this context. Direct edits and one-off phase
+# calls retain their existing semantics. Never hold a transaction across an LLM call.
+_owner: ContextVar[tuple[str, str] | None] = ContextVar("workflow_owner", default=None)
+
+
+@asynccontextmanager
+async def workflow_owner(run_id: str | None, project_id: str):
+    token = _owner.set((run_id, project_id) if run_id else None)
+    try:
+        yield
+    finally:
+        _owner.reset(token)
+
+
+async def lock_active_workflow(conn, project_id: str | None = None) -> None:
+    """Fence a write in the caller's transaction, including after a long pause."""
+    owner = _owner.get()
+    if owner is None:
+        return
+    run_id, expected = owner
+    if project_id is not None and project_id != expected:
+        raise WorkflowRunStateError("Workflow project mismatch.")
+    if conn is None:
+        # A database outage must not turn a durable write into a memory write.
+        run = _memory_runs.get(run_id)
+        active = run and run.project_id == expected and run.status in ACTIVE_RUN_STATUSES
+    else:
+        active = await conn.fetchval(
+            """
+            SELECT 1 FROM workflow_runs
+            WHERE run_id = $1::uuid AND project_id = $2 AND status IN ('queued', 'running')
+            FOR UPDATE
+            """,
+            run_id,
+            expected,
+        )
+    if not active:
+        raise WorkflowRunStateError("Workflow run is no longer active.")
 
 
 async def create_workflow_run(project_id: str, *, code_version: str | None = None) -> WorkflowRunAcquisition:

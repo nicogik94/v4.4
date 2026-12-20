@@ -199,6 +199,9 @@ async def create_candidate(
     try:
         async with pool.acquire() as conn:
             async with conn.transaction():
+                from runtime.run_state import lock_active_workflow
+
+                await lock_active_workflow(conn, state.project_id)
                 await _insert_snapshot(conn, snapshot)
                 await conn.execute(
                     """
@@ -292,6 +295,9 @@ async def promote_candidate(
     try:
         async with pool.acquire() as conn:
             async with conn.transaction():
+                from runtime.run_state import lock_active_workflow
+
+                await lock_active_workflow(conn)
                 await conn.execute(
                     "SELECT promote_analysis_generation($1::uuid, $2::uuid)",
                     generation_id,
@@ -322,6 +328,9 @@ async def bootstrap_current_analysis(pool: Any, state: ProjectState) -> str:
     )
     async with pool.acquire() as conn:
         async with conn.transaction():
+            from runtime.run_state import lock_active_workflow
+
+            await lock_active_workflow(conn, state.project_id)
             result = await conn.fetchval(
                 """
                 SELECT bootstrap_analysis_generation(

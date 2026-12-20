@@ -292,6 +292,27 @@ class _LedgerStoreTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class TestPersistenceLifecycle(_LedgerStoreTestCase):
+    async def test_recovered_worker_cannot_withdraw_or_replace_predictions(self):
+        from runtime import run_state
+
+        state = _state()
+        await self._finalize(state)
+        before = await self._rows(state, "pending")
+        self.assertTrue(before)
+        run = (await run_state.create_workflow_run(state.project_id)).run
+        async with run_state.workflow_owner(run.run_id, state.project_id):
+            await run_state.mark_run_failed(run.run_id, error="recovered")
+            state.prediction_ledger = {"predictions": []}
+            sync = await pl.sync_predictions(state)
+            withdrawal = await pl.withdraw_predictions(state, reason="strategy_rerun")
+            for result in (sync, withdrawal):
+                self.assertEqual(result["error_type"], "WorkflowRunStateError")
+            self.assertEqual(await self._rows(state, "pending"), before)
+        # A direct operator action outside the worker is still permitted.
+        result = await pl.withdraw_predictions(state, reason="operator_edit")
+        self.assertEqual(result["status"], "withdrawn")
+        self.assertEqual(await self._rows(state, "pending"), [])
+
     async def test_finalization_persists_pending_outcomes_with_events_and_provenance(self):
         state = _state()
         state.build_provenance = {

@@ -4600,9 +4600,6 @@ async function onHashChange() {
 
   if (projectId) {
     if (projectChanged && !(await loadProject(projectId))) return;
-    // Resolve the latest tab after loading the project type. The operator
-    // can switch tabs on the same project while its first request is pending.
-    state.activeTab = normalizeWorkspaceTab(parseHash().tab);
     renderMain();
     if ((state.activeTab === 'overview' || state.activeTab === 'trace') && state.project) {
       await loadDecisionPlane(projectId);
@@ -5153,6 +5150,10 @@ async function loadProject(pid) {
       report: null,
       reportFreshnessWarning: '',
     };
+    // A refresh can supersede the initial deep-link request. Whichever
+    // load wins now knows the project type and can validate the latest tab.
+    const route = parseHash();
+    if (route.projectId === pid) state.activeTab = normalizeWorkspaceTab(route.tab);
   } catch (e) {
     if (!isCurrent()) return false;
     state.project = { error: e.message };

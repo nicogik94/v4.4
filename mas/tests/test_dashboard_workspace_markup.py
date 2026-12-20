@@ -1,5 +1,7 @@
 """Lightweight dashboard markup regression checks for the canonical workspace UI."""
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -375,8 +377,51 @@ class TestDashboardWorkspaceMarkup(unittest.TestCase):
             self.assertLess(branch.index("if (!isCurrent()) return false;"), branch.index("state.project = "))
         router = html.split("async function onHashChange() {", 1)[1].split("\n}", 1)[0]
         self.assertIn("if (projectChanged && !(await loadProject(projectId))) return;", router)
-        self.assertIn("normalizeWorkspaceTab(parseHash().tab)", router)
+        self.assertLess(loader.index("state.project = {"), loader.index("const route = parseHash()"))
+        self.assertIn("if (route.projectId === pid) state.activeTab = normalizeWorkspaceTab(route.tab)", loader)
         self.assertIn("if (!(await loadProject(state.selectedProjectId))) return;", html)
+
+    def test_refresh_winning_the_initial_request_preserves_roi_deep_link(self):
+        node = shutil.which("node")
+        if not node or not HTML_PATH.exists():
+            self.skipTest("requires Node and the dashboard bundle")
+        html = HTML_PATH.read_text(encoding="utf-8")
+        functions = []
+        for name in ("parseHash", "normalizeWorkspaceTab", "classToken", "isAutomationRoiProject",
+                     "onHashChange", "loadProject", "refresh"):
+            match = re.search(rf"^(?:async )?function {name}\(.*?^\}}", html, re.MULTILINE | re.DOTALL)
+            self.assertIsNotNone(match, name)
+            functions.append(match.group())
+        script = "\n".join(functions) + """
+const assert = require('assert').strict;
+const state = {}, location = { hash: '#/project/example/automation_roi' };
+const AUTOMATION_ROI_TAB = 'automation_roi', WORKSPACE_TABS = ['overview'], LEGACY_TAB_ALIASES = {};
+const noop = () => {}, $ = () => ({}), freshRoiState = () => ({});
+const renderProjects = noop, renderMain = noop, loadHealth = noop, loadProjects = noop;
+const loadLearningEngine = noop, loadDecisionPlane = noop;
+let releaseInitial, roiLoads = 0;
+const loadAutomationRoiWorkspace = () => { roiLoads++; };
+const apiGet = async path => {
+  if (path.endsWith('/state') && !releaseInitial) {
+    await new Promise(resolve => { releaseInitial = resolve; });
+    return { project_type: 'strategic_audit' };
+  }
+  return { project_type: 'automation_roi' };
+};
+(async () => {
+  const initial = onHashChange();
+  await refresh();
+  releaseInitial();
+  await initial;
+  assert.equal(state.project.fullState.project_type, 'automation_roi');
+  assert.equal(state.activeTab, 'automation_roi');
+  assert.equal(roiLoads, 1);
+  console.log('done');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run([node, "-"], input=script, capture_output=True, encoding="utf-8", timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "done")
 
     def test_report_freshness_warning_is_escaped_and_scoped_to_the_current_load(self):
         if not HTML_PATH.exists():

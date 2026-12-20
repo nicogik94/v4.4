@@ -2172,13 +2172,6 @@ async def _safe_mark_workflow_run(mark_func, *args, **kwargs) -> None:
         logger.error("Unable to update workflow run state", exc_info=True)
 
 
-async def _safe_mark_workflow_job(mark_func, *args, **kwargs) -> None:
-    try:
-        await mark_func(*args, **kwargs)
-    except Exception:
-        logger.error("Unable to update workflow queue job state", exc_info=True)
-
-
 async def _drain_workflow_queue(max_jobs: int = 1):
     for _ in range(max(1, int(max_jobs or 1))):
         try:
@@ -2196,34 +2189,18 @@ async def _execute_workflow_job(job: workflow_queue.WorkflowJobRecord):
     try:
         await _run_workflow(job.project_id, job.run_id, job_id=job.job_id)
         record = await workflow_run_state.get_workflow_run(job.run_id)
-        if record and record.status == "succeeded":
-            await _safe_mark_workflow_job(workflow_queue.mark_job_succeeded, job.job_id)
-            return
-        if record and record.status == "failed":
-            await _safe_mark_workflow_job(
-                workflow_queue.mark_job_failed,
-                job.job_id,
-                error=record.error_summary or "Workflow run failed.",
-            )
+        # run_state closes the job and its run in a single transaction. Never
+        # compensate a failed commit by writing just one of those records.
+        if record and record.status in workflow_run_state.TERMINAL_RUN_STATUSES:
             return
         await _safe_mark_workflow_run(
             workflow_run_state.mark_run_failed,
             job.run_id,
-            error="Workflow job finished without a terminal run state.",
-        )
-        await _safe_mark_workflow_job(
-            workflow_queue.mark_job_failed,
-            job.job_id,
             error="Workflow job finished without a terminal run state.",
         )
     except Exception as exc:
         logger.error("Workflow queue job failed unexpectedly", exc_info=True)
-        await _safe_mark_workflow_run(
-            workflow_run_state.mark_run_failed,
-            job.run_id,
-            error=exc,
-        )
-        await _safe_mark_workflow_job(workflow_queue.mark_job_failed, job.job_id, error=exc)
+        await _safe_mark_workflow_run(workflow_run_state.mark_run_failed, job.run_id, error=exc)
     finally:
         running.discard(job.project_id)
 
@@ -2259,21 +2236,15 @@ def _phase_failure_detail_value(detail, key: str) -> str:
 
 
 async def _run_workflow(project_id: str, run_id: str | None = None, *, job_id: str = ""):
-    """Run a workflow inside a telemetry run scope.
-
-    The scope binds project/run/job identity and opens (then reconciles) one
-    telemetry run, without threading a parameter through the orchestrator's phase
-    functions. With telemetry off it costs one context-variable set and a no-op
-    session; `_run_workflow_sequence_for_run` below is the previous body,
-    unmodified.
-    """
+    """Bind telemetry and write ownership to the same worker task."""
     async with telemetry_scope(
         entry_point=ENTRY_POINT_API_WORKFLOW_RUN,
         project_id=project_id,
         run_id=run_id or "",
         job_id=job_id,
     ):
-        await _run_workflow_sequence_for_run(project_id, run_id)
+        async with workflow_run_state.workflow_owner(run_id, project_id):
+            await _run_workflow_sequence_for_run(project_id, run_id)
 
 
 async def _current_generation_id(state: ProjectState) -> str | None:

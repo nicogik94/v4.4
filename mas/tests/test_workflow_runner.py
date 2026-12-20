@@ -3796,10 +3796,19 @@ class _RunStateConn:
         self.now = RECOVERY_NOW
 
     async def execute(self, query, *args):
+        if "UPDATE workflow_jobs j" in query and "FROM workflow_runs wr" in query:
+            for run_id in args[0]:
+                run = self.rows[run_id]
+                job_id = self.active_jobs_by_run.pop(run_id, None)
+                if job_id:
+                    for field in ("status", "finished_at", "error_summary"):
+                        self.jobs[job_id][field] = run[field]
         return "OK"
 
     async def fetchval(self, query, *args):
         normalized = " ".join(query.split()).upper()
+        if "TO_REGCLASS('WORKFLOW_JOBS')" in normalized:
+            return True
         if "COALESCE(HEARTBEAT_AT" in normalized:
             threshold = self._threshold_arg(args, 0)
             excluded = self._excluded_projects(args)

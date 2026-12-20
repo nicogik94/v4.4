@@ -137,6 +137,52 @@ class TestDocumentCitationExports(unittest.TestCase):
                 for forbidden in ("example.invalid", "/private", "other.txt", "metrics.xlsx", "Omit this excerpt"):
                     self.assertNotIn(forbidden, text)
 
+    def test_long_chunk_omits_private_paths_but_preserves_dates_fractions_and_urls(self):
+        prefix = "Background material. " * 20 + "\n\n"
+        paths = ("/private/team/list.txt", "/srv/team/list.txt", "/custom/team/list.txt", "../team/list.txt")
+        markers = []
+        for index, path in enumerate(paths):
+            item = self.upload(prefix + f"Consult {path} before final approval.", f"notes{index}.txt")
+            markers.append(f"Review before final approval. [Evidence: {item} | chunk=1]")
+        safe = "Check 1/2 of https://example.invalid/home/plan on 20/12/2026 before final approval."
+        item = self.upload(prefix + safe, "public.txt")
+        markers.append(f"Review before final approval. [Evidence: {item} | chunk=1]")
+        self.state.report = "# Evidence Used\n" + "\n\n".join(markers)
+        for fmt in ("docx", "pdf"):
+            with self.subTest(fmt=fmt):
+                text = export_text(self.state, "report", fmt)
+                for index, path in enumerate(paths):
+                    self.assertIn(f"notes{index}.txt — chunk 1.", text)
+                    self.assertNotIn(path, text)
+                self.assertEqual(text.count("«"), 1)
+                self.assertIn(f"«{safe}»", text)
+
+    def test_private_label_does_not_create_distinct_references_for_withheld_passages(self):
+        item = self.upload(
+            "Approve the first draft. " + "Background material. " * 20 + "Review the final draft.",
+            "@internal.txt",
+        )
+        marker = f"[Evidence: {item} | chunk=1]"
+        rendered = _render_document_citations(
+            f"Approve the first draft. {marker}\nReview the final draft. {marker}", self.state,
+        )
+        self.assertEqual(rendered.count("[Source 1]"), 3)
+        self.assertIn("[Source 1] chunk 1.", rendered)
+        for forbidden in ("@internal", "[Source 2]", "«"):
+            self.assertNotIn(forbidden, rendered)
+
+    def test_long_chunk_must_not_quote_an_instruction_cut_before_its_condition(self):
+        sentence = "Publish the report"
+        padding = "A" * (UPLOAD_LAYER.document_chunk_chars - len(sentence) - 2)
+        self.upload(padding + ". " + sentence + " only after approval.")
+        first = next(i for i in self.state.knowledge_layer.items if i.structured_payload["chunk_index"] == 1)
+        self.assertTrue(first.summary.endswith(sentence))
+        rendered = _render_document_citations(
+            f"{sentence}. [Evidence: {first.item_id} | chunk=1]", self.state,
+        )
+        self.assertIn("notes.txt — chunk 1.", rendered)
+        self.assertNotIn("«", rendered)
+
     def test_distinct_passages_in_one_chunk_keep_their_own_reference(self):
         first = "The committee must approve the initial plan."
         second = "Do not distribute the final draft without consent."

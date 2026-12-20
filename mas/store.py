@@ -58,12 +58,16 @@ async def _get_pool():
 
 
 async def save(state: ProjectState) -> None:
+    from runtime.run_state import lock_active_workflow
+
     pool = await _get_pool()
     if pool is None:
+        await lock_active_workflow(None, state.project_id)
         _mem[state.project_id] = state
         return
     async with pool.acquire() as conn:
         async with _transaction(conn):
+            await lock_active_workflow(conn, state.project_id)
             # Ensure the FK-parent row in projects exists so that outcomes,
             # decision_events, approvals, and policy_decisions INSERTs succeed.
             await conn.execute("""
