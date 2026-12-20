@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import UPLOAD_LAYER
-from exporters import _render_document_citations, export_project_profile_bytes
+from exporters import _citation_excerpt, _render_document_citations, export_project_profile_bytes
 from extensions.connectors import CSVColumnMapping
 from knowledge.files import ingest_uploaded_file
 from knowledge.retrieval import PHASE_RETRIEVAL_POLICIES
@@ -92,6 +92,88 @@ class TestDocumentCitationExports(unittest.TestCase):
                 text = export_text(self.state, "report", fmt)
                 self.assertIn(f"[Fuente 1] catalogo.txt — fragmento 1. «{instruction}»", text)
                 self.assertNotIn("Registro inicial", text)
+
+    def test_descriptive_negation_before_a_separate_prohibition_in_docx(self):
+        document = Document()
+        document.add_paragraph("Dejar las referencias no confirmadas en revisión. " * 12)
+        closing = "Cierre. No publicar el lote sin una segunda revisión."
+        document.add_paragraph(closing)
+        content = BytesIO()
+        document.save(content)
+        uploaded = ingest_uploaded_file(
+            self.state, filename="registro.docx", content=content.getvalue(), actor="operator",
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        (item,) = uploaded.knowledge_items
+        self.assertGreater(item.summary.index(closing), 220)
+        self.state.report_output_language = "es-MX"
+        self.state.report = (
+            "# Evidencia utilizada\n"
+            f"El cierre exige una segunda revisión. [Evidence: {item.item_id} | chunk=1]"
+        )
+        for profile, fmt in product(PROFILES, ("docx", "pdf")):
+            with self.subTest(profile=profile, fmt=fmt):
+                text = export_text(self.state, profile, fmt)
+                self.assertIn(f"[Fuente 1] registro.docx — fragmento 1. «{closing}»", text)
+                self.assertNotIn("referencias no confirmadas", text)
+
+    def test_descriptive_negation_does_not_disable_other_boundary_checks(self):
+        previous = "Revisar los datos no validados en origen. " * 9
+        instruction = "No distribuir los resultados pendientes de revisión."
+        claim = "Se retienen los datos pendientes de revisión."
+        self.assertEqual(_citation_excerpt([previous + "\n\n" + instruction], 0, claim), instruction)
+        for prefix in (
+            "La instrucción no es la siguiente.",
+            "Solo si lo solicita el supervisor.",
+            "Sin la autorización del responsable.",
+            "Consultar con la coord.",
+            "Revisar las referencias no confirmadas en el registro.",
+            "Revisar las referencias ya confirmadas en el registro.",
+            "Las medidas no cuentan con permiso.",
+            "Las solicitudes no aprobadas sin permiso.",
+            "En ningún caso el Lic. en admón.",
+            "No publicar los datos no validados en origen.",
+            "Las personas no pueden autorizar el pago.",
+        ):
+            with self.subTest(prefix=prefix):
+                chunk = previous + prefix + "\n\n" + instruction
+                self.assertEqual(_citation_excerpt([chunk], 0, claim), "")
+        # A hard cut, a grant of permission, an ambiguous match and a trailing
+        # condition must still retain only the locator.
+        self.assertEqual(_citation_excerpt([previous.strip(), instruction], 1, claim), "")
+        grant = "Publicar los resultados pendientes de revisión."
+        self.assertEqual(_citation_excerpt([previous + "\n\n" + grant], 0, claim), "")
+        repeated = previous + "\n\n" + instruction + "\n\n" + instruction
+        self.assertEqual(_citation_excerpt([repeated], 0, claim), "")
+        split = previous + "\n\n" + instruction.rstrip(".")
+        self.assertEqual(_citation_excerpt([split, "hasta recibir el permiso."], 0, claim), "")
+
+    def test_spanish_dossier_keeps_claim_but_not_restricted_passage_or_next_section(self):
+        doc = self.upload("Material exclusivo del equipo.", "interno.txt")
+        self.state.knowledge_layer.items[0].sensitivity = "restricted"
+        self.state.report_output_language = "es-MX"
+        self.state.report = (
+            "## Evidencia utilizada\n"
+            f"Se solicitó el registro final. [Evidence: {doc} | chunk=1]\n\n"
+            "## Notas internas\nContenido reservado."
+        )
+        for fmt in ("docx", "pdf"):
+            with self.subTest(fmt=fmt):
+                text = export_text(self.state, "client_dossier", fmt)
+                self.assertIn("Se solicitó el registro final.", text)
+                for private in ("Material exclusivo", "interno.txt", "Contenido reservado", doc):
+                    self.assertNotIn(private, text)
+
+    def test_unanchored_table_in_long_document_keeps_only_its_locator(self):
+        table = "[Table]\nLote | Control\nLOTE-17 | Revisión por pares / Anexo\n[/Table]"
+        doc = self.upload(table + "\n\n" + "Revisar la ficha. " * 25)
+        rendered = _render_document_citations(
+            f"Aplazar la entrega hasta la revisión por pares del lote. [Evidence: {doc} | chunk=1]",
+            self.state,
+        )
+        self.assertIn("notes.txt — chunk 1.", rendered)
+        self.assertNotIn("LOTE-17", rendered)
+        self.assertNotIn("«", rendered)
 
     def test_long_chunk_never_anchors_on_a_shared_subject_alone(self):
         agenda = "El comité de compras fija su agenda."

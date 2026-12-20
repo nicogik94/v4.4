@@ -198,6 +198,7 @@ REPORT_CLARITY_HEADINGS = [
     "Why This Is Recommended",
     "Options Considered",
     "Evidence Used",
+    "Evidencia utilizada",
     "Key Risks",
     "Assumptions and Open Questions",
     "Roadmap",
@@ -566,7 +567,7 @@ def build_client_dossier_markdown(
         "What evidence was used": client_section_from_report_or_fallback(
             state,
             sections,
-            ("Evidence Used",),
+            ("Evidence Used", "Evidencia utilizada"),
             _client_evidence_used(state),
         ),
         "What should happen next": client_section_from_report_or_fallback(
@@ -1312,7 +1313,17 @@ _QUALIFIED_PREFIX = re.compile(
 )
 
 
-def _passage_boundary(before: str, after: str) -> bool:
+# In Spanish, a plural noun can be modified by a negated participle
+# ("las referencias no confirmadas"). Ignore only that "no" for the
+# boundary check when the next paragraph is itself a complete prohibition.
+_DESCRIPTIVE_NEGATION = re.compile(
+    r"\b(l(?P<gender>[ao])s [^\W\d_]+s )no (?=[^\W\d_]+[ai]d(?P=gender)s\b)",
+    re.I,
+)
+_PROHIBITION_PARAGRAPH = re.compile(r"(?:[\w-]+\. )?No [^\W\d_]+(?:ar|er|ir)\b[^.!?]*[.!]")
+
+
+def _passage_boundary(before: str, after: str, *, starts_paragraph: bool = False) -> bool:
     if not before or not after:
         return True  # document edge
     if not before.endswith((".", "!", "?")) or not after[0].isupper():
@@ -1326,7 +1337,10 @@ def _passage_boundary(before: str, after: str) -> bool:
     if not ending or (ending.start() and clause[ending.start() - 1] == "."):
         return False
     word = ending.group(1)
-    if _QUALIFIED_PREFIX.search(clause):
+    qualifiers = clause
+    if starts_paragraph and _PROHIBITION_PARAGRAPH.fullmatch(after):
+        qualifiers = _DESCRIPTIVE_NEGATION.sub(r"\1", clause)
+    if _QUALIFIED_PREFIX.search(qualifiers):
         return False
     # A period after a determiner and a single word is ambiguous even when
     # the word is long and lowercase. Prefer the locator to guessing a title.
@@ -1380,7 +1394,11 @@ def _citation_excerpt(chunks: list[str], index: int, claim: str) -> str:
             continue
         if match or len(passage) > _MAX_DOCUMENT_EXCERPT_CHARS:
             return ""
-        if not (_passage_boundary(passages[i - 1], passage) and _passage_boundary(passage, passages[i + 1])):
+        # Only the left edge of an explicit paragraph can disambiguate
+        # descriptive negation. A chunk boundary may split a sentence.
+        if not _passage_boundary(passages[i - 1], passage, starts_paragraph=i > 1):
+            return ""
+        if not _passage_boundary(passage, passages[i + 1]):
             return ""
         match = passage
     return _safe_document_text(match)
