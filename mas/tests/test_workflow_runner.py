@@ -3366,6 +3366,80 @@ class TestPhaseBookkeeping(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated.monitor.commitment_score, 81)
         self.assertNotIn("monitor", updated.phase_failure_details)
 
+    async def test_acknowledged_stop_blocks_next_phase_before_routing(self):
+        with patch.dict(store._mem, {}, clear=True):
+            state = ProjectState(project_id="stop-before-phase", project_name="Test", brief="Example")
+            await store.save(state)
+            worker = await store.load(state.project_id)
+            await api.kill_project(state.project_id, api.KillSwitchRequest(reason="Halt"))
+            with patch("orchestrator.call_llm", new_callable=AsyncMock) as call:
+                result = await run_phase_node(worker, "classify")
+            call.assert_not_awaited()
+            self.assertEqual(result.phase_status["classify"], PhaseStatus.FAILED)
+            self.assertTrue(result.kill_switch_active)
+            self.assertNotIn("_stored_policy_events", result.model_dump())
+
+    async def test_operator_changes_block_retry_and_survive_later_successful_save(self):
+        for control in ("kill_switch", "budget"):
+            with self.subTest(control=control), patch.dict(store._mem, {}, clear=True):
+                state = make_completed_state("operator-during-" + control)
+                state.phase_status["monitor"] = PhaseStatus.PENDING
+                state.monitor = None
+                await store.save(state)
+                worker = await store.load(state.project_id)
+                decisions = []
+
+                async def simulated_route(*args, before_attempt, **kwargs):
+                    # Use the same hook the gateway calls for each candidate.
+                    decisions.append(await before_attempt.check(None, 0, 0.01))
+                    if control == "kill_switch":
+                        await api.kill_project(state.project_id, api.KillSwitchRequest(reason="Halt"))
+                    else:
+                        await api.set_budget_caps(state.project_id, api.BudgetCapsRequest(max_total_cost_usd=0))
+                    decisions.append(await before_attempt.check(None, 0, 0.01))
+                    return LLMResponse(
+                        ok=False, error="Denied", error_type=control,
+                        model_used="", provider_used="", attempt_count=0,
+                    )
+
+                with patch("orchestrator.call_llm", side_effect=simulated_route), patch(
+                    "priors.get_prior_hint", new=AsyncMock(return_value="")
+                ):
+                    updated = await run_phase_node(worker, "monitor")
+                self.assertIsNone(decisions[0])
+                self.assertEqual(decisions[1]["category"], control)
+                self.assertEqual(updated.phase_status["monitor"], PhaseStatus.FAILED)
+                await store.save(updated)
+                await store.save(updated)
+                final = await store.load(state.project_id)
+                event = "kill_switch_triggered" if control == "kill_switch" else "budget_caps_updated"
+                self.assertEqual(sum(e["event_type"] == event for e in final.policy_audit_log), 1)
+                self.assertEqual(final.budget_consumed["llm_call_count"], 0)
+
+    async def test_unavailable_controls_cannot_authorize_a_call_or_acknowledge_an_edit(self):
+        with patch.dict(store._mem, {}, clear=True):
+            state = ProjectState(project_id="unavailable", project_name="Test", brief="Example")
+            await store.save(state)
+            worker = await store.load(state.project_id)
+            with patch.object(store, "DATABASE_URL", "configured"), patch.object(
+                store, "_get_pool", new=AsyncMock(return_value=None)
+            ), patch("orchestrator.call_llm", new_callable=AsyncMock) as call:
+                with self.assertRaises(RuntimeError):
+                    await run_phase_node(worker, "classify")
+                call.assert_not_awaited()
+                with self.assertRaises(store.ProjectStoreUnavailable):
+                    await store.save(ProjectState(project_id="not-created"))
+                self.assertNotIn("not-created", store._mem)
+                with self.assertRaises(store.ProjectStoreUnavailable):
+                    await store.load(state.project_id)
+                with self.assertRaises(store.ProjectStoreUnavailable):
+                    await store.list_all()
+                with self.assertRaises(store.ProjectStoreUnavailable):
+                    await store.delete(state.project_id)
+                self.assertIn(state.project_id, store._mem)
+                with self.assertRaises(store.ProjectStoreUnavailable):
+                    await api.kill_project(state.project_id, api.KillSwitchRequest(reason="Test"))
+
     async def test_pre_attempt_governance_denial_fails_without_retry_or_fallback(self):
         state = make_completed_state("pre-attempt-governance")
         state.phase_status["monitor"] = PhaseStatus.PENDING

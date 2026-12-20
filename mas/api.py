@@ -17,7 +17,7 @@ from typing import Any
 
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from cdp.citation_resolvability import (
@@ -176,6 +176,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(store.ProjectStoreUnavailable)
+async def project_store_unavailable(request: Request, exc: store.ProjectStoreUnavailable):
+    return JSONResponse(status_code=503, content={"detail": "Project storage is unavailable."})
 
 
 @app.middleware("http")
@@ -1642,17 +1647,16 @@ async def kill_project(project_id: str, req: KillSwitchRequest):
     This is the deterministic enforcement primitive — the LLM cannot
     disarm or bypass it. Returns 200 even if the project is already
     halted (idempotent)."""
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "project not found")
+    async with store.edit_operator_controls(project_id) as state:
+        if not state:
+            raise HTTPException(404, "project not found")
 
-    from policy import trigger_kill_switch, log_policy_event
-    trigger_kill_switch(state, reason=req.reason, triggered_by=req.triggered_by)
-    log_policy_event(state, "kill_switch_triggered", {
-        "reason": req.reason,
-        "triggered_by": req.triggered_by,
-    })
-    await store.save(state)
+        from policy import trigger_kill_switch, log_policy_event
+        trigger_kill_switch(state, reason=req.reason, triggered_by=req.triggered_by)
+        log_policy_event(state, "kill_switch_triggered", {
+            "reason": req.reason,
+            "triggered_by": req.triggered_by,
+        })
 
     return {
         "project_id": project_id,
@@ -1676,22 +1680,21 @@ async def set_risk_classification(project_id: str, req: RiskClassificationReques
     if req.classification not in valid:
         raise HTTPException(400, f"classification must be one of {valid}")
 
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "project not found")
+    async with store.edit_operator_controls(project_id) as state:
+        if not state:
+            raise HTTPException(404, "project not found")
 
-    state.risk_classification = req.classification
-    state.risk_classification_rationale = req.rationale
-    state.risk_classification_set_by = req.set_by
+        state.risk_classification = req.classification
+        state.risk_classification_rationale = req.rationale
+        state.risk_classification_set_by = req.set_by
 
-    from policy import log_policy_event
-    log_policy_event(state, "risk_classification_set", {
-        "classification": req.classification,
-        "rationale": req.rationale,
-        "set_by": req.set_by,
-    })
-    ensure_decision_objects(state, trigger="api.risk_classification")
-    await store.save(state)
+        from policy import log_policy_event
+        log_policy_event(state, "risk_classification_set", {
+            "classification": req.classification,
+            "rationale": req.rationale,
+            "set_by": req.set_by,
+        })
+        ensure_decision_objects(state, trigger="api.risk_classification")
 
     return {
         "project_id": project_id,
@@ -1734,27 +1737,26 @@ async def set_budget_caps(project_id: str, req: BudgetCapsRequest):
     """Update budget caps for a project. Only fields provided in the
     request are updated; omitted fields keep their existing values.
     Caps cannot be set below current consumption."""
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "project not found")
+    async with store.edit_operator_controls(project_id) as state:
+        if not state:
+            raise HTTPException(404, "project not found")
 
-    caps = state.budget_caps
-    consumed = state.budget_consumed
+        caps = state.budget_caps
+        consumed = state.budget_consumed
 
-    updates = req.dict(exclude_unset=True)
-    for key, value in updates.items():
-        if value is None:
-            continue
-        # Sanity check: cannot set cap below current consumption
-        if key == "max_total_tokens" and value < consumed.get("total_tokens", 0):
-            raise HTTPException(400, f"cannot set max_total_tokens below current consumption {consumed['total_tokens']}")
-        if key == "max_total_cost_usd" and value < consumed.get("total_cost_usd", 0.0):
-            raise HTTPException(400, f"cannot set max_total_cost_usd below current consumption {consumed['total_cost_usd']}")
-        caps[key] = value
+        updates = req.model_dump(exclude_unset=True)
+        for key, value in updates.items():
+            if value is None:
+                continue
+            # Sanity check: cannot set cap below current consumption
+            if key == "max_total_tokens" and value < consumed.get("total_tokens", 0):
+                raise HTTPException(400, f"cannot set max_total_tokens below current consumption {consumed['total_tokens']}")
+            if key == "max_total_cost_usd" and value < consumed.get("total_cost_usd", 0.0):
+                raise HTTPException(400, f"cannot set max_total_cost_usd below current consumption {consumed['total_cost_usd']}")
+            caps[key] = value
 
-    from policy import log_policy_event
-    log_policy_event(state, "budget_caps_updated", updates)
-    await store.save(state)
+        from policy import log_policy_event
+        log_policy_event(state, "budget_caps_updated", updates)
 
     return {"project_id": project_id, "caps": caps}
 
@@ -1764,26 +1766,25 @@ async def grant_approval(project_id: str, req: ApprovalRequest):
     """Grant HITL approval for a specific action on a project. Required
     for irreversible_internal actions on high-risk projects and for any
     irreversible_external action."""
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "project not found")
+    async with store.edit_operator_controls(project_id) as state:
+        if not state:
+            raise HTTPException(404, "project not found")
 
-    if state.approvals_granted is None:
-        state.approvals_granted = {}
-    state.approvals_granted[req.action] = {
-        "approved_by": req.approved_by,
-        "rationale": req.rationale,
-        "granted_at": datetime.now().isoformat(),
-    }
+        if state.approvals_granted is None:
+            state.approvals_granted = {}
+        state.approvals_granted[req.action] = {
+            "approved_by": req.approved_by,
+            "rationale": req.rationale,
+            "granted_at": datetime.now().isoformat(),
+        }
 
-    from policy import log_policy_event
-    log_policy_event(state, "approval_granted", {
-        "action": req.action,
-        "approved_by": req.approved_by,
-        "rationale": req.rationale,
-    })
-    ensure_decision_objects(state, trigger=f"api.approval:{req.action}")
-    await store.save(state)
+        from policy import log_policy_event
+        log_policy_event(state, "approval_granted", {
+            "action": req.action,
+            "approved_by": req.approved_by,
+            "rationale": req.rationale,
+        })
+        ensure_decision_objects(state, trigger=f"api.approval:{req.action}")
 
     return {"project_id": project_id, "action": req.action, "approved": True}
 
@@ -1795,50 +1796,49 @@ async def reset_breakers(project_id: str, req: ResetBreakersRequest):
     This clears the project-wide consecutive failure counter used by the
     budget gate and/or closes one or more persisted phase breakers.
     """
-    state = await store.load(project_id)
-    if not state:
-        raise HTTPException(404, "project not found")
+    async with store.edit_operator_controls(project_id) as state:
+        if not state:
+            raise HTTPException(404, "project not found")
 
-    budget_before = 0
-    budget_after = 0
-    reset_phases: list[str] = []
-
-    if req.reset_budget_failures:
-        if state.budget_consumed is None:
-            state.budget_consumed = {}
-        budget_before = state.budget_consumed.get("consecutive_failures", 0)
-        state.budget_consumed["consecutive_failures"] = 0
+        budget_before = 0
         budget_after = 0
-    else:
-        budget_after = (state.budget_consumed or {}).get("consecutive_failures", 0)
+        reset_phases: list[str] = []
 
-    if req.reset_phase_breakers:
-        if state.phase_breakers is None:
-            state.phase_breakers = {}
-        targets = [req.phase] if req.phase else list(state.phase_breakers.keys())
-        for phase_name in targets:
-            if not phase_name:
-                continue
-            state.phase_breakers[phase_name] = {
-                "state": "closed",
-                "failure_count": 0,
-                "last_failure_at": None,
-                "opened_at": None,
-            }
-            reset_phases.append(phase_name)
+        if req.reset_budget_failures:
+            if state.budget_consumed is None:
+                state.budget_consumed = {}
+            budget_before = state.budget_consumed.get("consecutive_failures", 0)
+            state.budget_consumed["consecutive_failures"] = 0
+            budget_after = 0
+        else:
+            budget_after = (state.budget_consumed or {}).get("consecutive_failures", 0)
 
-    from policy import log_policy_event
-    log_policy_event(state, "circuit_breaker_reset", {
-        "phase": req.phase or "all_persisted",
-        "reset_budget_failures": req.reset_budget_failures,
-        "reset_phase_breakers": req.reset_phase_breakers,
-        "budget_consecutive_failures_before": budget_before,
-        "budget_consecutive_failures_after": budget_after,
-        "reset_phases": reset_phases,
-        "reset_by": req.reset_by,
-        "rationale": req.rationale,
-    })
-    await store.save(state)
+        if req.reset_phase_breakers:
+            if state.phase_breakers is None:
+                state.phase_breakers = {}
+            targets = [req.phase] if req.phase else list(state.phase_breakers.keys())
+            for phase_name in targets:
+                if not phase_name:
+                    continue
+                state.phase_breakers[phase_name] = {
+                    "state": "closed",
+                    "failure_count": 0,
+                    "last_failure_at": None,
+                    "opened_at": None,
+                }
+                reset_phases.append(phase_name)
+
+        from policy import log_policy_event
+        log_policy_event(state, "circuit_breaker_reset", {
+            "phase": req.phase or "all_persisted",
+            "reset_budget_failures": req.reset_budget_failures,
+            "reset_phase_breakers": req.reset_phase_breakers,
+            "budget_consecutive_failures_before": budget_before,
+            "budget_consecutive_failures_after": budget_after,
+            "reset_phases": reset_phases,
+            "reset_by": req.reset_by,
+            "rationale": req.rationale,
+        })
 
     return {
         "project_id": project_id,
@@ -2333,9 +2333,6 @@ async def _run_workflow_sequence_for_run(project_id: str, run_id: str | None = N
             started = await workflow_run_state.mark_run_running(run_id, current_phase=current_phase)
             if started is None:
                 return
-            # store.load can return the shared cached object. A worker must
-            # not publish its edits before the next successful checkpoint.
-            state = state.model_copy(deep=True)
         expected_base_generation_id = await _current_generation_id(state)
         state.analysis_generation_id = ""
 
@@ -2349,12 +2346,9 @@ async def _run_workflow_sequence_for_run(project_id: str, run_id: str | None = N
             nonlocal current_phase
             current_phase = updated_state.current_phase or current_phase
             await require_active_run()
-            # store.save caches its argument. Later phases must not mutate it.
-            checkpoint = updated_state.model_copy(deep=True) if run_id else updated_state
-            await store.save(checkpoint)
-            # PostgreSQL can bind a new input snapshot during the save.
-            updated_state.effective_input_snapshot_id = checkpoint.effective_input_snapshot_id
-            updated_state.analysis_generation_id = checkpoint.analysis_generation_id
+            # save reconciles operator changes on this working copy, then
+            # publishes a detached checkpoint only after the commit.
+            await store.save(updated_state)
 
         with observability.trace_phase(project_id, "full_workflow", {"trigger": "api"}):
             final_state = await run_workflow_sequence(state, persist_state=persist_workflow_state)

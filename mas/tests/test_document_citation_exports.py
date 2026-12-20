@@ -157,6 +157,102 @@ class TestDocumentCitationExports(unittest.TestCase):
                 self.assertEqual(text.count("«"), 1)
                 self.assertIn(f"«{safe}»", text)
 
+    def test_signed_links_only_export_the_locator_even_when_signature_is_late(self):
+        links = (
+            "https://example.invalid/home/plan?sig=PRIVATEVALUE",
+            "https://example.invalid/plan?lang=es&X-Amz-Signature=PRIVATEVALUE",
+            "https://example.invalid/plan?%73IG=PRIVATEVALUE&lang=es",
+            "https://example.invalid/plan?lang=es&amp;X-Goog-Signature=PRIVATEVALUE",
+        )
+        markers = []
+        for index, url in enumerate(links):
+            doc = self.upload(
+                "Background material. " * 20 + f"\n\nConsult {url} before final approval.",
+                f"link{index}.txt",
+            )
+            markers.append(f"Review before final approval. [Evidence: {doc} | chunk=1]")
+        self.state.report = "# Evidence Used\n" + "\n\n".join(markers)
+        for profile, fmt in product(PROFILES, ("docx", "pdf")):
+            with self.subTest(profile=profile, fmt=fmt):
+                text = export_text(self.state, profile, fmt)
+                for index in range(len(links)):
+                    self.assertIn(f"link{index}.txt — chunk 1.", text)
+                self.assertNotIn("PRIVATEVALUE", text)
+                self.assertNotIn("«", text)
+
+    def test_signed_link_in_report_body_is_redacted_and_public_urls_survive(self):
+        public = "https://example.invalid/plan?page=2"
+        self.state.report = (
+            "# Evidence Used\nConsult https://example.invalid/plan?sig=PRIVATEVALUE "
+            "and /plan?sig=PRIVATEVALUE or //example.invalid/plan?sig=PRIVATEVALUE "
+            "or https://example.invalid/O'Neil?sig=PRIVATEVALUE "
+            f"or use the public copy at {public}."
+        )
+        for profile, fmt in product(PROFILES, ("docx", "pdf")):
+            with self.subTest(profile=profile, fmt=fmt):
+                text = export_text(self.state, profile, fmt)
+                self.assertNotIn("PRIVATEVALUE", text)
+                self.assertIn(public, text)
+
+    def test_signature_across_a_hard_cut_protects_other_passages_in_that_source(self):
+        prefix = " https://example.invalid/plan?si"
+        self.upload(
+            "A" * (UPLOAD_LAYER.document_chunk_chars - len(prefix)) + prefix
+            + "g=PRIVATEVALUE. " + "Background material. " * 20 + "Wait for final approval.",
+            "split.txt",
+        )
+        second = next(i for i in self.state.knowledge_layer.items if i.structured_payload["chunk_index"] == 2)
+        self.assertTrue(second.summary.startswith("g=PRIVATEVALUE"))
+        rendered = _render_document_citations(
+            f"Wait for final approval. [Evidence: {second.item_id} | chunk=2]", self.state,
+        )
+        self.assertIn("split.txt — chunk 2.", rendered)
+        self.assertNotIn("«", rendered)
+
+    def test_abbreviations_and_chunk_starts_cannot_drop_a_prohibition(self):
+        tail = "publicar el lote sin autorización."
+        doc = self.upload(
+            "Antecedentes. " * 20 + "Se prohíbe a Talleres S.A. " + tail, "terms.txt",
+        )
+        prefix = " Se prohíbe "
+        self.upload("A" * (UPLOAD_LAYER.document_chunk_chars - len(prefix)) + prefix + tail, "split.txt")
+        second = next(i for i in self.state.knowledge_layer.items if i.structured_payload["chunk_index"] == 2)
+        self.assertEqual(second.summary.strip(), tail)
+        self.state.report = (
+            f"# Evidence Used\nPublicar el lote sin autorización. [Evidence: {doc} | chunk=1]\n\n"
+            f"Publicar el lote sin autorización. [Evidence: {second.item_id} | chunk=2]"
+        )
+        for profile, fmt in product(PROFILES, ("docx", "pdf")):
+            with self.subTest(profile=profile, fmt=fmt):
+                text = export_text(self.state, profile, fmt)
+                self.assertIn("terms.txt — chunk 1.", text)
+                self.assertIn("split.txt — chunk 2.", text)
+                self.assertNotIn("«", text)
+
+    def test_complete_paragraph_after_a_partial_word_keeps_the_prohibition(self):
+        closing = "Cierre. No publicar el lote sin una segunda revisión."
+        self.upload("A" * (UPLOAD_LAYER.document_chunk_chars - 2) + "esta ficha.\n\n" + closing)
+        second = next(i for i in self.state.knowledge_layer.items if i.structured_payload["chunk_index"] == 2)
+        self.assertTrue(second.summary.startswith("ta ficha."))
+        self.state.report = (
+            f"# Evidence Used\nEl cierre exige una segunda revisión. [Evidence: {second.item_id} | chunk=2]"
+        )
+        for fmt in ("docx", "pdf"):
+            with self.subTest(fmt=fmt):
+                text = export_text(self.state, "report", fmt)
+                self.assertIn(f"«{closing}»", text)
+                self.assertNotIn("ta ficha.", text)
+
+    def test_abbreviation_before_capital_and_after_matching_words_is_ambiguous(self):
+        for index, claim in enumerate(("Do not authorize Example Inc.", "Publish the final draft.")):
+            doc = self.upload(
+                "Background material. " * 20 + "Do not authorize Example Inc. Publish the final draft.",
+                f"terms{index}.txt",
+            )
+            rendered = _render_document_citations(f"{claim} [Evidence: {doc} | chunk=1]", self.state)
+            self.assertIn(f"terms{index}.txt — chunk 1.", rendered)
+            self.assertNotIn("«", rendered)
+
     def test_private_label_does_not_create_distinct_references_for_withheld_passages(self):
         item = self.upload(
             "Approve the first draft. " + "Background material. " * 20 + "Review the final draft.",
@@ -299,6 +395,7 @@ class TestDocumentCitationExports(unittest.TestCase):
             '{"password": "FakePassword here"}',
             '{"api_key":"FakeKey"}',
             "Authorization: Basic FakeAuthorization",
+            "https://example.invalid/plan?sig=FakeSignature",
         )
         markers = []
         for number, content in enumerate(examples):
@@ -340,8 +437,16 @@ class TestDocumentCitationExports(unittest.TestCase):
             self.assertNotIn("SyntheticSplitValue", text)
             self.assertIn("split.txt — chunk 2.", text)
 
+    def test_hard_cut_inside_a_word_is_not_a_safe_sentence_break(self):
+        self.upload("A" * UPLOAD_LAYER.document_chunk_chars + "VisibleTail", "split.txt")
+        second = next(i for i in self.state.knowledge_layer.items if i.structured_payload["chunk_index"] == 2)
+        rendered = _render_document_citations(f"[Evidence: {second.item_id} | chunk=2]", self.state)
+        self.assertIn("split.txt — chunk 2.", rendered)
+        self.assertNotIn("VisibleTail", rendered)
+
     def test_safe_multichunk_quote_requires_complete_authorized_context(self):
-        self.upload("A" * UPLOAD_LAYER.document_chunk_chars + "VisibleTail", "safe.txt")
+        suffix = " Complete sentence. "
+        self.upload("A" * (UPLOAD_LAYER.document_chunk_chars - len(suffix)) + suffix + "VisibleTail", "safe.txt")
         first, second = sorted(self.state.knowledge_layer.items, key=lambda i: i.structured_payload["chunk_index"])
         marker = f"[Evidence: {second.item_id} | chunk=2]"
         self.assertIn("«VisibleTail»", _render_document_citations(marker, self.state))

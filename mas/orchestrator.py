@@ -2732,6 +2732,10 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
         except Exception as e:
             logger.debug(f"intake sanitization skipped ({e})")
 
+    # An operator may have changed policy since the last checkpoint.
+    from store import refresh_operator_controls
+
+    await refresh_operator_controls(state)
     # Run the policy gate for this phase
     reversibility = PHASE_ACTION_MAP.get(phase, Reversibility.REVERSIBLE_INTERNAL)
     decision = policy_gate(state, phase, reversibility)
@@ -2868,6 +2872,9 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
 
         @UsageAwareHook
         async def check(config, pending_tokens, pending_cost):
+            # Retries and fallback candidates can run before another checkpoint.
+            # Never authorize an attempt from a stale or unavailable snapshot.
+            await refresh_operator_controls(state)
             tokens, cost = pending_tokens, pending_cost
             if config is not None:
                 planned = estimate_cost(config.model, input_tokens, config.max_tokens)

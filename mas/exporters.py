@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from xml.sax.saxutils import escape
 import re
 from typing import Any
+from urllib.parse import unquote
 
 from docx import Document
 from docx.shared import Pt
@@ -1207,6 +1208,21 @@ def _citation_appendix_markdown(blocks: _CitationBlocks) -> str:
 
 
 _MAX_DOCUMENT_EXCERPT_CHARS = 220
+# Check parameter names before selecting a passage. Delimiters can include
+# HTML-escaped ampersands, and a signature can occur anywhere in the query.
+_ACCESS_PARAMETER = re.compile(
+    r"[?&#;]\s*(?:[\w.-]+[-_.])?"
+    r"(?:sig(?:nature)?|credential|token|api[-_]?key|auth|access[-_]?key(?:id)?|"
+    r"awsaccesskeyid|googleaccessid|key-pair-id)\s*=",
+    re.I,
+)
+
+
+def _redact_private_link(match: re.Match[str]) -> str:
+    url = match.group()
+    if _ACCESS_PARAMETER.search(unquote(url)) or re.search(r"(?:https?:)?//[^/?#\s]+@", url, re.I):
+        return REDACTED
+    return url
 
 
 def _safe_document_text(summary: str) -> str:
@@ -1215,6 +1231,7 @@ def _safe_document_text(summary: str) -> str:
     text = " ".join(summary.split())
     if (
         _redact_unsafe_string(text) != text
+        or _ACCESS_PARAMETER.search(unquote(text))  # relative links and file labels
         or _suppress_client_internal_locator_tokens(text) != text
         or re.search(r"[\x00-\x1f]|\b[\w.+-]+@[\w.-]+\.[\w-]+", text)
         # Absolute and explicitly relative paths can have arbitrary roots.
@@ -1232,16 +1249,39 @@ def _safe_document_excerpt(summary: str) -> str:
     return text
 
 
-def _citation_excerpt(summary: str, claim: str, *, has_next_chunk: bool) -> str:
+def _passage_boundary(before: str, after: str) -> bool:
+    """A period may be part of a name, title or abbreviation, even before a capital."""
+    if not before or not after:
+        return True  # document edge
+    if not before.endswith((".", "!", "?")) or not after[0].isupper():
+        return False
+    return not re.search(
+        r"(?:\.\w*|\b\w|\b(?:sr|sra|srta|dr|dra|prof|mr|mrs|ms|inc|corp|ltd|co|art|fig|etc|ej))\.$",
+        before, re.I,
+    )
+
+
+def _citation_excerpt(chunks: list[str], index: int, claim: str) -> str:
     """Keep a short chunk whole. In a long one, require a unique literal anchor.
 
     The marker only identifies the chunk. Never turn the model's words into
     a quotation, or clip a qualifying condition to meet the length limit.
     """
+    summary = chunks[index]
+    previous = chunks[index - 1] if index else ""
+    following = chunks[index + 1] if index + 1 < len(chunks) else ""
     text = _safe_document_text(summary)
-    if len(text) <= _MAX_DOCUMENT_EXCERPT_CHARS:
+    if not text:
+        return ""
+    if (
+        len(text) <= _MAX_DOCUMENT_EXCERPT_CHARS
+        and _passage_boundary(previous, text)
+        and _passage_boundary(text, following)
+    ):
         return text
 
+    # Even a short chunk may start mid-word but contain a later, complete
+    # paragraph. Only quote it if it passes both boundary checks below.
     # Subject-only overlap can point to an unrelated paragraph. Accept the
     # literal claim, or its last three words at the end of a source sentence.
     literal = " ".join(claim.casefold().split()).strip('«»“”"…*.!?')
@@ -1250,23 +1290,30 @@ def _citation_excerpt(summary: str, claim: str, *, has_next_chunk: bool) -> str:
         return ""
     exact = re.compile(r"\b" + re.escape(literal) + r"\b")
     suffix = re.compile(r"\b" + re.escape(ending.group()) + r"(?=[.!?](?:\s|$)|$)")
-    match = ""
+    # Include both neighbours for context only. Never match outside the
+    # cited chunk or quote a continuation left behind by a hard cut.
+    passages = [previous]
     for block in re.split(r"\n\s*\n", summary):
         paragraph = " ".join(block.split())
-        passages = (
-            [paragraph] if len(paragraph) <= _MAX_DOCUMENT_EXCERPT_CHARS
-            else re.split(r"(?<=[.!?])\s+", paragraph)
-        )
-        for passage in passages:
-            folded = passage.casefold()
-            if not (exact.search(folded) or suffix.search(folded)):
-                continue
-            if match or len(passage) > _MAX_DOCUMENT_EXCERPT_CHARS:
-                return ""
-            match = passage
-    # A hard cut at the chunk boundary may have dropped a condition.
-    if has_next_chunk and text.endswith(match) and not match.endswith((".", "!", "?")):
-        return ""
+        if len(paragraph) <= _MAX_DOCUMENT_EXCERPT_CHARS:
+            passages.append(paragraph)
+        else:
+            passages.extend(re.split(r"(?<=[.!?])\s+", paragraph))
+    passages.append(following)
+    match = ""
+    for i in range(1, len(passages) - 1):
+        passage = passages[i]
+        folded = passage.casefold()
+        if not (exact.search(folded) or suffix.search(folded)):
+            continue
+        if match or len(passage) > _MAX_DOCUMENT_EXCERPT_CHARS:
+            return ""
+        if not (
+            _passage_boundary(passages[i - 1], passage)
+            and _passage_boundary(passage, passages[i + 1])
+        ):
+            return ""
+        match = passage
     return _safe_document_text(match)
 
 
@@ -1280,8 +1327,8 @@ def _client_knowledge(state: ProjectState) -> dict[tuple[str, str], RetrievalEli
 
 def _quotable_document_sources(
     state: ProjectState, allowed: dict[tuple[str, str], RetrievalEligibleItem],
-) -> dict[str, int]:
-    """Return chunk counts only for fully authorized, safe sources."""
+) -> dict[str, list[str]]:
+    """Return ordered projections only for fully authorized, safe sources."""
     layer = state.knowledge_layer
     expected = {f.source_id: f.parse_summary.chunk_count for f in layer.uploaded_files}
     parts: dict[str, list[tuple[int, str]]] = {}
@@ -1290,10 +1337,13 @@ def _quotable_document_sources(
             continue
         record = allowed.get((item.source_id, item.item_id))
         index = item.structured_payload.get("chunk_index")
-        if record and type(index) is int and record.projection.summary == item.summary.strip():
+        if (
+            record and type(index) is int and record.projection.summary
+            and record.projection.summary == item.summary.strip()
+        ):
             parts.setdefault(item.source_id, []).append((index, record.projection.summary))
 
-    quotable: dict[str, int] = {}
+    quotable: dict[str, list[str]] = {}
     for source, chunks in parts.items():
         # A missing or excluded neighbour could contain the credential key.
         if len(chunks) != expected.get(source):
@@ -1304,7 +1354,7 @@ def _quotable_document_sources(
         # Hard cuts can split a word. Paragraph boundaries can strip a space.
         texts = [text for _, text in chunks]
         if all(_safe_document_text(sep.join(texts)) for sep in ("", " ")):
-            quotable[source] = len(chunks)
+            quotable[source] = texts
     return quotable
 
 
@@ -1352,8 +1402,7 @@ def _render_document_citations(
                 line = re.sub(EVIDENCE_CITATION_MARKER_REGEX, "", markdown[start:match.start()])
                 claim = re.split(r"(?<=[.!?])\s+|\|", line.rstrip())[-1]
                 excerpt = _citation_excerpt(
-                    record.projection.summary, claim,
-                    has_next_chunk=item.structured_payload["chunk_index"] < quotable[item.source_id],
+                    quotable[item.source_id], item.structured_payload["chunk_index"] - 1, claim,
                 )
         else:
             # Table summaries are generated descriptions, not quotations.
@@ -4946,6 +4995,10 @@ def _is_sensitive_key(key: str) -> bool:
 
 def _redact_unsafe_string(value: str) -> str:
     text = str(value or "")
+    # Include relative and protocol-relative links. An apostrophe can be
+    # part of a path. Keep adjacent Markdown text and public links intact.
+    if any(char in text for char in ("?", "#", "&", ";", "%", "@")):
+        text = re.sub(r"""[^\s<>"|()\[\]]+""", _redact_private_link, text)
     # Recognize quoted JSON keys and values, and the scheme preceding an
     # authorization header's value. Excerpts reject the whole passage on a hit.
     text = re.sub(

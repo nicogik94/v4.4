@@ -3,7 +3,7 @@ v4 Multi-Agent System — State Models (Shared Blackboard)
 All project data flows through this typed state. Each agent reads scoped slices and writes structured outputs.
 """
 from __future__ import annotations
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 from typing import Optional, Any, get_args, get_origin
 from datetime import datetime
 from enum import Enum
@@ -1491,6 +1491,10 @@ class ProjectState(BaseModel):
     # The operator and any compliance reviewer reads this to verify
     # the deterministic enforcement layer worked correctly.
     policy_audit_log: list[dict] = Field(default_factory=list)
+
+    # Append-only prefix already observed by this working copy. Never serialized
+    # into snapshots, reports or analysis fingerprints. None for offline inputs.
+    _stored_policy_events: int | None = PrivateAttr(default=None)
 
     @model_validator(mode="before")
     @classmethod

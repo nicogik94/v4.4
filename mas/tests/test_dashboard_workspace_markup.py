@@ -83,8 +83,8 @@ class TestDashboardWorkspaceMarkup(unittest.TestCase):
             "/projects/${pid}/clarifications",
             "/projects/${pid}/report",
             "/projects/${pid}/outcomes",
-            "/projects/${state.selectedProjectId}/run",
-            "/projects/${state.selectedProjectId}/kill",
+            "/projects/${pid}/run",
+            "/projects/${pid}/kill",
             "/projects/${pid}/input",
             "/calibration/priors",
             "/calibration/deltas",
@@ -381,18 +381,26 @@ class TestDashboardWorkspaceMarkup(unittest.TestCase):
         self.assertIn("if (route.projectId === pid) state.activeTab = normalizeWorkspaceTab(route.tab)", loader)
         self.assertIn("if (!(await loadProject(state.selectedProjectId))) return;", html)
 
-    def test_refresh_winning_the_initial_request_preserves_roi_deep_link(self):
+    def _exercise_dashboard(self, names, scenario):
         node = shutil.which("node")
         if not node or not HTML_PATH.exists():
             self.skipTest("requires Node and the dashboard bundle")
         html = HTML_PATH.read_text(encoding="utf-8")
         functions = []
-        for name in ("parseHash", "normalizeWorkspaceTab", "classToken", "isAutomationRoiProject",
-                     "onHashChange", "loadProject", "refresh"):
+        for name in names:
             match = re.search(rf"^(?:async )?function {name}\(.*?^\}}", html, re.MULTILINE | re.DOTALL)
             self.assertIsNotNone(match, name)
             functions.append(match.group())
-        script = "\n".join(functions) + """
+        script = "\n".join(functions) + "\n" + scenario
+        result = subprocess.run([node, "-"], input=script, capture_output=True, encoding="utf-8", timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "done")
+
+    def test_refresh_winning_the_initial_request_preserves_roi_deep_link(self):
+        self._exercise_dashboard((
+            "parseHash", "normalizeWorkspaceTab", "classToken", "isAutomationRoiProject",
+            "onHashChange", "loadProject", "refresh",
+        ), """
 const assert = require('assert').strict;
 const state = {}, location = { hash: '#/project/example/automation_roi' };
 const AUTOMATION_ROI_TAB = 'automation_roi', WORKSPACE_TABS = ['overview'], LEGACY_TAB_ALIASES = {};
@@ -404,9 +412,9 @@ const loadAutomationRoiWorkspace = () => { roiLoads++; };
 const apiGet = async path => {
   if (path.endsWith('/state') && !releaseInitial) {
     await new Promise(resolve => { releaseInitial = resolve; });
-    return { project_type: 'strategic_audit' };
+    return { project_id: 'example', project_type: 'strategic_audit' };
   }
-  return { project_type: 'automation_roi' };
+  return { project_id: 'example', project_type: 'automation_roi' };
 };
 (async () => {
   const initial = onHashChange();
@@ -418,10 +426,138 @@ const apiGet = async path => {
   assert.equal(roiLoads, 1);
   console.log('done');
 })().catch(error => { console.error(error); process.exitCode = 1; });
-"""
-        result = subprocess.run([node, "-"], input=script, capture_output=True, encoding="utf-8", timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "done")
+""")
+
+    def test_project_switch_retires_forms_and_slow_refresh_can_finish(self):
+        self._exercise_dashboard((
+            "onHashChange", "parseHash", "normalizeWorkspaceTab", "renderMain", "renderInspector",
+            "refresh", "refreshNow", "loadProject", "formProjectId", "onBriefSave",
+            "onRunProject", "openKillModal", "closeKillModal", "confirmKill",
+        ), r"""
+const assert = require('node:assert/strict');
+const location = {hash: '#/project/B/evidence'};
+const state = {selectedProjectId:'A', activeTab:'evidence', projects:[{project_id:'B'}],
+               project:{fullState:{project_id:'A'}}, roi:{}};
+const AUTOMATION_ROI_TAB = 'automation_roi', WORKSPACE_TABS = ['evidence'], LEGACY_TAB_ALIASES = {};
+const elements = {}, $ = id => elements[id] ??= {focus(){}};
+const noop = () => {}, freshRoiState = () => ({}), toast = noop;
+const loadHealth = noop, loadProjects = noop, loadLearningEngine = noop, renderProjects = noop;
+const blank = () => '', escapeHtml = String, TAB_LABELS = {};
+const renderHero = p => p.project_name, renderRuntimeReadinessPanel = blank, renderRuntimeHealthPanel = blank;
+const renderSanitizationAlert = blank, renderNextAction = blank, renderPhaseStrip = blank;
+const renderBudget = blank, renderTabs = blank, renderTabContent = blank, renderInspectorEvidence = blank;
+const wireHeroActions = noop, wireTabs = noop, wireEvidence = noop, wireInspector = noop;
+const writes = [], pending = [];
+const apiPatch = async (path, body) => { writes.push([path, body]); return {}; };
+const apiPost = async path => writes.push(path);
+const apiGet = async path => path.endsWith('/state') ? new Promise((resolve, reject) =>
+  pending.push({resolve, reject})) : {};
+const form = (pid, isConnected = true) => ({currentTarget:{closest: selector => {
+  assert.equal(selector, '[data-workspace-project]');
+  return {isConnected, dataset:{workspaceProject:pid}};
+}}});
+const projectB = {project_id:'B', project_name:'Beta', brief:'Brief B'};
+const tick = () => new Promise(resolve => setImmediate(resolve));
+(async () => {
+  $('main-pane').innerHTML = $('inspector').innerHTML = 'Private text A';
+  $('ev-edit-name').value = 'Alpha';
+  $('ev-edit-brief').value = 'Brief A';
+  openKillModal(form('A'));
+  assert.equal($('kill-modal').hidden, false);
+  const initial = onHashChange();
+  assert.match($('main-pane').innerHTML, /Loading project/);
+  assert.match($('inspector').innerHTML, /Waiting for project data/);
+  assert.equal($('kill-modal').hidden, true);
+  $('kill-reason').value = 'stale';
+  await confirmKill();
+  await onBriefSave(form('A'));
+  assert.deepEqual(writes, []);
+
+  // A refresh can overtake the initial route. Leave the read pending across
+  // three more timer ticks without incurring any real 15-second sleeps.
+  const first = refresh();
+  await tick();
+  for (let n=0; n<3; ++n) { refresh(); await tick(); }
+  assert.equal(pending.length, 2);
+  pending[1].resolve(projectB);
+  await first;
+  assert.match($('main-pane').innerHTML, /data-workspace-project="B"/);
+  pending[0].reject(Error('obsolete'));
+  await initial;
+  assert.equal(state.project.fullState.project_id, 'B');
+  await onBriefSave(form('A'));
+  await onBriefSave(form('B', false));
+  await onRunProject(form('A'));
+  openKillModal(form('A'));
+  assert.equal($('kill-modal').hidden, true);
+  assert.deepEqual(writes, []);
+
+  // Explicit retry still works even when the previous request hangs.
+  const late = refresh();
+  await tick();
+  const retry = refreshNow();
+  await tick();
+  pending[3].resolve(projectB);
+  await retry;
+  pending[2].resolve({...projectB, project_name:'obsolete'});
+  await late;
+  assert.equal(state.project.fullState.project_name, 'Beta');
+  $('ev-edit-name').value = 'Beta';
+  $('ev-edit-brief').value = 'Edited B';
+  const save = onBriefSave(form('B'));
+  await tick();
+  assert.deepEqual(writes, [['/projects/B/input', {brief:'Edited B'}]]);
+  pending[4].resolve({...projectB, brief:'Edited B'});
+  await save;
+
+  // A late success from another project cannot overwrite B or expose its data.
+  location.hash = '#/project/A/evidence';
+  const older = onHashChange();
+  location.hash = '#/project/B/evidence';
+  const newer = onHashChange();
+  pending[6].resolve(projectB);
+  await newer;
+  pending[5].resolve({project_id:'A', project_name:'Private A'});
+  await older;
+  assert.equal(state.project.fullState.project_id, 'B');
+  assert.doesNotMatch($('main-pane').innerHTML, /Private A/);
+  console.log('done');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_late_responses_cannot_cross_projects_or_replace_a_newer_report(self):
+        self._exercise_dashboard((
+            "loadCalibration", "loadReport", "loadAutomationRoiWorkspace", "loadRoiResult", "roiMutate",
+        ), r"""
+const assert = require('node:assert/strict');
+const state = {selectedProjectId:'A', project:{}, roi:{}};
+const requests = [];
+const renderMain = () => {}, pruneRoiDrafts = () => {};
+const defer = path => new Promise(resolve => requests.push({path, resolve}));
+const apiGet = async path => path.startsWith('/projects/A/') || path.endsWith('/report') ? defer(path) : {};
+const apiPost = defer;
+(async () => {
+  const stale = [loadReport('A'), loadCalibration('A'), loadAutomationRoiWorkspace('A'),
+                 loadRoiResult('record'), roiMutate({path:'/projects/A/update'})];
+  const b = {project_id:'B'};
+  state.selectedProjectId = 'B';
+  state.project = {fullState:b};
+  state.roi = {workspace:b, busy:true};
+  for (const request of requests.splice(0)) request.resolve({project_id:'A', report:'A'});
+  await Promise.all(stale);
+  assert.deepEqual(state.project, {fullState:b});
+  assert.deepEqual(state.roi, {workspace:b, busy:true});
+  assert.equal(requests.length, 0);
+  const early = loadReport('B'), late = loadReport('B');
+  requests[1].resolve({report:'latest', report_freshness:{warning:'latest warning'}});
+  await late;
+  requests[0].resolve({report:'old'});
+  await early;
+  assert.equal(state.project.report, 'latest');
+  assert.equal(state.project.reportFreshnessWarning, 'latest warning');
+  console.log('done');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
 
     def test_report_freshness_warning_is_escaped_and_scoped_to_the_current_load(self):
         if not HTML_PATH.exists():
