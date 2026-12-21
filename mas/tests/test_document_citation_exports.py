@@ -125,6 +125,74 @@ class TestDocumentCitationExports(unittest.TestCase):
             "Proveedores del sector privado", "OFERTAPUBLICA732", "Proveedores estatales", "SEGUNDOGRUPO733",
         )
 
+    def test_public_operator_facts_survive_memo_and_report_exports(self):
+        for language, heading, label in (
+            ("es-MX", "Hechos proporcionados por el operador", "Hecho proporcionado por el operador"),
+            ("en", "Operator-supplied facts", "Operator-supplied fact"),
+        ):
+            with self.subTest(language=language):
+                state = self._delivery_state("memo", language)
+                state.report = (
+                    f"# {heading}\n{label}: FAROALFA.\n"
+                    f"# {heading} — CONFIDENTIAL\nHIDDENFACT.\n"
+                )
+
+                def check(profile, text):
+                    self.assertIn(heading, text)
+                    self.assertIn("FAROALFA", text)
+                    self.assertNotIn("HIDDENFACT", text)
+
+                self._check_delivery(state, check, ("report", REPORT_MODE_DECISION_MEMO_PILOT_PLAN))
+
+    def test_public_operator_topic_does_not_hide_the_report_or_its_evidence(self):
+        for language, topic, evidence, private, audience in (
+            ("es-MX", "Plan de expansión de un operador logístico", "Evidencia utilizada",
+             "Sólo para el operador", "Para **la operadora**"),
+            ("en", "Strategy for a mobile network operator", "Evidence Used",
+             "Operator-only notes", "For **the operator**"),
+        ):
+            with self.subTest(language=language):
+                state = self._delivery_state("topic", language)
+                state.report = (
+                    f"# {topic}\n## {evidence}\nPUBLICSTART.\n"
+                    f"### **{private}**\nHIDDENNOTE.\n#### {topic}\nHIDDENCHILD.\n"
+                    f"### {audience}\nHIDDENROLE.\n"
+                    f"### {topic}\nPUBLICEND.\n"
+                )
+
+                def check(profile, text):
+                    self.assertIn("PUBLICSTART", text)
+                    self.assertIn("PUBLICEND", text)
+                    self.assertNotIn("HIDDEN", text)
+                    self.assertNotIn("No report available", text)
+
+                self._check_delivery(state, check)
+
+    def test_operator_access_labels_stay_private_in_mixed_headings(self):
+        from exporters import _is_private_report_heading
+
+        for heading in (
+            "Operator", "Operadora", "Evidence [operator]", "Operador: diagnóstico",
+            "Operator Controls", "Technology Readiness Operator Dossier", "Operator addendum",
+            "Operator's notes", "Operator Runbook", "Notes for operators", "operator_only",
+            "Operator guide", "For operator use only", "Operator-facing appendix", "For operator use",
+            "Operator ###", "For **the operator**", "Para **la operadora**",
+            "Para el operador: seguimiento", "Guía del operador", "Operadores únicamente",
+            "Notas de la operadora", "Controles del operador", "Uso exclusivo del operador",
+            "Hechos proporcionados por el operador (SÓLO PARA OPERADORAS)",
+            "Operator-supplied facts — **Operator**‑only", "Private-sector operators — restricted",
+        ):
+            with self.subTest(heading=heading):
+                self.assertTrue(_is_private_report_heading(heading))
+
+        for heading in (
+            "Operadoras del sector privado", "Private-sector operators", "Network operator performance",
+            "Comparativa de operadores de telefonía", "Datos aportados por la operadora",
+            "Estrategia para el operador logístico", "Demand for operator services",
+        ):
+            with self.subTest(heading=heading):
+                self.assertFalse(_is_private_report_heading(heading))
+
     def _check_delivery_order(self, case, context, *, quote):
         state = self._delivery_state(case)
         previous = ("Revisar los datos no validados en origen. " * 7 + context).strip()

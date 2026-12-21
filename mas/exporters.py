@@ -4316,17 +4316,44 @@ def _client_project_metadata_line(state: ProjectState) -> str:
 
 
 _PRIVATE_REPORT_HEADING = re.compile(
-    r"\b(?:internal|private|restricted|confidential|operator(?:s)?|"
+    r"\b(?:internal|private|restricted|confidential|"
     r"intern[oa]s?|privad[oa]s?|reservad[oa]s?|confidencial(?:es)?|"
-    r"restringid[oa]s?|operador(?:a|es|as)?|diagn[oó]sticos? del sistema)\b",
+    r"restringid[oa]s?|diagn[oó]sticos? del sistema)\b",
+    re.I,
+)
+
+# A role can label an audience ("[operator]") or describe a public subject
+# ("network operator", "Hechos proporcionados por el operador").
+_OPERATOR_LABEL = re.compile(
+    r"(?:^|\bfor (?:the )?)operators?(?: use)?$"
+    r"|(?:^|\bpara (?:el |la |los |las )?)operador(?:a|es|as)?$",
+    re.I,
+)
+_OPERATOR_AUDIENCE = re.compile(
+    r"\b(?:"
+    r"operators?(?: s)? (?:only|use only|facing|notes?|controls?|addendum|dossier|runbook|diagnostics?|guide)"
+    r"|only (?:for (?:the )?)?operators?"
+    r"|(?:s[oó]lo|[uú]nicamente|exclusiv[oa]s?|exclusivamente|notas?|controles?|anexo|expediente|manual|gu[ií]a|uso)"
+    r"(?: para| del?)?(?: el| la| los| las)? operador(?:a|es|as)?"
+    r"|operador(?:a|es|as)? (?:[uú]nicamente|exclusivamente)"
+    r")\b",
     re.I,
 )
 
 
 def _is_private_report_heading(title: str) -> bool:
+    title = re.sub(r"[_*`]+", " ", title)
+    # Match audience labels before stripping topics such as "private-sector
+    # operators". Markdown emphasis and punctuation may separate their words.
+    parts = re.split(r"[\[\]():|;/–—]| - ", title)
+    labels = [re.sub(r"\W+", " ", part).strip() for part in parts]
+    if any(_OPERATOR_LABEL.search(label) for label in labels):
+        return True
+    if _OPERATOR_AUDIENCE.search(" ".join(filter(None, labels))):
+        return True
+
     # A sector or ownership description is a topic, not an access label.
     # Remove only the noun phrase so a separate restriction still applies.
-    title = re.sub(r"[_*`]+", " ", title)
     title = re.sub(
         r"\b(?:private[- ](?:sector|industry|enterprises?|companies)|"
         r"sector(?:es)?\s+privados?|(?:empresas?|industrias?|iniciativa)\s+privadas?)\b",
