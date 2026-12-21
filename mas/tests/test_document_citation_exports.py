@@ -57,6 +57,290 @@ class TestDocumentCitationExports(unittest.TestCase):
         )
         return result.knowledge_items[0].item_id
 
+    def _delivery_state(self, case, language="es-MX"):
+        return ProjectState(
+            project_id=f"synthetic-{case}", brief="Demostración sintética sin datos de personas.",
+            project_name="MUESTRA SINTÉTICA", output_language="es-MX", report_output_language=language,
+            report_output_mode=REPORT_MODE_DECISION_MEMO_PILOT_PLAN,
+        )
+
+    def _delivery_marker(self, state, *paragraphs, restricted=False):
+        from exporters import _client_knowledge
+
+        document = Document()
+        for paragraph in paragraphs:
+            document.add_paragraph(paragraph)
+        content = BytesIO()
+        document.save(content)
+        uploaded = ingest_uploaded_file(
+            state, filename="ejemplo.docx", content=content.getvalue(), actor="operator",
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        (item,) = uploaded.knowledge_items
+        if len(paragraphs) > 1:
+            self.assertGreater(item.summary.index(paragraphs[-1]), 220)
+        if restricted:
+            item.sensitivity = "restricted"
+            self.assertFalse(_client_knowledge(state))
+        return f"[Evidence: {item.evidence_id or item.item_id} | chunk=1]"
+
+    def _check_delivery(self, state, check, profiles=PROFILES):
+        from report_freshness import build_report_generation_metadata
+
+        state.policy_audit_log.append({
+            "event_type": "report_generated", "phase": "report",
+            "details": build_report_generation_metadata(state.report),
+        })
+        before = state.model_dump_json()
+        for profile, fmt in product(profiles, ("pdf", "docx")):
+            with self.subTest(profile=profile, fmt=fmt):
+                text = export_text(state, profile, fmt)
+                self.assertEqual(state.model_dump_json(), before)
+                self.assertNotIn("[Evidence:", text)
+                check(profile, text)
+
+    def _check_delivery_sections(self, case, heading, *public):
+        state = self._delivery_state(case)
+        state.report = "## Evidence Used\nPUBLICEN725.\n\n## Evidencia utilizada\nPUBLICES726.\n\n" + heading
+
+        def check(profile, text):
+            self.assertEqual("PUBLICEN725" in text, profile != "client_dossier")
+            for token in ("PUBLICES726", *public):
+                self.assertIn(token, text)
+            self.assertNotIn("Notas internas", text)
+            self.assertNotIn("SOLOEQUIPO731", text)
+
+        self._check_delivery(state, check)
+
+    def test_delivery_quoted_internal_heading_hides_its_section(self):
+        self._check_delivery_sections("quoted", "> ### Notas internas\n> SOLOEQUIPO731.")
+
+    def test_delivery_plain_internal_heading_hides_its_section(self):
+        self._check_delivery_sections("plain", "### Notas internas\nSOLOEQUIPO731.")
+
+    def test_delivery_private_sector_and_state_supplier_sections_stay_public(self):
+        self._check_delivery_sections(
+            "industry",
+            "### Proveedores del sector privado\nOFERTAPUBLICA732.\n### Proveedores estatales\nSEGUNDOGRUPO733.",
+            "Proveedores del sector privado", "OFERTAPUBLICA732", "Proveedores estatales", "SEGUNDOGRUPO733",
+        )
+
+    def _check_delivery_order(self, case, context, *, quote):
+        state = self._delivery_state(case)
+        previous = ("Revisar los datos no validados en origen. " * 7 + context).strip()
+        order = "No exigir una segunda revisión."
+        marker = self._delivery_marker(state, previous, order)
+        claim = "Revisar el requisito de una segunda revisión."
+        state.report = f"# Evidence Used\n{claim} {marker}"
+
+        def check(profile, text):
+            self.assertIn(f"{claim} [Fuente 1]", text)
+            locator = "[Fuente 1] ejemplo.docx — fragmento 1."
+            self.assertIn(locator, text)
+            if quote:
+                self.assertIn(f"{locator} «{order}»", text)
+            else:
+                self.assertNotIn("«", text)
+                self.assertNotIn(order, text)
+
+        self._check_delivery(state, check)
+
+    def test_delivery_revoked_order_after_review_task_keeps_only_locator(self):
+        self._check_delivery_order("revoked_order", "Ejemplo de instrucción derogada.", quote=False)
+
+    def test_delivery_neutral_review_task_allows_independent_prohibition(self):
+        self._check_delivery_order("neutral", "", quote=True)
+
+    def test_delivery_unauthorized_order_keeps_only_locator(self):
+        self._check_delivery_order(
+            "denied", "Las instrucciones no autorizadas se reproducen a continuación.", quote=False,
+        )
+
+    def _check_delivery_lot(self, case, tail, *, quote):
+        state = self._delivery_state(case)
+        previous = "Registro inicial. " * 15 + "Para el lote A se requiere doble control."
+        marker = self._delivery_marker(state, previous, tail)
+        claim = "El lote A exige una segunda revisión."
+        state.report = (
+            "# Evidence Used\n| Evidence | What it suggests | Evidence strength | Caveat | Citation |\n"
+            "|---|---|---|---|---|\n"
+            f"| Registro | {claim} | moderate | Validar | {marker} |"
+        )
+
+        def check(profile, text):
+            locator = "[Fuente 1] ejemplo.docx — fragmento 1."
+            self.assertIn(locator, text)
+            self.assertEqual(text.count("[Fuente 1]"), 2)
+            self.assertIn("Validar", text)
+            self.assertNotIn("lote B", text)
+            if quote:
+                self.assertIn(f"{locator} «{claim}»", text)
+                self.assertEqual(text.count(claim), 2)
+            else:
+                self.assertIn(claim, text)
+                self.assertNotIn("«", text)
+
+        self._check_delivery(state, check)
+
+    def test_delivery_table_citation_cannot_apply_lot_b_exemption_to_lot_a(self):
+        self._check_delivery_lot("wronglot", "El lote B queda exento de una segunda revisión.", quote=False)
+
+    def test_delivery_table_citation_quotes_the_matching_lot_a_requirement(self):
+        self._check_delivery_lot("rightlot", "El lote A exige una segunda revisión.", quote=True)
+
+    def _check_delivery_placeholder(self, case, *, metric, private="", revoked=""):
+        state = self._delivery_state(case, language="en")
+        if metric:
+            public = "Alert if activation falls below threshold."
+            expected = "Alert if activation falls below the validated gate."
+        else:
+            public = "Starter tier at provisional planning estimate"
+            expected = "Starter tier based on the supplied pricing notes."
+        state.report = f"# Evidence Used\n{public}"
+        if private:
+            state.report += f"\n\n## Internal notes\n{private}"
+        elif revoked:
+            marker = self._delivery_marker(state, revoked, restricted=True)
+            state.report = f"# Evidence Used\n{revoked} {marker}\n\n{public}"
+
+        def check(profile, text):
+            for token in ("73%", "SAMPLECO735", "$499", "ejemplo.docx"):
+                self.assertNotIn(token, text)
+            self.assertEqual("[Unresolved reference]" in text, bool(revoked))
+            self.assertIn(expected, text)
+
+        self._check_delivery(state, check)
+
+    def test_delivery_internal_metric_cannot_fill_public_alert_threshold(self):
+        self._check_delivery_placeholder(
+            "private_metric", metric=True, private="Activation is at least 73% for SAMPLECO735.",
+        )
+
+    def test_delivery_revoked_metric_cannot_fill_public_alert_threshold(self):
+        self._check_delivery_placeholder(
+            "revoked_metric", metric=True, revoked="Activation is at least 73% for SAMPLECO735.",
+        )
+
+    def test_delivery_alert_without_metric_keeps_public_fallback(self):
+        self._check_delivery_placeholder("metric_control", metric=True)
+
+    def test_delivery_revoked_price_cannot_fill_public_starter_tier(self):
+        self._check_delivery_placeholder("revoked_price", metric=False, revoked="Starter tier at $499/month.")
+
+    def test_delivery_starter_tier_without_price_keeps_public_fallback(self):
+        self._check_delivery_placeholder("price_control", metric=False)
+
+    def _check_delivery_neighbors(self, case, lines):
+        state = self._delivery_state(case)
+        marker = self._delivery_marker(state, "RESTRINGIDO019.", restricted=True)
+        state.report = "# Evidence Used\n" + "\n".join(lines).format(marker=marker)
+
+        def check(profile, text):
+            self.assertIn("PUBLICO018", text)
+            if case != "list":
+                self.assertIn("[Inference]", text)
+            self.assertIn("[Referencia sin resolver]", text)
+            self.assertNotIn("RESTRINGIDO019", text)
+            self.assertNotIn("ejemplo.docx", text)
+
+        self._check_delivery(state, check, profiles=("client_dossier", "report"))
+
+    def test_delivery_revoked_bullet_preserves_adjacent_public_bullet(self):
+        self._check_delivery_neighbors("list", ["- PUBLICO018", "- RESTRINGIDO019 {marker}"])
+
+    def test_delivery_revoked_row_preserves_public_row_without_outer_pipes(self):
+        self._check_delivery_neighbors("unframed", [
+            "Claim | Citation", "---|---", "PUBLICO018 | [Inference]", "RESTRINGIDO019 | {marker}",
+        ])
+
+    def test_delivery_revoked_row_preserves_public_row_with_outer_pipes(self):
+        self._check_delivery_neighbors("framed", [
+            "| Claim | Citation |", "| ---|--- |", "| PUBLICO018 | [Inference] |", "| RESTRINGIDO019 | {marker} |",
+        ])
+
+    def test_filtered_report_keeps_freshness_and_operator_source(self):
+        from report_freshness import build_report_generation_metadata
+
+        self.state.report = (
+            "# Evidence Used\nPublic finding.\n"
+            "## Internal notes\n> ## Evidence Used\n> HIDDENPARENT.\n"
+            "# Next Steps\nPublic action.\n"
+            ">> ## **Notas internas** del sector privado\n>> HIDDENNESTED.\n"
+        )
+        self.state.policy_audit_log.append({
+            "event_type": "report_generated", "phase": "report",
+            "details": build_report_generation_metadata(self.state.report, code_version="123456789abc"),
+        })
+        original = self.state.model_dump_json()
+        with patch("report_freshness.current_code_version", return_value="123456789abc"):
+            for profile in PROFILES:
+                with self.subTest(profile=profile):
+                    text = export_text(self.state, profile, "docx")
+                    self.assertNotIn("Freshness check", text)
+                    self.assertNotIn("HIDDEN", text)
+                    self.assertIn("Public finding.", text)
+                    self.assertIn("Public action.", text)
+            self.assertIn("HIDDENPARENT", export_text(self.state, "operator_dossier", "docx"))
+        self.assertEqual(self.state.model_dump_json(), original)
+
+    def test_client_monitoring_sheet_ignores_private_decision_gates(self):
+        from openpyxl import load_workbook
+
+        self.state.report = (
+            "# Internal notes\n## Decision Gates\n"
+            "| Metric | Threshold |\n|---|---|\n| PRIVATEGATE | 73% |\n"
+        )
+        for audience in ("operator", "client"):
+            with self.subTest(audience=audience):
+                data, _, _ = export_project_profile_bytes(self.state, f"{audience}_monitoring_template", "xlsx")
+                book = load_workbook(BytesIO(data), read_only=True)
+                try:
+                    values = [str(c) for sheet in book for row in sheet.values for c in row if c is not None]
+                    self.assertEqual("PRIVATEGATE" in " ".join(values), audience == "operator")
+                finally:
+                    book.close()
+
+    def test_public_values_still_fill_placeholders_after_private_sections_are_removed(self):
+        self.state.report = (
+            "# Evidence Used\nAlert if activation falls below threshold.\n"
+            "Starter tier at provisional planning estimate\n"
+            "# Internal notes\nActivation is at least 94% for HIDDENVALUE.\n"
+            "# Key Risks\nActivation is at least 61% for public supply.\nStarter tier at $499/month."
+        )
+        text = export_text(self.state, "client_dossier", "docx")
+        self.assertIn("below 61%", text)
+        self.assertIn("Starter tier at $499/month", text)
+        self.assertNotIn("94%", text)
+        self.assertNotIn("HIDDENVALUE", text)
+
+    def test_targeted_instructions_cannot_borrow_a_shared_ending(self):
+        order = "No publicar el lote B sin una segunda revisión."
+        doc = self.upload(order)
+        marker = f"[Evidence: {doc} | chunk=1]"
+        for claim in ("El lote A exige una segunda revisión.", "El lote 17 exige una segunda revisión."):
+            with self.subTest(claim=claim):
+                table = f"Claim | Citation\n---|---\n{claim} | {marker}"
+                text = _render_document_citations(table, self.state)
+                self.assertIn("notes.txt — chunk 1.", text)
+                self.assertNotIn("«", text)
+        previous = "Revisar los datos no validados en origen. " * 7
+        for note in ("Ejemplo histórico.", "Instrucción retirada.", "Recomendación de terceros."):
+            with self.subTest(note=note):
+                self.assertEqual(_citation_excerpt([previous + note + "\n\n" + order], 0, order), "")
+
+    def test_numbered_items_keep_wrapped_content_with_the_revoked_claim(self):
+        marker = self._delivery_marker(self.state, "Hidden data.", restricted=True)
+        report = (
+            f"1. First visible item.\n2. Hidden claim\n   continuation {marker}\n"
+            "3. Last visible item."
+        )
+        text = _render_document_citations(report, self.state)
+        self.assertIn("First visible item.", text)
+        self.assertIn("Last visible item.", text)
+        self.assertIn("Unresolved reference", text)
+        self.assertNotIn("Hidden claim", text)
+        self.assertNotIn("continuation", text)
+
     def test_mixed_sources_preserve_literal_text_and_generated_language(self):
         quote = "Hypothesis 5 concerns **retention** | Operator to define."
         doc = self.upload(quote)

@@ -441,24 +441,32 @@ def export_project_profile_bytes(state: ProjectState, profile: str, format: str)
         return _zip_archive_bytes(archive_payload), PROFILE_MEDIA_TYPES[fmt], filename
     if profile_name in {"client_monitoring_template", "operator_monitoring_template"}:
         audience = "operator" if profile_name.startswith("operator") else "client"
+        if audience == "client":
+            state = _client_export_state(state)
         return monitoring_template_xlsx_bytes(state, audience=audience), PROFILE_MEDIA_TYPES[fmt], filename
     if profile_name == TECHNOLOGY_READINESS_WORKBOOK_PROFILE:
         if getattr(state, "project_type", "") != "technology_readiness":
             raise ValueError("profile=technology_readiness_workbook requires project_type=technology_readiness")
         return technology_readiness_workbook_xlsx_bytes(state), PROFILE_MEDIA_TYPES[fmt], filename
 
+    # Freshness is tied to the stored bytes. Client calculations and rendering
+    # share the filtered report, including subsequent passes over placeholders.
+    original = state
+    client_visible_profile = profile_name in {"report", "client_dossier", REPORT_MODE_DECISION_MEMO_PILOT_PLAN}
+    if client_visible_profile:
+        state = _client_export_state(original)
     current_version = report_freshness.current_code_version()
     citations: _CitationBlocks = []
     if profile_name == "report":
         report_markdown = (
             _technology_readiness_report_markdown(state, citations=citations)
             if _is_technology_readiness_state(state)
-            else _safe_report_markdown(state, citations=citations)
+            else _render_client_report(state, citations=citations)
         )
         markdown = _finalize_export_markdown(
             _prepend_report_freshness_warning(
                 report_markdown,
-                state,
+                original,
                 current_code_version=current_version,
             ),
             state,
@@ -466,7 +474,7 @@ def export_project_profile_bytes(state: ProjectState, profile: str, format: str)
         )
     elif profile_name == REPORT_MODE_DECISION_MEMO_PILOT_PLAN:
         generated_language, generated_mode = _generated_report_metadata(state)
-        if not getattr(state, "report", None):
+        if not getattr(original, "report", None):
             raise ExportProfileConflict(
                 "profile=decision_memo_pilot_plan requires a generated report"
             )
@@ -482,15 +490,18 @@ def export_project_profile_bytes(state: ProjectState, profile: str, format: str)
             )
         markdown = _prepend_report_freshness_warning(
             _decision_memo_pilot_plan_export_markdown(state),
-            state,
+            original,
             current_code_version=current_version,
         )
     elif profile_name == "client_dossier":
-        markdown = build_client_dossier_markdown(state, current_code_version=current_version, citations=citations)
+        markdown = _render_client_dossier(
+            state,
+            warning=_report_freshness_warning(original, current_code_version=current_version),
+            citations=citations,
+        )
     else:
         markdown = build_operator_dossier_markdown(state, current_code_version=current_version)
 
-    client_visible_profile = profile_name in {"report", "client_dossier", REPORT_MODE_DECISION_MEMO_PILOT_PLAN}
     if client_visible_profile:
         if profile_name == REPORT_MODE_DECISION_MEMO_PILOT_PLAN:
             markdown = _finalize_export_markdown(markdown, state, audience="client", citations=citations)
@@ -513,20 +524,25 @@ def build_client_dossier_markdown(
     current_code_version: str | None = None,
     citations: _CitationBlocks | None = None,
 ) -> str:
+    return _render_client_dossier(
+        _client_export_state(state),
+        warning=_report_freshness_warning(state, current_code_version=current_code_version),
+        citations=citations,
+    )
+
+
+def _render_client_dossier(
+    state: ProjectState, *, warning: str, citations: _CitationBlocks | None,
+) -> str:
     if _is_technology_readiness_state(state):
-        return _technology_readiness_client_dossier_markdown(
-            state,
-            citations=citations,
-            current_code_version=current_code_version,
-        )
+        return _technology_readiness_client_dossier_markdown(state, warning=warning, citations=citations)
 
     quality = assess_report_quality_context(state)
-    sections = _extract_report_sections(_client_report_body(state))
+    sections = _extract_report_sections(state.report or "")
     lines = [
         "# Client Dossier",
         _client_project_metadata_line(state),
     ]
-    warning = _report_freshness_warning(state, current_code_version=current_code_version)
     if warning:
         lines.append(warning)
     lines.extend(_evidence_maturity_badge_markdown(state, quality, client=True))
@@ -720,7 +736,7 @@ def _technology_readiness_report_markdown(
     state: ProjectState, *, citations: _CitationBlocks | None = None,
 ) -> str:
     if str(getattr(state, "report", "") or "").strip():
-        return _apply_technology_readiness_client_delivery_banner(_safe_report_markdown(state, citations=citations))
+        return _apply_technology_readiness_client_delivery_banner(_render_client_report(state, citations=citations))
 
     quality = assess_report_quality_context(state)
     lines = [
@@ -764,7 +780,7 @@ def _technology_readiness_report_markdown(
 def _technology_readiness_client_dossier_markdown(
     state: ProjectState,
     *,
-    current_code_version: str | None = None,
+    warning: str,
     citations: _CitationBlocks | None = None,
 ) -> str:
     quality = assess_report_quality_context(state)
@@ -772,7 +788,6 @@ def _technology_readiness_client_dossier_markdown(
         "# Technology Readiness Client Dossier",
         _client_project_metadata_line(state),
     ]
-    warning = _report_freshness_warning(state, current_code_version=current_code_version)
     if warning:
         lines.append(warning)
     lines.extend(_evidence_maturity_badge_markdown(state, quality, client=True))
@@ -1308,6 +1323,7 @@ def _safe_document_excerpt(summary: str) -> str:
 _QUALIFIED_PREFIX = re.compile(
     r"\b(?:no|not|never|without|unless|except|only|cannot|"
     r"forbid\w*|prohibit\w*|ni|nor|nunca|jamás|ning[uú]n\w*|nadie|sin|salvo|excepto|"
+    r"derogad\w*|revocad\w*|anulad\w*|obsolet\w*|revoked|withdrawn|superseded|"
     r"desautorizad\w*|invalid\w*|siguiente\w*|a continuación|se limita|following|applies to|"
     r"si|s[oó]lo|[uú]nicamente|proh[ií]b\w*|impid\w*|deneg\w*)\b",
     re.I,
@@ -1325,6 +1341,24 @@ _INDEPENDENT_REVIEW = re.compile(
 _PROHIBITION_PARAGRAPH = re.compile(r"(?:[\w-]+\. )?No [^\W\d_]+(?:ar|er|ir)\b[^.!?]*[.!]")
 
 
+def _independent_review_context(clause: str) -> bool:
+    """The entire preceding paragraph must be independent of the order."""
+    review = False
+    for sentence in re.split(r"(?<=[.!?])\s+", clause):
+        if _INDEPENDENT_REVIEW.fullmatch(sentence):
+            review = True
+        elif _QUALIFIED_PREFIX.search(sentence):
+            return False
+        elif not review and re.fullmatch(r"(?:\w+|[\w ]+ [A-Z][A-Z0-9-]*\d+)\.", sentence):
+            continue  # Short heading or indexed record label before the tasks.
+        elif not re.fullmatch(
+            r"(?:Validar|Verificar|Comprobar|Revisar) (?:el|la|los|las) "
+            r"(?:título|autor|atribución|referencias|datos|fuentes)\b[\w ]*\.", sentence,
+        ):
+            return False
+    return review
+
+
 def _passage_boundary(before: str, after: str, *, starts_paragraph: bool = False) -> bool:
     if not before or not after:
         return True  # document edge
@@ -1334,9 +1368,8 @@ def _passage_boundary(before: str, after: str, *, starts_paragraph: bool = False
     if _QUALIFIED_PREFIX.search(clause):
         if not starts_paragraph or not _PROHIBITION_PARAGRAPH.fullmatch(after):
             return False
-        for sentence in re.split(r"(?<=[.!?])\s+", clause):
-            if _QUALIFIED_PREFIX.search(sentence) and not _INDEPENDENT_REVIEW.fullmatch(sentence):
-                return False
+        if not _independent_review_context(clause):
+            return False
     if not before.endswith("."):
         return True
     # A hard chunk boundary or a blank line can follow an abbreviation.
@@ -1355,7 +1388,33 @@ def _passage_boundary(before: str, after: str, *, starts_paragraph: bool = False
     return len(word) > 3 and (word.islower() or (standalone and len(word) > 6))
 
 
-def _citation_excerpt(chunks: list[str], index: int, claim: str) -> str:
+def _has_specific_terms(text: str) -> bool:
+    words = re.findall(r"\w+", text)
+    return (
+        any(c.isdigit() for c in text)
+        or any(not word.islower() for word in words[1:])
+        or bool(words and words[0].isupper())
+    )
+
+
+def _instruction_anchor(claim: str, passage: str, *, table: bool) -> bool:
+    """A shared ending may identify a general instruction, never a named entity."""
+    heading, dot, rest = passage.partition(". ")
+    if dot and re.fullmatch(r"[\w-]+", heading):
+        topic = heading.partition("-")[0]
+        if not re.search(r"\b" + re.escape(topic) + r"\b", claim, re.I):
+            return False
+        passage = rest
+    elif table:
+        return False  # A shared ending alone cannot link a detached cell.
+    if not re.match(r"(?:No [^\W\d_]+(?:ar|er|ir)|Nadie|Do not|Check|Consult)\b", passage):
+        return False
+    # Navigation, dates and fractions in the source are not entity names.
+    instruction = re.sub(r"https?://\S+|\b\d+(?:/\d+)+\b", "", passage)
+    return not _has_specific_terms(claim) and not _has_specific_terms(instruction)
+
+
+def _citation_excerpt(chunks: list[str], index: int, claim: str, *, table: bool = False) -> str:
     """Keep a short chunk whole. In a long one, require a unique literal anchor.
 
     The marker only identifies the chunk. Never turn the model's words into
@@ -1369,6 +1428,11 @@ def _citation_excerpt(chunks: list[str], index: int, claim: str) -> str:
         return ""
     if (
         len(text) <= _MAX_DOCUMENT_EXCERPT_CHARS
+        # A short, generic table label can introduce a whole source. An
+        # assertion or identifier must be checked even in a short chunk.
+        and (not table or (
+            len(claim.split()) < 3 and not _has_specific_terms(claim) and not _has_specific_terms(text)
+        ))
         and _passage_boundary(previous, text)
         and _passage_boundary(text, following)
     ):
@@ -1376,9 +1440,9 @@ def _citation_excerpt(chunks: list[str], index: int, claim: str) -> str:
 
     # Even a short chunk may start mid-word but contain a later, complete
     # paragraph. Only quote it if it passes both boundary checks below.
-    # Subject-only overlap can point to an unrelated paragraph. Accept the
-    # literal claim, or its last three words at the end of a source sentence.
-    literal = " ".join(claim.casefold().split()).strip('«»“”"…*.!?')
+    # Identify candidates separately from deciding whether a quote is safe.
+    original = " ".join(claim.split()).strip('«»“”"…*.!?')
+    literal = original.casefold()
     ending = re.search(r"\b\w+ \w+ \w+$", literal)
     if not ending:
         return ""
@@ -1397,6 +1461,12 @@ def _citation_excerpt(chunks: list[str], index: int, claim: str) -> str:
             continue
         if match or len(passage) > _MAX_DOCUMENT_EXCERPT_CHARS:
             return ""
+        # A separate citation cell can be paired with the wrong subject.
+        # For assertions, require the whole claim instead of a shared ending.
+        literal_match = folded.strip('«»“”"…*.!?') == literal if table else bool(exact.search(folded))
+        if not literal_match:
+            if not suffix.search(folded) or not _instruction_anchor(original, passage, table=table):
+                return ""
         # Only the left edge of an explicit paragraph can disambiguate
         # descriptive negation. A chunk boundary may split a sentence.
         if not _passage_boundary(passages[i - 1], passage, starts_paragraph=i > 1):
@@ -1547,6 +1617,7 @@ def _render_document_citations(
                 if claim or match.start() not in table_claims:
                     excerpt = _citation_excerpt(
                         quotable[item.source_id], item.structured_payload["chunk_index"] - 1, claim,
+                        table=match.start() in table_claims,
                     )
         else:
             # Table summaries are generated descriptions, not quotations.
@@ -3804,7 +3875,13 @@ def _profile_filename(state: ProjectState, profile: str, fmt: str) -> str:
 def _safe_report_markdown(
     state: ProjectState, *, citations: _CitationBlocks | None = None,
 ) -> str:
-    markdown = _redact_unsafe_string(_client_report_body(state) or "No report available.")
+    return _render_client_report(_client_export_state(state), citations=citations)
+
+
+def _render_client_report(
+    state: ProjectState, *, citations: _CitationBlocks | None = None,
+) -> str:
+    markdown = state.report or "No report available."
     quality = assess_report_quality_context(state)
     if quality.sparse_evidence:
         markdown = _simplify_sparse_report_markdown(markdown, quality)
@@ -3836,7 +3913,7 @@ def _generated_report_metadata(state: ProjectState) -> tuple[str, str]:
 
 
 def _decision_memo_pilot_plan_export_markdown(state: ProjectState) -> str:
-    markdown = _redact_unsafe_string(_client_report_body(state) or "No report available.")
+    markdown = state.report or "No report available."
     markdown = _ensure_decision_memo_appendix_spacing(markdown)
     return normalize_export_text(markdown, audience="client")
 
@@ -4246,13 +4323,33 @@ _PRIVATE_REPORT_HEADING = re.compile(
 )
 
 
+def _is_private_report_heading(title: str) -> bool:
+    # A sector or ownership description is a topic, not an access label.
+    # Remove only the noun phrase so a separate restriction still applies.
+    title = re.sub(r"[_*`]+", " ", title)
+    title = re.sub(
+        r"\b(?:private[- ](?:sector|industry|enterprises?|companies)|"
+        r"sector(?:es)?\s+privados?|(?:empresas?|industrias?|iniciativa)\s+privadas?)\b",
+        "", title, flags=re.I,
+    )
+    return bool(_PRIVATE_REPORT_HEADING.search(title))
+
+
+def _client_export_state(state: ProjectState) -> ProjectState:
+    """Project only the report. Do not change stored metadata or operator views."""
+    if not state.report:
+        return state
+    return state.model_copy(update={"report": _redact_unsafe_string(_client_report_body(state))})
+
+
 def _client_report_body(state: ProjectState) -> str:
     """Filter the original report before headings or citation IDs can be lost."""
     visible: list[str] = []
     private_level = 0
+    private_quote_depth = 0
     fence = ""
     for raw in (state.report or "").splitlines():
-        line = raw.strip()
+        line = _normalize_markdown_line(raw)
         if fence:
             if line.startswith(fence) and not line.strip(fence[0]):
                 fence = ""
@@ -4265,14 +4362,15 @@ def _client_report_body(state: ProjectState) -> str:
         heading = re.match(r"^(#{1,6})\s+(.+)", line)
         if heading:
             level = len(heading[1])
-            if private_level and level > private_level:
-                continue
-            title = re.sub(r"[_*]+", " ", heading[2])
-            private_level = level if _PRIVATE_REPORT_HEADING.search(title) else 0
+            depth = _QUOTE_PREFIX.match(raw.strip()).group().count(">")
+            if private_level and (level > private_level or depth > private_quote_depth):
+                continue  # A nested quotation cannot reopen a hidden parent.
+            private_level = level if _is_private_report_heading(heading[2]) else 0
+            private_quote_depth = depth
             if private_level:
                 visible.append("")
         if not private_level:
-            visible.append(raw)
+            visible.append(line if heading else raw)
 
     report = "\n".join(visible)
     if "[Evidence:" not in report:
@@ -4308,16 +4406,48 @@ def _withhold_revoked_claims(
     notice = "[Referencia sin resolver]" if _spanish_report(state) else "[Unresolved reference]"
     # A marker can span lines. Collapse it before identifying paragraph boundaries.
     report = marker.sub(lambda m: " ".join(m[0].split()) if m["evidence_id"] in revoked else m[0], report)
-    parts = re.split(r"(?m)(^[ \t]*(?:#{1,6}[ \t]+.*|\|.*)?$)", report)
-    for i, part in enumerate(parts):
-        if not any(m["evidence_id"] in revoked for m in marker.finditer(part)):
-            continue
-        if part.lstrip().startswith("|"):
-            cells = _split_markdown_table_row(marker.sub("", part))
-            parts[i] = _format_markdown_table_row([notice] + [""] * (len(cells) - 1))
+    lines = report.splitlines()
+    output: list[str] = []
+    paragraph: list[str] = []
+
+    def denied(text: str) -> bool:
+        return any(m["evidence_id"] in revoked for m in marker.finditer(text))
+
+    def flush() -> None:
+        if denied("\n".join(paragraph)):
+            prefix = _LIST_ITEM.match(_normalize_markdown_line(paragraph[0]))
+            output.append((prefix.group() if prefix else "") + notice)
         else:
-            parts[i] = "\n" + notice + "\n"
-    return "".join(parts).strip()
+            output.extend(paragraph)
+        paragraph.clear()
+
+    # Keep wrapped lines with their claim. A marker's own pipe must not
+    # create a table or split a paragraph into two independently visible parts.
+    structure = [marker.sub("x", _normalize_markdown_line(line)) for line in lines]
+    table_end = 0
+    for i, raw in enumerate(lines):
+        line = structure[i]
+        if i >= table_end and "|" in line:
+            table = _consume_table(structure, i)
+            if table:
+                table_end = table[1]
+        if i < table_end or line.startswith("|"):
+            flush()
+            if denied(raw):
+                cells = _split_table_row(line)
+                safe = [notice] + [""] * (len(cells) - 1)
+                output.append(_format_markdown_table_row(safe) if line.startswith("|") else " | ".join(safe))
+            else:
+                output.append(raw)
+        elif not line or re.match(r"^#{1,6}\s+", line):
+            flush()
+            output.append(notice if denied(raw) else raw)
+        else:
+            if _LIST_ITEM.match(line):
+                flush()
+            paragraph.append(raw)
+    flush()
+    return "\n".join(output).strip()
 
 
 def _spanish_report(state: ProjectState) -> bool:
@@ -4999,13 +5129,13 @@ def _consume_table(lines: list[str], start: int) -> tuple[list[list[str]], int] 
     return _normalize_render_table_rows(rows), idx
 
 
+_QUOTE_PREFIX = re.compile(r"(?:>[ \t]*)*")
+_LIST_ITEM = re.compile(r"(?:[-*+•]|\d+[.)])\s+")
+
+
 def _normalize_markdown_line(line: str) -> str:
     value = str(line or "").strip()
-    if value == ">":
-        return ""
-    if value.startswith(">"):
-        return value[1:].lstrip()
-    return value
+    return value[_QUOTE_PREFIX.match(value).end():]
 
 
 def _is_markdown_divider(line: str) -> bool:
