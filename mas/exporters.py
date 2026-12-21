@@ -4329,6 +4329,12 @@ _OPERATOR_LABEL = re.compile(
     r"|(?:^|\bpara (?:el |la |los |las )?)operador(?:a|es|as)?$",
     re.I,
 )
+_OPERATOR_ROLE = re.compile(r"\b(?:operators?|operador(?:a|es|as)?)\b", re.I)
+_EXCLUSIVE_AUDIENCE = re.compile(
+    r"\b(?:only|exclusively|s[oó]lo|solamente|[uú]nicamente|exclusivamente|exclusiv[oa]s?)"
+    r"(?:$| (?:for|para)\b)",
+    re.I,
+)
 _OPERATOR_AUDIENCE = re.compile(
     r"\b(?:"
     r"operators?(?: s)? (?:only|use only|facing|notes?|controls?|addendum|dossier|runbook|diagnostics?|guide)"
@@ -4345,12 +4351,14 @@ def _is_private_report_heading(title: str) -> bool:
     title = re.sub(r"[_*`]+", " ", title)
     # Match audience labels before stripping topics such as "private-sector
     # operators". Markdown emphasis and punctuation may separate their words.
-    parts = re.split(r"[\[\]():|;/–—]| - ", title)
-    labels = [re.sub(r"\W+", " ", part).strip() for part in parts]
-    if any(_OPERATOR_LABEL.search(label) for label in labels):
-        return True
-    if _OPERATOR_AUDIENCE.search(" ".join(filter(None, labels))):
-        return True
+    for part in re.split(r"[\[\]():|;/–—]| - ", title):
+        label = re.sub(r"\W+", " ", part).strip()
+        if _OPERATOR_LABEL.search(label) or _OPERATOR_AUDIENCE.search(label):
+            return True
+        # Exclusivity can introduce an audience or close a whole purpose
+        # phrase ("for operator review only"). Never pair it across labels.
+        if _OPERATOR_ROLE.search(label) and _EXCLUSIVE_AUDIENCE.search(label):
+            return True
 
     # A sector or ownership description is a topic, not an access label.
     # Remove only the noun phrase so a separate restriction still applies.

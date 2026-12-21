@@ -168,6 +168,55 @@ class TestDocumentCitationExports(unittest.TestCase):
 
                 self._check_delivery(state, check)
 
+    def test_exclusive_operator_sections_are_hidden_in_all_client_exports(self):
+        for language, evidence, restricted, control, public in (
+            ("es-MX", "Evidencia utilizada", "Para el operador solamente",
+             "Para el operador únicamente", "Acciones públicas"),
+            ("en", "Evidence Used", "For operator review only",
+             "For operator use only", "Public actions"),
+        ):
+            with self.subTest(language=language):
+                state = self._delivery_state("exclusive", language)
+                state.report = (
+                    f"## {evidence}\nVISIBLEALFA.\n\n"
+                    f"### {restricted}\nCLAVECEDRO.\n#### {public}\nCLAVEHIJA.\n\n"
+                    f"### {control}\nCLAVEOLMO.\n\n"
+                    f"### {public}\nVISIBLEBETA.\n"
+                )
+
+                def check(profile, text):
+                    self.assertIn("VISIBLEALFA", text)
+                    self.assertIn("VISIBLEBETA", text)
+                    for hidden in (restricted, control, "CLAVECEDRO", "CLAVEHIJA", "CLAVEOLMO"):
+                        self.assertNotIn(hidden, text)
+
+                self._check_delivery(state, check)
+
+    def test_exclusive_audience_is_scoped_to_the_heading_label(self):
+        from exporters import _is_private_report_heading
+
+        for heading in (
+            "Draft (for **operator** review and approval ONLY)",
+            "Operator sign-off only — draft",
+            "Evidence: exclusively for review by the operators",
+            "Anexo [para revisión de la operadora solamente]",
+            "SOLAMENTE para validación por operadores",
+            "Hechos proporcionados por el operador — para la operadora solamente",
+        ):
+            with self.subTest(heading=heading):
+                self.assertTrue(_is_private_report_heading(heading))
+
+        for heading in (
+            "Operator-supplied facts — estimates only",
+            "Network operator — only public data",
+            "Estrategia de la operadora — únicamente datos públicos",
+            "Hechos proporcionados por el operador (solo cifras públicas)",
+            "Demand for operator services using only public data",
+            "Operadores que trabajan solamente en verano",
+        ):
+            with self.subTest(heading=heading):
+                self.assertFalse(_is_private_report_heading(heading))
+
     def test_operator_access_labels_stay_private_in_mixed_headings(self):
         from exporters import _is_private_report_heading
 
