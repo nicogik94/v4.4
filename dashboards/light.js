@@ -21,7 +21,7 @@ let id = '', page = 1, busy = false, dirty = false, active = false, complete = f
 let configured = false, files = [], recent = [], saved = {}, info = null, runningSince = 0;
 let pollTimer, clockTimer;
 const path = suffix => '/projects/' + encodeURIComponent(id) + suffix;
-const money = amount => 'USD ' + Number(amount).toFixed(2);
+const money = amount => 'USD\u00a0' + Number(amount).toFixed(2);
 const node = (tag, value, className = '') => {
   const element = document.createElement(tag);
   element.textContent = value;
@@ -50,7 +50,9 @@ async function request(url, options = {}) {
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
     const detail = typeof result.detail === 'string' ? result.detail : '';
-    if (url.endsWith('/files')) throw new Error(uploadError(detail));
+    if (url.endsWith('/files') && response.status === 400) {
+      throw new Error(uploadError(detail, result.detail?.read_issues));
+    }
     if (response.status === 403) throw new Error('Abre V4 desde el acceso directo y vuelve a intentarlo.');
     if (/^(La decisión|El |Este uso|V4 |Comprueba|Revisa|Confirma|Guarda|No queda|No se |Pega|Elige|Abre |Hay |Espera|Termina|Escribe)/.test(detail)) {
       throw new Error(detail);
@@ -176,6 +178,7 @@ function formData() {
 }
 
 function loadForm(state = {}) {
+  forgetFolder();
   $('name').value = state.project_name || '';
   $('brief').value = state.brief || '';
   $('data').value = state.data || '';
@@ -321,17 +324,75 @@ async function saveAnswers() {
   dirty = false;
 }
 
-function uploadError(detail) {
-  if (/byte|size|exceed/i.test(detail)) return 'El archivo es demasiado grande. Divídelo en archivos de hasta 5 MB.';
+function pageRanges(pages) {
+  const ranges = [];
+  for (const n of pages) {
+    const previous = ranges.at(-1);
+    if (previous && n === previous[1] + 1) previous[1] = n;
+    else ranges.push([n, n]);
+  }
+  return ranges.map(([a, b]) => a === b ? String(a) : a + '–' + b).join(', ');
+}
+
+function readingNotes(issues = {}) {
+  const remarks = [];
+  if (issues.missing_pages?.length) {
+    remarks.push('Páginas sin texto legible (' + pageRanges(issues.missing_pages) +
+      '). Quita las páginas en blanco o usa reconocimiento de texto (OCR) y vuelve a adjuntar el PDF.');
+  }
+  if (issues.image_pages?.length) {
+    remarks.push('Solo se lee el texto. Hay imágenes en las páginas ' + pageRanges(issues.image_pages) +
+      '. Si contienen datos, añade una transcripción.');
+  }
+  if (issues.unchecked_images?.length) {
+    remarks.push('Revisa las imágenes de las páginas ' + pageRanges(issues.unchecked_images) + '.');
+  }
+  if (issues.outside_body?.length) {
+    const labels = {
+      images: 'imágenes u objetos', text_boxes: 'cuadros de texto', notes: 'notas o comentarios',
+      changes: 'cambios pendientes', controls: 'campos especiales', margins: 'encabezados o pies de página',
+    };
+    remarks.push('Quedaron fuera ' + issues.outside_body.map(key => labels[key]).join(', ') +
+      '. Si importan, pasa su contenido al cuerpo del documento y vuelve a adjuntarlo.');
+  }
+  if (issues.other_sheets?.length) remarks.push('Hojas sin leer · ' + issues.other_sheets.join(', ') + '.');
+  return remarks.join(' ');
+}
+
+function uploadError(detail, issues) {
+  const notes = readingNotes(issues);
+  if (notes) return notes;
+  if (/max_document_chunks|text characters|document_chars/i.test(detail)) {
+    return 'El texto supera los 160,000 caracteres o 160 bloques. Divide la revisión en varias decisiones. No se adjuntó una copia recortada.';
+  }
+  if (/byte upload limit/i.test(detail)) return 'El archivo supera 5 MB. Reduce su tamaño o divídelo en archivos de hasta 5 MB.';
+  if (/unsupported (file|media)/i.test(detail)) return 'Usa un archivo PDF, DOCX, TXT, MD, CSV o XLSX.';
+  if (/UTF-8/i.test(detail)) return 'Guarda el texto con codificación UTF-8 y vuelve a adjuntarlo.';
+  if (/rows|csv|sheet|xlsx/i.test(detail)) return 'Revisa que la primera hoja visible tenga encabezados y filas con datos. También puedes guardar la tabla como TXT.';
+  if (/storage/i.test(detail)) return 'Comprueba el espacio disponible en el equipo y vuelve a adjuntar el archivo.';
   return 'No se pudo leer el archivo. Revisa que tenga texto seleccionable y que no esté protegido por contraseña.';
+}
+
+function fileDetails(file) {
+  const summary = file.parse_summary;
+  let description = 'Texto guardado';
+  let note = readingNotes(summary.read_issues);
+  if (summary.page_count) description = summary.page_count + (summary.page_count === 1 ? ' página' : ' páginas');
+  if (['csv', 'xlsx'].includes(summary.parser_kind)) {
+    description = (summary.sheet_name ? 'Hoja «' + summary.sheet_name + '» · ' : '') + summary.row_count + ' filas leídas';
+    note += ' Solo se usan muestras de hasta 200 filas con un máximo de 5 filas por bloque y 4 datos por fila. Se omiten las hojas ocultas. Para incluir todos los valores, adjunta la tabla como TXT.';
+  }
+  return [description, note.trim()];
 }
 
 function renderFiles() {
   $('files').replaceChildren();
   for (const item of files) {
     const li = node('li', '');
+    const [description, note] = fileDetails(item);
     const name = node('div', item.filename);
-    name.append(node('small', 'Guardado en este equipo'));
+    name.append(node('small', description));
+    if (note) name.append(node('small', note, 'caution'));
     const remove = node('button', 'Quitar', 'text');
     remove.setAttribute('aria-label', 'Quitar ' + item.filename);
     remove.onclick = () => perform(async () => {
@@ -347,21 +408,172 @@ function renderFiles() {
   show(2, false);
 }
 
-async function upload(file) {
-  const form = new FormData();
-  form.append('file', file);
-  const result = await request(path('/files'), { method: 'POST', body: form });
-  files.push(result.manifest);
-  complete = false;
+async function attach(selected) {
+  if (!selected.length) return;
+  const errors = [];
+  for (const file of selected) {
+    try {
+      if (file.size > 5_000_000) throw new Error(uploadError('byte upload limit'));
+      showMessage($('upload-status'), 'Leyendo «' + file.name + '»…', 'ok');
+      const form = new FormData();
+      // Never include the selected directory or a relative path in a request.
+      form.append('file', file, file.name);
+      const result = await request(path('/files'), { method: 'POST', body: form });
+      files.push(result.manifest);
+      complete = false;
+    } catch (error) {
+      errors.push('No se adjuntó «' + file.name + '». ' + error.message);
+    }
+  }
   renderFiles();
+  showMessage($('upload-status'), errors.join('\n'));
+  const warning = $('files').querySelector('.caution');
+  if (warning) warning.scrollIntoView({ block: 'nearest' });
+  else $('files').scrollTop = $('files').scrollHeight;
 }
 
 $('pick').onclick = () => $('picker').click();
-$('picker').onchange = () => perform(async () => {
-  const file = $('picker').files[0];
+$('picker').onchange = () => {
+  const selected = [...$('picker').files];
   $('picker').value = '';
-  if (file) await upload(file);
+  perform(() => attach(selected));
+};
+
+function overDocuments() {
+  return page === 2 && !busy && !document.querySelector('dialog[open]');
+}
+
+window.addEventListener('dragover', event => {
+  if (!event.dataTransfer.types.includes('Files')) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = overDocuments() ? 'copy' : 'none';
+  $('upload-box').classList.toggle('drag', overDocuments());
 });
+window.addEventListener('dragleave', event => {
+  if (!event.relatedTarget) $('upload-box').classList.remove('drag');
+});
+window.addEventListener('drop', event => {
+  $('upload-box').classList.remove('drag');
+  if (!event.dataTransfer.types.includes('Files')) return;
+  event.preventDefault();
+  if (overDocuments()) perform(() => attach([...event.dataTransfer.files]));
+});
+document.addEventListener('paste', event => {
+  if (!overDocuments() || event.target.closest('input,textarea,[contenteditable]')) return;
+  const selected = [...(event.clipboardData?.files || [])];
+  if (!selected.length) return;
+  event.preventDefault();
+  perform(() => attach(selected));
+});
+
+// Keep names and handles in this tab, only for the current decision. Read a
+// file's contents only after the operator chooses that individual result.
+let entries = [], folderGeneration = 0, folderName = '', scanning = false, skipped = 0;
+const supported = /\.(?:pdf|docx|txt|md|csv|xlsx)$/i;
+const fold = text => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+
+function forgetFolder() {
+  folderGeneration++;
+  entries = [];
+  folderName = '';
+  scanning = false;
+  skipped = 0;
+  $('folder-input').value = $('filename').value = '';
+  $('matches').replaceChildren();
+  $('search-status').textContent = '';
+}
+
+function filterNames() {
+  const query = fold($('filename').value.trim());
+  const matches = $('matches');
+  matches.replaceChildren();
+  const status = $('search-status');
+  if (!folderName) {
+    status.textContent = 'Elige una carpeta para buscar en ella y en sus subcarpetas.';
+    return;
+  }
+  let count = 0;
+  for (const entry of entries) {
+    if (!fold(entry.name).includes(query)) continue;
+    if (++count > 40) continue;
+    const li = node('li', '');
+    const add = node('button', entry.name);
+    add.append(node('small', entry.parent));
+    add.onclick = () => perform(async () => {
+      let file;
+      try { file = entry.handle ? await entry.handle.getFile() : entry.file; }
+      catch {
+        status.textContent = 'No se pudo abrir ese archivo. Vuelve a elegir la carpeta.';
+        return;
+      }
+      $('finder').close();
+      await attach([file]);
+    });
+    li.append(add);
+    matches.append(li);
+  }
+  status.textContent = folderName + ' · ' + (scanning ? 'Buscando… ' : '') +
+    (count ? (count > 40 ? 'Primeros 40 de ' + count + '. Escribe más letras.' :
+      count + (count === 1 ? ' coincidencia' : ' coincidencias')) : 'Sin coincidencias') +
+    (skipped ? ' · Algunas carpetas no se pudieron leer.' : '');
+}
+
+async function collectNames(directory, parent, generation) {
+  try {
+    for await (const handle of directory.values()) {
+      if (generation !== folderGeneration) return;
+      if (handle.kind === 'directory') {
+        await collectNames(handle, parent + '/' + handle.name, generation);
+      } else if (supported.test(handle.name)) {
+        entries.push({ name: handle.name, parent, handle });
+        if (entries.length % 250 === 0) filterNames();
+      }
+    }
+  } catch {
+    if (generation === folderGeneration) skipped++;
+  }
+}
+
+$('find').onclick = () => {
+  filterNames();
+  $('finder').showModal();
+  $('filename').focus();
+};
+$('filename').oninput = filterNames;
+$('choose-folder').onclick = async () => {
+  if (!window.showDirectoryPicker) return $('folder-input').click();
+  let folder;
+  try { folder = await window.showDirectoryPicker({ mode: 'read' }); }
+  catch (error) {
+    if (error.name !== 'AbortError') $('search-status').textContent = 'No se pudo leer la carpeta. Usa «Elegir archivos» para seleccionarlos directamente.';
+    return;
+  }
+  const generation = ++folderGeneration;
+  folderName = folder.name;
+  entries = [];
+  skipped = 0;
+  scanning = true;
+  filterNames();
+  await collectNames(folder, folder.name, generation);
+  if (generation !== folderGeneration) return;
+  scanning = false;
+  filterNames();
+};
+$('folder-input').onchange = () => {
+  const files = [...$('folder-input').files];
+  if (!files.length) return;
+  folderGeneration++;
+  folderName = files[0].webkitRelativePath.split('/')[0];
+  entries = [];
+  skipped = 0;
+  scanning = false;
+  for (const file of files) {
+    if (!supported.test(file.name)) continue;
+    entries.push({ name: file.name, parent: file.webkitRelativePath.slice(0, -file.name.length - 1), file });
+  }
+  $('folder-input').value = '';
+  filterNames();
+};
 
 function showPreview(data) {
   info = data;
@@ -378,6 +590,10 @@ function showPreview(data) {
   for (const answer of data.answers) {
     const field = nodes('#follow textarea').find(f => f.dataset.question === answer.question);
     add(field?.labels[0]?.textContent || 'Respuesta adicional', answer.text);
+  }
+  for (const file of files) {
+    const [description, note] = fileDetails(file);
+    if (note) add(file.filename, description + '. ' + note);
   }
   for (const source of data.sources) add(source.name || 'Documento', source.parts.join('\n\n'));
   add('Además', 'V4 combina el contenido pertinente con instrucciones de análisis, referencias internas y las conclusiones de los pasos anteriores. Se envía texto, no los archivos originales.');

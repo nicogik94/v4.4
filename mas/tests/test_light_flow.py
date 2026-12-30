@@ -257,3 +257,111 @@ def test_newer_review_document_answer_and_credential_each_revoke_the_receipt(pro
     monkeypatch.setattr(llm_client, "reset_provider_clients", Mock())
     assert client.post("/light/key", headers={"content-type": "text/plain"}, content="invented-new-value").is_success
     denied(token)
+
+
+def make_pdf(pages):
+    from io import BytesIO
+    from PIL import Image
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen.canvas import Canvas
+
+    stream = BytesIO()
+    writer = Canvas(stream)
+    for text in pages:
+        if text is None:
+            writer.drawImage(ImageReader(Image.new("RGB", (20, 20), "blue")), 40, 50, 120, 120)
+        else:
+            writer.drawString(40, 200, text)
+        writer.showPage()
+    writer.save()
+    return stream.getvalue()
+
+
+def test_unreadable_pages_are_numbered_and_block_partial_dispatch(project):
+    client, path, sdk = project
+    scanned = make_pdf([None, None])
+    response = client.post(path + "/files", files={"file": ("scan.pdf", scanned, "application/pdf")})
+    assert response.status_code == 400
+    assert response.json()["detail"]["read_issues"]["missing_pages"] == [1, 2]
+    assert not client.get(path + "/files").json()["files"]
+    mixed = make_pdf(["First", None, "Third", "", "Last"])
+    response = client.post(path + "/files", files={"file": ("mixed.pdf", mixed, "application/pdf")})
+    assert response.is_success, response.text
+    file = client.get(path + "/files").json()["files"][0]
+    assert file["parse_summary"]["read_issues"]["missing_pages"] == [2, 4]
+    blocked = review(client, path)
+    assert "mixed.pdf" in blocked["blocked"] and "Documentos" in blocked["blocked"]
+    assert client.post(path + "/run", headers={"X-V4-Review": blocked["review"]}).status_code == 409
+    assert not sdk.calls
+    assert client.delete(path + "/files/" + file["file_id"]).is_success
+    assert not review(client, path)["blocked"]
+    assert client.get(path + "/state").json()["brief"] == BRIEF
+
+
+def test_preserve_the_text_and_disclose_other_word_parts(project):
+    from io import BytesIO
+    from docx import Document
+
+    client, path, sdk = project
+    buffer = BytesIO()
+    document = Document()
+    document.sections[0].header.paragraphs[0].text = "Header outside body"
+    document.add_paragraph("Paper memo")
+    document.add_table(rows=1, cols=1).cell(0, 0).text = "Last cell"
+    document.save(buffer)
+    resp = client.post(path + "/files", files={"file": ("notes.docx", buffer.getvalue())})
+    assert resp.is_success, resp.text
+    assert resp.json()["parse_summary"]["read_issues"]["outside_body"] == ["margins"]
+    preview = review(client, path)
+    assert "Last cell" in str(preview["sources"]) and "Header outside body" not in str(preview["sources"])
+    assert not sdk.calls
+
+
+def test_sheet_selection_is_explicit(project):
+    from io import BytesIO
+    from openpyxl import Workbook
+
+    client, path, sdk = project
+    stream = BytesIO()
+    book = Workbook()
+    book.active.title = "Paper"
+    book.active.append(["Shade", "Units"])
+    book.active.append(["Blue", 15])
+    book.create_sheet("Cover").append(["Printer"])
+    book.save(stream)
+    response = client.post(path + "/files", files={"file": ("data.xlsx", stream.getvalue())})
+    assert response.is_success, response.text
+    summary = response.json()["parse_summary"]
+    assert summary["sheet_name"] == "Paper" and summary["read_issues"]["other_sheets"] == ["Cover"]
+    assert summary["row_count"] == 1 and not sdk.calls
+
+
+@pytest.mark.parametrize("content", [b"x" * 5_000_001, b"a" * 160_001, b"broken \xff"],
+                         ids=["byte-limit", "text-limit", "encoding"])
+def test_rejected_input_leaves_the_saved_copy_untouched(project, content):
+    client, path, sdk = project
+    existing = {"file": ("paper.txt", SOURCE.encode(), "text/plain")}
+    assert client.post(path + "/files", files=existing).is_success
+    before = client.get(path + "/files").json()
+    rejected = client.post(path + "/files", files={"file": ("too-big.txt", content, "text/plain")})
+    assert rejected.status_code == 400
+    assert client.get(path + "/files").json() == before
+    assert SOURCE in str(review(client, path)["sources"]) and not sdk.calls
+
+
+def test_exact_complete_document_limit_and_combined_overflow(project):
+    client, path, sdk = project
+    for name, marker in (("first.txt", b"AAA"), ("last.txt", b"ZZZ")):
+        upload = {"file": (name, b"x" * 79_997 + marker, "text/plain")}
+        result = client.post(path + "/files", files=upload)
+        assert result.is_success
+    preview = review(client, path)
+    assert not preview["blocked"]
+    assert "AAA" in str(preview["sources"]) and "ZZZ" in str(preview["sources"])
+    extra = {"file": ("over.txt", b"1", "text/plain")}
+    assert client.post(path + "/files", files=extra).is_success
+    blocked = review(client, path)
+    assert "160,000" in blocked["blocked"] and "varias decisiones" in blocked["blocked"]
+    assert client.post(path + "/run", headers={"X-V4-Review": blocked["review"]}).status_code == 409
+    assert len(client.get(path + "/files").json()["files"]) == 3
+    assert not sdk.calls

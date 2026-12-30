@@ -56,10 +56,15 @@ class ParsedUpload:
     row_count: int = 0
     sheet_count: int = 0
     sheet_name: str = ""
+    read_issues: dict[str, list[int | str]] = field(default_factory=dict)
 
 
 class UploadParseError(ValueError):
     """Raised when an uploaded file cannot be safely parsed."""
+
+    def __init__(self, message, *, issues=None):
+        self.read_issues = issues or {}
+        super().__init__(message)
 
 
 def validate_upload_type(filename: str, media_type: str) -> tuple[str, str]:
@@ -83,6 +88,7 @@ def parse_upload_bytes(
     content: bytes,
     *,
     sheet_name: str = "",
+    check_coverage: bool = False,
 ) -> ParsedUpload:
     extension, normalized_media_type = validate_upload_type(filename, media_type)
     if len(content) > UPLOAD_LAYER.max_file_bytes:
@@ -90,19 +96,30 @@ def parse_upload_bytes(
             f"File exceeds the {UPLOAD_LAYER.max_file_bytes:,}-byte upload limit."
         )
     if extension == ".pdf":
-        return _parse_pdf(filename, normalized_media_type, content)
+        return _parse_pdf(filename, normalized_media_type, content, check_coverage=check_coverage)
     if extension == ".docx":
-        return _parse_docx(filename, normalized_media_type, content)
+        return _parse_docx(filename, normalized_media_type, content, check_coverage=check_coverage)
+    if check_coverage and extension in {".csv", ".txt", ".md"}:
+        try:
+            decoded = content.decode("utf-8-sig")
+            if "\x00" in decoded:
+                raise UploadParseError("Expected UTF-8 text without null bytes.")
+        except UnicodeDecodeError as exc:
+            raise UploadParseError("Expected UTF-8 text.") from exc
     if extension in {".txt", ".md"}:
         return _parse_text(filename, normalized_media_type, content, parser_kind=extension.lstrip("."))
     if extension == ".csv":
         return _parse_csv(filename, normalized_media_type, content)
     if extension == ".xlsx":
-        return _parse_xlsx(filename, normalized_media_type, content, sheet_name=sheet_name)
+        return _parse_xlsx(
+            filename, normalized_media_type, content, sheet_name=sheet_name, check_coverage=check_coverage,
+        )
     raise UploadParseError(f"Unsupported extension: {extension}")
 
 
-def _parse_pdf(filename: str, media_type: str, content: bytes) -> ParsedUpload:
+def _parse_pdf(
+    filename: str, media_type: str, content: bytes, *, check_coverage: bool = False,
+) -> ParsedUpload:
     try:
         from pypdf import PdfReader
     except Exception as exc:  # pragma: no cover - import availability validated in container
@@ -111,13 +128,31 @@ def _parse_pdf(filename: str, media_type: str, content: bytes) -> ParsedUpload:
     try:
         reader = PdfReader(io.BytesIO(content))
         page_texts: list[str] = []
-        for page in reader.pages:
-            text = (page.extract_text() or "").strip()
+        issues: dict[str, list[int | str]] = {}
+        for index, page in enumerate(reader.pages, 1):
+            try:
+                text = (page.extract_text() or "").strip()
+            except Exception:
+                if not check_coverage:
+                    raise
+                text = ""
+            if check_coverage:
+                if not text:
+                    issues.setdefault("missing_pages", []).append(index)
+                else:
+                    try:
+                        # Inspect image references without decoding image pixels.
+                        if page.images.keys():
+                            issues.setdefault("image_pages", []).append(index)
+                    except Exception:
+                        issues.setdefault("unchecked_images", []).append(index)
             if text:
                 page_texts.append(text)
     except Exception as exc:
         raise UploadParseError(f"Malformed or unreadable PDF: {exc}") from exc
 
+    if not page_texts and issues:
+        raise UploadParseError("No readable PDF pages.", issues=issues)
     combined = "\n\n".join(page_texts).strip()
     chunks = _chunk_document_text(filename, combined)
     return ParsedUpload(
@@ -126,10 +161,13 @@ def _parse_pdf(filename: str, media_type: str, content: bytes) -> ParsedUpload:
         file_kind="document",
         chunks=chunks,
         page_count=len(reader.pages),
+        read_issues=issues,
     )
 
 
-def _parse_docx(filename: str, media_type: str, content: bytes) -> ParsedUpload:
+def _parse_docx(
+    filename: str, media_type: str, content: bytes, *, check_coverage: bool = False,
+) -> ParsedUpload:
     try:
         from docx import Document
     except Exception as exc:  # pragma: no cover - dependency exists in runtime image
@@ -141,8 +179,31 @@ def _parse_docx(filename: str, media_type: str, content: bytes) -> ParsedUpload:
     except Exception as exc:
         raise UploadParseError(f"Malformed or unreadable DOCX: {exc}") from exc
 
+    issues = {}
+    if check_coverage:
+        from docx.oxml.ns import qn
+
+        tags = {element.tag for element in document.element.body.iter()}
+        parts = {str(part.partname).split("/")[-1] for part in document.part.package.parts}
+        omitted = []
+        for label, names in (
+            ("images", ("drawing", "pict", "object")),
+            ("text_boxes", ("txbxContent",)),
+            ("notes", ("footnoteReference", "endnoteReference", "commentReference")),
+            ("changes", ("ins", "del", "moveTo", "moveFrom")),
+            ("controls", ("sdt", "altChunk")),
+        ):
+            if any(qn("w:" + name) in tags for name in names):
+                omitted.append(label)
+        if any(name.startswith(("header", "footer")) for name in parts):
+            omitted.append("margins")
+        if omitted:
+            issues["outside_body"] = omitted
+        if not combined or not combined.replace("[Table]", "").replace("[/Table]", "").strip(" |\n"):
+            raise UploadParseError("No readable Word text.", issues=issues)
     chunks = _chunk_document_text(filename, combined)
     return ParsedUpload(
+        read_issues=issues,
         parser_kind="docx",
         media_type=media_type,
         file_kind="document",
@@ -209,7 +270,9 @@ def _parse_csv(filename: str, media_type: str, content: bytes) -> ParsedUpload:
     )
 
 
-def _parse_xlsx(filename: str, media_type: str, content: bytes, *, sheet_name: str = "") -> ParsedUpload:
+def _parse_xlsx(
+    filename: str, media_type: str, content: bytes, *, sheet_name: str = "", check_coverage: bool = False,
+) -> ParsedUpload:
     try:
         from openpyxl import load_workbook
     except Exception as exc:  # pragma: no cover - import availability validated in container
@@ -235,15 +298,16 @@ def _parse_xlsx(filename: str, media_type: str, content: bytes, *, sheet_name: s
     else:
         target_sheet = visible_sheets[0]
 
-    rows = list(target_sheet.iter_rows(values_only=True))
-    if not rows:
+    rows = iter(target_sheet.iter_rows(values_only=True))
+    header_row = next(rows, None)
+    if header_row is None:
         raise UploadParseError("XLSX sheet is empty.")
-    headers = [_clean_header(cell, index) for index, cell in enumerate(rows[0])]
+    headers = [_clean_header(cell, index) for index, cell in enumerate(header_row)]
     csv_buffer = io.StringIO()
     writer = csv.writer(csv_buffer)
     writer.writerow(headers)
     normalized_rows: list[dict[str, str]] = []
-    for raw_index, raw_row in enumerate(rows[1:], start=2):
+    for raw_row in rows:
         if len(normalized_rows) >= UPLOAD_LAYER.max_table_rows:
             break
         values = [_clean_cell(cell) for cell in raw_row[: len(headers)]]
@@ -260,6 +324,10 @@ def _parse_xlsx(filename: str, media_type: str, content: bytes, *, sheet_name: s
         sheet_count=len(visible_sheets),
     )
     return ParsedUpload(
+        read_issues=(
+            {"other_sheets": [sheet.title for sheet in visible_sheets if sheet != target_sheet]}
+            if check_coverage and len(visible_sheets) > 1 else {}
+        ),
         parser_kind="xlsx",
         media_type=media_type,
         file_kind="table",

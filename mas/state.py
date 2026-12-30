@@ -336,6 +336,7 @@ class FileParseSummary(BaseModel):
     knowledge_item_count: int = 0
     evidence_count: int = 0
     signal_count: int = 0
+    read_issues: dict[str, list[int | str]] = Field(default_factory=dict, exclude_if=lambda issues: not issues)
 
 
 class UploadedFileManifest(BaseModel):

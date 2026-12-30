@@ -65,11 +65,12 @@
 
         <section id="p2" hidden>
           <h1 tabindex="-1">Añade documentos</h1>
-          <p>Este paso es opcional. Los archivos quedan en tu equipo hasta que confirmes el análisis.</p>
+          <p>Opcional · PDF, DOCX, TXT, MD, CSV o XLSX. Hasta 5 MB por archivo.</p>
           <div id="upload-box">
-            <input type="file" id="picker" hidden accept=".pdf,.docx,.txt,.md,.csv,.xlsx">
-            <button id="pick"><svg><use href="#clip"/></svg>Elegir archivo</button>
-            <span class="hint">PDF, Word, texto, CSV o Excel</span>
+            <input type="file" id="picker" multiple hidden accept=".pdf,.docx,.txt,.md,.csv,.xlsx">
+            <button id="pick"><svg><use href="#clip"/></svg>Elegir archivos</button>
+            <button class="text" id="find"><svg><use href="#folder"/></svg>Buscar por nombre</button>
+            <span class="hint">También puedes arrastrarlos o pegarlos aquí con Ctrl + V.</span>
           </div>
           <p class="message" role="status" id="upload-status" hidden></p>
           <ul class="rows" id="files" aria-label="Archivos adjuntos"></ul>
@@ -170,6 +171,16 @@
     </div>
   </main>
 
+  <dialog id="finder" aria-labelledby="finder-title">
+    <div class="row"><h2 id="finder-title">Buscar por nombre</h2><button class="x" data-close="finder" aria-label="Cerrar búsqueda">×</button></div>
+    <p>Elige la carpeta donde quieres buscar. Solo se adjuntará el archivo que selecciones.</p>
+    <input type="file" webkitdirectory multiple hidden id="folder-input">
+    <label for="filename">Nombre o parte del nombre</label>
+    <input type="search" id="filename" placeholder="Ejemplo: reservas" autocomplete="off" spellcheck="false">
+    <button id="choose-folder"><svg><use href="#folder"/></svg>Elegir carpeta</button>
+    <p class="hint" role="status" id="search-status"></p>
+    <ul class="rows" id="matches" aria-label="Selecciona un archivo para adjuntarlo"></ul>
+  </dialog>
   <dialog id="projects" aria-labelledby="projects-title">
     <div class="row"><h2 id="projects-title">Mis decisiones</h2><button class="x" data-close="projects" aria-label="Cerrar lista">×</button></div>
     <button class="primary" id="new">Nueva decisión</button>

@@ -394,13 +394,30 @@ def _light_inputs(state, phases):
         {"question": answer.question_id, "text": answer.answer_text}
         for answer in current_authoritative_answers(state)
     ]
+    unreadable = [
+        file.filename for file in list_uploaded_files(state)
+        if file.parse_summary.read_issues.get("missing_pages")
+    ]
+    if unreadable:
+        return answers, [], (
+            "Hay páginas sin texto en " + ", ".join(unreadable) +
+            ". Vuelve a Documentos. Sustituye el PDF por una copia con texto reconocible o quítalo para continuar."
+        )
     sources, seen = {}, set()
     for phase in phases:
         if phase not in {"audit", "strategy", "report"}:
             continue
         view = evaluate_phase_retrieval(state, phase)
         if view.document_coverage_errors:
-            return answers, [], "El texto no cabe completo o falta una parte. Revisa Documentos antes de analizar."
+            if any(error.startswith("Complete document context needs") for error in view.document_coverage_errors):
+                return answers, [], (
+                    "El conjunto de documentos supera el límite de 160,000 caracteres o 160 bloques de texto. "
+                    "Quita algún archivo en Documentos y divide la revisión en varias decisiones. "
+                    "No se enviará una versión recortada."
+                )
+            return answers, [], (
+                "No se puede incluir todo el texto. Revisa los documentos y vuelve a adjuntar los originales."
+            )
         for item in view.eligible_items:
             if item.item_id in seen:
                 continue
@@ -1326,7 +1343,12 @@ async def upload_project_file(
 ):
     # Buffer the request outside the edit lock. Read the latest state only
     # after the upload finishes so an intervening edit is retained.
-    content = await file.read()
+    if store.light_home():
+        from config import UPLOAD_LAYER
+
+        content = await file.read(UPLOAD_LAYER.max_file_bytes + 1)
+    else:
+        content = await file.read()
     return await _ingest_project_file(
         project_id, file, content, actor, role, import_mode, sheet_name, mapping_json,
     )
@@ -1357,6 +1379,8 @@ async def _ingest_project_file(
             mapping=mapping,
         )
     except UploadParseError as exc:
+        if store.light_home() and exc.read_issues:
+            raise HTTPException(400, {"read_issues": exc.read_issues}) from exc
         raise HTTPException(400, str(exc)) from exc
     except UploadStorageError as exc:
         logger.error(
