@@ -109,7 +109,11 @@ def ingest_uploaded_file(
     storage_ref = ""
 
     try:
-        storage_ref = _store_upload_bytes(state.project_id, file_id, filename, content)
+        import store
+
+        light = store.light_home() is not None
+        storage_ref = (f"sqlite:{file_id}" if light else
+                       _store_upload_bytes(state.project_id, file_id, filename, content))
         parsed = parse_upload_bytes(filename, media_type, content, sheet_name=sheet_name)
         role_value = _normalize_role(role)
         layer = ensure_knowledge_layer(state)
@@ -218,6 +222,8 @@ def ingest_uploaded_file(
                 file_id,
                 exc_info=True,
             )
+        if light:
+            state._pending_uploads[file_id] = content
         return FileUploadResult(
             manifest=manifest,
             source=source,
@@ -232,6 +238,7 @@ def ingest_uploaded_file(
         layer.sync_state = original_sync_state
         state.imported_evidence = original_imported_evidence
         state.imported_signals = original_imported_signals
+        state._pending_uploads.pop(file_id, None)
         _delete_storage_ref(storage_ref)
         raise
 
@@ -249,6 +256,7 @@ def delete_uploaded_file(state: ProjectState, file_id: str) -> dict:
 
     _evidence_capture.assert_safe_to_delete_storage_ref(manifest.storage_ref)
 
+    state._pending_uploads.pop(file_id, None)
     _delete_storage_ref(manifest.storage_ref)
     layer.uploaded_files = [item for item in layer.uploaded_files if item.file_id != file_id]
     layer.sources = [source for source in layer.sources if source.source_id != manifest.source_id]
@@ -355,7 +363,7 @@ def check_upload_store_writable(storage_dir: str | None = None) -> UploadStoreHe
 
 
 def _delete_storage_ref(storage_ref: str) -> None:
-    if not storage_ref:
+    if not storage_ref or storage_ref.startswith("sqlite:"):
         return
     path = Path(storage_ref)
     if path.exists():

@@ -1495,6 +1495,8 @@ class ProjectState(BaseModel):
     # Append-only prefix already observed by this working copy. Never serialized
     # into snapshots, reports or analysis fingerprints. None for offline inputs.
     _stored_policy_events: int | None = PrivateAttr(default=None)
+    # Staged only until an atomic light-mode snapshot commit. Never prompt data.
+    _pending_uploads: dict[str, bytes] = PrivateAttr(default_factory=dict)
     # Only full snapshot saves advance this revision. Operator-only changes
     # can still be reconciled into a working copy of the same revision.
     _edit_revision: int = PrivateAttr(default=0)
