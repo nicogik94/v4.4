@@ -19,6 +19,39 @@ DECISION = "¿Conviene una tirada azul o verde para la feria del papel?"
 SECRET = "invented-credential-only"
 
 
+def exercise_draft_save(page, title):
+    """Check the actual pending interval without using a timing delay."""
+    origin = page.evaluate("location.origin")
+    editors = page.locator("#brief, #name, #data, #language, #format, #risk, #save")
+    pending = []
+
+    def inspect_write(route):
+        locked = editors.evaluate_all("fields => fields.length === 7 && fields.every(f => f.disabled)")
+        pending.append((route.request.method, locked, page.locator("#save").inner_text()))
+        if route.request.method == "PATCH":
+            route.fulfill(status=503, json={"detail": "No se pudo guardar el cambio."})
+        else:
+            route.continue_()
+
+    page.route(origin + "/projects", inspect_write, times=1)
+    page.locator("#save").click()
+    page.locator('#notice[data-kind="ok"]').wait_for()
+    assert pending == [("POST", True, "Guardando…")]
+    assert editors.evaluate_all("fields => fields.every(f => !f.disabled)")
+    assert page.locator("#save").inner_text() == "Guardado"
+
+    page.locator("#name").fill(title)
+    assert not page.locator("#notice").is_visible()
+    page.route(origin + "/projects/*/input", inspect_write, times=1)
+    page.locator("#save").click()
+    page.locator('#notice[data-kind="warning"]').wait_for()
+    assert pending == [("POST", True, "Guardando…"), ("PATCH", True, "Guardando…")]
+    assert editors.evaluate_all("fields => fields.every(f => !f.disabled)")
+    assert page.locator("#name").input_value() == title
+    assert page.locator("#save").inner_text() == "Guardar cambios"
+    # The normal navigation retries the edit. Reopening must show the new title.
+
+
 def server(folder):
     def offline(event, args):
         if event in {"socket.connect", "socket.getaddrinfo"}:
@@ -145,6 +178,9 @@ def run_cycle(browser, folder, args, boots, number):
         page.locator("#brief").fill(DECISION)
         page.locator("#more summary").click()
         page.locator("#name").fill(title)
+        if number == 1:
+            page.locator("#name").fill("Borrador de feria")
+            exercise_draft_save(page, title)
         page.locator("#next").click()
         page.locator("#p2").wait_for()
         page.locator("#featured textarea").fill("Dentro de dos semanas.")

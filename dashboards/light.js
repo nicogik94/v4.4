@@ -66,6 +66,16 @@ function change(url, body, method = 'POST') {
   return request(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 }
 
+// A pending save or navigation owns its snapshot until the whole action settles.
+// Leave unrelated controls (including file selection) and pre-disabled fields alone.
+const lockedEditors = new Set();
+function lockDraft() {
+  for (const field of nodes('#p1 :is(input, textarea, select, #save):enabled, #follow textarea:enabled')) {
+    lockedEditors.add(field);
+    field.disabled = true;
+  }
+}
+
 async function perform(task) {
   if (busy) return;
   busy = true;
@@ -74,6 +84,8 @@ async function perform(task) {
   try { await task(); }
   catch (error) { notify(error.message); }
   finally {
+    for (const field of lockedEditors) field.disabled = false;
+    lockedEditors.clear();
     busy = false;
     $('workspace').removeAttribute('aria-busy');
   }
@@ -184,6 +196,7 @@ function loadForm(state = {}) {
 
 function markDirty() {
   dirty = true;
+  if ($('notice').dataset.kind === 'ok') notify('');
   $('save').textContent = 'Guardar cambios';
   document.querySelector('.steps [data-page="4"]').disabled = true;
 }
@@ -203,6 +216,7 @@ async function saveForm() {
     if (page === 1) $('brief').reportValidity();
     throw new Error('Escribe tu decisión para poder guardarla.');
   }
+  lockDraft();
   const risk = $('risk').value;
   if (!id) {
     const { project_name: name, ...rest } = values;
@@ -253,10 +267,9 @@ async function listProjects() {
 }
 
 async function keepDraft() {
-  if (dirty) {
-    if (page === 1) await saveForm();
-    if (page === 2) await saveAnswers();
-  }
+  if (dirty && page === 1) return saveForm();
+  if (dirty && page === 2) return saveAnswers();
+  lockDraft();
 }
 
 async function openProject(projectId) {
@@ -296,6 +309,7 @@ function renderQuestions(cycle) {
 }
 
 async function saveAnswers() {
+  lockDraft();
   for (const field of nodes('#follow textarea')) {
     const value = field.value.trim();
     if (value === field.defaultValue) continue;
@@ -518,7 +532,13 @@ $('next').onclick = () => perform(() => navigate(2));
 $('to-review').onclick = () => perform(() => navigate(3));
 $('run').onclick = () => perform(confirmReview);
 $('save').onclick = () => perform(async () => {
-  await saveForm();
+  const label = $('save').textContent;
+  $('save').textContent = 'Guardando…';
+  try { await saveForm(); }
+  catch (error) {
+    $('save').textContent = label;
+    throw error;
+  }
   await listProjects();
   notify('Decisión guardada. Puedes retomarla en Mis decisiones.', 'ok');
 });
