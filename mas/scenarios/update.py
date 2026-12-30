@@ -5,8 +5,6 @@ import math
 from datetime import datetime, timezone
 from typing import Iterable
 
-from scipy.stats import beta as beta_distribution
-
 from scenarios.models import (
     BayesianScenario,
     ScenarioDisplayMode,
@@ -64,6 +62,8 @@ def calibrated_label(probability: float) -> str:
 
 def posterior_probability_summary(alpha: float, beta: float) -> tuple[float, float, float]:
     """Return internal posterior mean and 90% credible interval."""
+    from scipy.stats import beta as beta_distribution
+
     _validate_positive_beta_params(alpha, beta)
     mean = alpha / (alpha + beta)
     low = float(beta_distribution.ppf(0.05, alpha, beta))

@@ -49,3 +49,9 @@ jobs:
           $tests = Get-ChildItem -LiteralPath tests -Filter 'test_light*.py' -File
           if (!$tests) { throw "Missing light tests" }
           python -m pytest -q $tests.FullName
+      - name: Exercise the installed launcher and the guided flow offline
+        working-directory: mas
+        run: |
+          python -m pip install --only-binary=:all: playwright==1.59.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -IB -X utf8 tests/light_browser.py --channel msedge --cycles 1

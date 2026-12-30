@@ -230,8 +230,34 @@ def _light_read(db, project_id: str) -> dict | None:
     return json.loads(row[0]) if row else None
 
 
+def reserve_light_attempt(state: ProjectState, cost: float) -> None:
+    """Hold the maximum outstanding cost before I/O without inventing usage.
+
+    The next checkpoint replaces this disk-only hold with the worker's measured
+    usage and any still-uncertain amount. A power loss preserves the hold.
+    """
+    with light_db(write=True) as db:
+        fields = _light_read(db, state.project_id)
+        if not fields or fields.get("_edit_revision") != state._edit_revision:
+            raise ProjectWriteConflict("Project changed before dispatch.")
+        consumed = fields["budget_consumed"]
+        confirmed = state.budget_consumed.get("total_cost_usd", 0.0)
+        ceiling = confirmed + cost
+        if not 0 < ceiling <= fields["budget_caps"]["max_total_cost_usd"]:
+            raise ProjectWriteConflict("Budget changed before dispatch.")
+        consumed["light_reserve_usd"] = max(0, ceiling - consumed["total_cost_usd"])
+        db.execute("UPDATE projects SET snapshot=? WHERE id=?",
+                   (json.dumps(fields, ensure_ascii=False, allow_nan=False), state.project_id))
+
+
 def _light_write(db, state: ProjectState, *, controls_only: bool = False) -> None:
     payload = state.model_dump(mode="json")
+    # Monotonic timestamps cannot be compared after a reboot. Persist only
+    # cumulative working time, excluding the wait for an operator to resume.
+    usage = payload["budget_consumed"]
+    if usage.get("wall_clock_started_at") is not None:
+        usage["light_elapsed_seconds"] = max(0.0, time.monotonic() - usage["wall_clock_started_at"])
+        usage["wall_clock_started_at"] = None
     revision = state._edit_revision + int(not controls_only)
     payload["_edit_revision"] = revision
     db.execute(
