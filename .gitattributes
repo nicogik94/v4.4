@@ -1,0 +1,3 @@
+# The Windows installer validates the dependency source as raw bytes.
+/mas/requirements.txt text eol=lf
+/mas/requirements.lock.txt text eol=lf
