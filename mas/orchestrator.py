@@ -12,10 +12,10 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Awaitable, Callable, Literal
+from typing import TYPE_CHECKING, Awaitable, Callable, Literal
 
-from langgraph.graph import StateGraph, END
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+if TYPE_CHECKING:
+    from langgraph.graph import StateGraph
 
 from state import (
     DEFAULT_OUTPUT_LANGUAGE,
@@ -2733,7 +2733,7 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
             logger.debug(f"intake sanitization skipped ({e})")
 
     # An operator may have changed policy since the last checkpoint.
-    from store import refresh_operator_controls
+    from store import light_home, refresh_operator_controls, reserve_light_attempt
 
     await refresh_operator_controls(state)
     # Run the policy gate for this phase
@@ -2865,6 +2865,9 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
 
     system = build_system_prompt(phase, json_mode=is_json, calibration_hint=calibration_hint)
 
+    light = light_home() is not None
+    reserved = 0.0
+
     def _pre_attempt_governance(user_prompt: str) -> UsageAwareHook:
         # Same conservative text estimate as evals/rejudge_budget.py: one
         # token per UTF-8 byte plus room for framing. Only actual usage is billed.
@@ -2872,6 +2875,7 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
 
         @UsageAwareHook
         async def check(config, pending_tokens, pending_cost):
+            nonlocal reserved
             # Retries and fallback candidates can run before another checkpoint.
             # Never authorize an attempt from a stale or unavailable snapshot.
             try:
@@ -2889,6 +2893,10 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
                 if planned <= 0:
                     return {"reason": "No cost estimate for selected model", "category": "budget"}
                 tokens += input_tokens + config.max_tokens
+                if light:
+                    # Initial attempts and fallback attempts share the same cap.
+                    # Preserve the upper bound until the logical call settles.
+                    cost = state.budget_consumed.get("light_reserve_usd", 0) + max(reserved, cost)
                 cost += planned
             decision = policy_gate(
                 state, phase, reversibility,
@@ -2896,11 +2904,30 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
             )
             if not decision.allowed:
                 return {"reason": decision.reason, "category": decision.breach_category or "policy"}
+            if light and config is not None:
+                try:
+                    reserve_light_attempt(state, cost)
+                except Exception:
+                    return {"reason": "Cannot reserve local budget", "category": "budget"}
+                reserved = cost - state.budget_consumed.get("light_reserve_usd", 0)
             return None
 
         return check
 
     def _record_call(response: LLMResponse) -> None:
+        nonlocal reserved
+        if light:
+            # An interrupted response may have been billed. Keep its allowance
+            # separate from actual spend, including across retries and restarts.
+            uncertain = {"timeout", "connection_error", "server_error", "unknown_provider_error",
+                         "transport_malformed_response", "provider_unavailable"}
+            errors = {a.get("error_type") for a in response.attempts if a.get("status") == "failed"}
+            if not errors and not response.ok:
+                errors.add(response.error_type)
+            if errors & uncertain:
+                held = state.budget_consumed.get("light_reserve_usd", 0)
+                state.budget_consumed["light_reserve_usd"] = held + max(0, reserved - response.cost_usd)
+            reserved = 0.0
         log_policy_event(state, "llm_route", {
             "phase": phase,
             "task_profile": getattr(response, "task_profile", ""),
@@ -3688,8 +3715,10 @@ def route_after_strategy(state: ProjectState) -> str:
 
 # ═══ BUILD THE GRAPH ═══
 
-def build_workflow_graph() -> StateGraph:
+def build_workflow_graph() -> "StateGraph":
     """Construct the full LangGraph state machine."""
+    from langgraph.graph import StateGraph, END
+
     graph = StateGraph(ProjectState)
 
     # Phase nodes (LLM-powered)

@@ -5,9 +5,12 @@ Endpoints: create project, run workflow, get status, run single phase, get phase
 store.py provides PostgreSQL, lightweight SQLite and transient test backends.
 """
 import asyncio
+import hashlib
+import math
 import json
 import re
 import secrets
+import time
 import uuid
 import logging
 from datetime import datetime
@@ -114,13 +117,6 @@ from tools.scoring import (
     check_gate, compute_det_scores, invalidate_downstream, summarize_phase_output,
 )
 from workspace import QueueItem, WorkspaceSummary, build_queue_item, build_workspace_summary
-from exporters import (
-    ExportProfileConflict,
-    build_export_filename,
-    export_project_docx_bytes,
-    export_project_pdf_bytes,
-    export_project_profile_bytes,
-)
 from config import APP_VERSION, OPERATOR_AUTH_HEADER, get_operator_auth_config
 import decision_integrity
 import ledger_scheduler
@@ -277,6 +273,7 @@ async def light_key(request: Request):
         server.vault.write(key)
     except OSError:
         raise HTTPException(503, "Comprueba el acceso al Administrador de credenciales de Windows.") from None
+    server.reviews = {}
     llm_client.ANTHROPIC_API_KEY = key
     llm_client.reset_provider_clients()
     return {"configured": True}
@@ -289,6 +286,236 @@ async def light_close(request: Request):
         raise HTTPException(409, "Hay un análisis en curso. Espera a que termine antes de cerrar V4.")
     server.should_exit = True
     return {"closing": True}
+
+
+_SENSITIVE_DECISION = re.compile(
+    r"\b(?:emple\w+|contrataci[oó]n|contratar|candidat\w+|despid\w*|reclut\w*|personal|"
+    r"laboral\w*|salari\w+|trabajador\w*|curr[ií]cul\w*|ascens\w*|cr[eé]dit\w*|pr[eé]stamo\w*|"
+    r"hipotec\w+|solvencia|financiamiento|seguro\w*|asegur\w+|p[oó]liza\w*|educa\w+|"
+    r"escolar\w*|escuela\w*|alumn\w*|estudiant\w*|beca\w*|universi\w*|admisi[oó]n|"
+    r"docent\w*|calificacion\w*|employment|hiring|job|loan\w*|insurance|student\w*|school\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def _light_problem(state: ProjectState, phase: str, last_run) -> str:
+    if last_run and last_run["error_summary"] == "Interrupted by shutdown":
+        return ("El equipo se apagó o V4 se cerró durante el análisis. Conservamos lo terminado. "
+                "Revisa el presupuesto y reanuda desde donde se interrumpió.")
+    detail = state.phase_failure_details.get(phase)
+    category = detail.category if detail else ""
+    for event in reversed(state.policy_audit_log):
+        info = event.get("details", {})
+        if info.get("phase") != phase:
+            continue
+        if event.get("event_type") == "policy_gate_blocked":
+            category = info.get("category", category)
+            break
+        if event.get("event_type") == "llm_route":
+            for key in ("failed_error_type", "error_type"):
+                if info.get(key) in {"auth_error", "quota_exceeded", "timeout", "connection_error",
+                                     "rate_limited", "budget", "policy_budget"}:
+                    category = info[key]
+                    break
+            break
+    messages = {
+        "auth_error": "Anthropic rechazó la clave. Abre «Clave de Claude», revisa la clave de la API y reanuda.",
+        "quota_exceeded": "Anthropic indica que no hay saldo o cuota disponible. Comprueba tu cuenta antes de reanudar.",
+        "rate_limited": "Anthropic ha limitado las solicitudes. Espera unos minutos y reanuda.",
+        "timeout": "Anthropic tardó demasiado en responder. Revisa tu conexión y reanuda.",
+        "connection_error": "No se pudo conectar con Anthropic. Comprueba tu acceso a Internet y reanuda.",
+        "document_coverage_incomplete": "Revisa los archivos en Documentos. Divide el material en proyectos más pequeños.",
+        "policy_blocked": "Comprueba el tope de gasto y los límites del proyecto antes de reanudar.",
+        "budget": "El siguiente envío puede superar el tope. Revisa el presupuesto antes de reanudar.",
+    }
+    if "budget" in category:
+        category = "budget"
+    return messages.get(category, "El análisis se interrumpió. Revisa los datos y reanuda desde el último avance guardado.")
+
+
+def _light_result(state: ProjectState) -> dict:
+    """Use the existing memo as written. Never generate a second recommendation."""
+    from orchestrator import _decision_memo_headings
+
+    headings = _decision_memo_headings(state.output_language)
+    sections = {}
+    current = None
+    for raw in state.report.splitlines():
+        stripped = raw.strip().strip("*").strip()
+        match = re.match(r"^#{1,6}\s+(.+)$", stripped)
+        if match:
+            current = re.sub(r"^\d+[.)]\s*", "", match[1].strip("* ")).rstrip(":").casefold()
+        elif stripped and current:
+            sections.setdefault(current, []).append(stripped)
+
+    def public(text):
+        # Leave the full technical appendix in the downloaded report.
+        text = re.sub(r"\*\*|__|^\s*[-*]\s+", "", text, flags=re.M)
+        text = re.sub(r"\[(?:evidence|evidencia|item_id)\s*[:=][^\]]*\]", "", text, flags=re.I)
+        text = re.sub(
+            r"\b(?:[a-z_]+_[a-f0-9]{12}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\b", "",
+            text, flags=re.I,
+        )
+        text = re.sub(
+            r"\b(?:DQ|SQI|Brier(?: score)?|preflight)\b(?: *[:=]? *\d+(?:[.,]\d+)?(?:/\d+|%)?)?", "",
+            text, flags=re.I,
+        )
+        text = re.sub(
+            r"\b(?:phase[_ ]\w+|classify|gauntlet|[HS]\d+)\b|"
+            r"(?im:^\s*(?:hypotheses|audit|strategy|monitor|report)\s*[:·])", "", text, flags=re.I,
+        )
+        text = re.sub(r"\(\s*\)|\[\s*\]|[ \t]+(?=[.,])", "", text)
+        return re.sub(r"[ \t]{2,}", " ", text).strip(" \t\n,;:·")
+
+    def section(index):
+        return public("\n".join(sections.get(headings[index].casefold(), [])))
+
+    strategy = state.strategy
+    first = strategy.strategies[0] if strategy and strategy.strategies else None
+    risks = (sections.get("riesgos") or sections.get("risks") or [])
+    if not risks and first and first.risk_if_ignored:
+        risks = [first.risk_if_ignored]
+    if not risks and state.audit:
+        risks = state.audit.top_findings
+    return {
+        "recommendation": section(1) or public(strategy.executive_strategy if strategy else ""),
+        "why": section(2) or public(first.justification if first else ""),
+        "change": section(9) or public(strategy.reentry_check if strategy else ""),
+        "risks": public("\n".join(risks)) or section(5),
+        "next": section(7) or public(first.action if first else ""),
+    }
+
+
+def _light_inputs(state, phases):
+    from clarifications import current_authoritative_answers
+    from knowledge.retrieval import evaluate_phase_retrieval
+
+    answers = [
+        {"question": answer.question_id, "text": answer.answer_text}
+        for answer in current_authoritative_answers(state)
+    ]
+    sources, seen = {}, set()
+    for phase in phases:
+        if phase not in {"audit", "strategy", "report"}:
+            continue
+        view = evaluate_phase_retrieval(state, phase)
+        if view.document_coverage_errors:
+            return answers, [], "El texto no cabe completo o falta una parte. Revisa Documentos antes de analizar."
+        for item in view.eligible_items:
+            if item.item_id in seen:
+                continue
+            seen.add(item.item_id)
+            projection = item.projection
+            entry = sources.setdefault(item.source_id, {"name": item.source_name, "parts": []})
+            entry["parts"].append("\n".join(filter(None, [
+                projection.title, projection.summary, *(f"{fact.key} = {fact.value}" for fact in projection.facts)
+            ])))
+    return answers, list(sources.values()), ""
+
+
+def _light_estimate(state, remaining, answers, sources):
+    """Illustrative estimate only. The existing per-attempt gate caps every actual request."""
+    from config import MODEL_ROUTING
+    from llm_client import estimate_cost
+
+    chars = len(state.brief) + len(state.data) + sum(len(a["text"]) for a in answers)
+    extra = sum(len(text) for doc in sources for text in doc["parts"])
+    total = 0.0
+    for phase in remaining:
+        config = MODEL_ROUTING[phase]
+        count = chars + (extra if phase in {"audit", "strategy", "report"} else 0)
+        # One request per unfinished step, 2k framing tokens plus a context
+        # allowance, three characters per input token and half the output limit.
+        total += estimate_cost(config.model, 2_000 + (count + 2) // 3, config.max_tokens // 2)
+    return round(total, 4)
+
+
+def _light_signature(state):
+    # Hash the committed snapshot (including controls and upload checksums),
+    # not a freshly derived view with volatile timestamps.
+    with store.light_db() as db:
+        raw = db.execute("SELECT snapshot FROM projects WHERE id=?", (state.project_id,)).fetchone()
+    if not raw:
+        raise HTTPException(404)
+    return hashlib.sha256(raw[0].encode()).digest()
+
+
+@app.get("/light/projects/{project_id}", include_in_schema=False)
+async def light_project(project_id: str, request: Request, review: bool = False):
+    import llm_client
+    from orchestrator import get_first_unfinished_phase
+
+    server = _light_server(request)
+    state = await store.load(project_id)
+    if not state:
+        raise HTTPException(404, "No se encontró la decisión. Vuelve a Mis decisiones.")
+    if state.project_type != "strategic_audit":
+        raise HTTPException(409, "Abre este tipo de proyecto en Vista avanzada.")
+    with store.light_db() as db:
+        last = db.execute(
+            "SELECT * FROM runs WHERE project_id=? ORDER BY rowid DESC LIMIT 1", (project_id,)
+        ).fetchone()
+    active = project_id in running or bool(last and last["status"] in {"queued", "running"})
+    sequence = get_workflow_phase_sequence(state.project_type)
+    upcoming = get_first_unfinished_phase(state)
+    complete = not active and not upcoming and bool(state.report) and not _report_awaits_acceptance(state)
+    position = sequence.index(upcoming) if upcoming else len(sequence)
+    failed = not active and not complete and bool(last and last["status"] == "failed")
+    consumed = state.budget_consumed
+    result = {
+        "active": active, "complete": complete, "failed": failed,
+        "started": (last["started_at"] or last["created_at"]) if active and last else None,
+        "done": position, "steps": len(sequence),
+        "spent": consumed["total_cost_usd"], "reserved": consumed.get("light_reserve_usd", 0),
+        "cap": state.budget_caps["max_total_cost_usd"],
+        "message": _light_problem(state, upcoming, last) if failed else "",
+        "result": _light_result(state) if complete else None,
+    }
+    if review and not active and not complete:
+        remaining = sequence[position:]
+        answers, sources, blocked = _light_inputs(state, remaining)
+        if not state.brief.strip():
+            blocked = "Escribe primero tu decisión en Pregunta."
+        if state.risk_classification == "prohibited":
+            blocked = "Este uso se marcó como prohibido. V4 no enviará información."
+        if state.kill_switch_active:
+            blocked = "El proyecto está detenido. Revisa el bloqueo en Vista avanzada."
+        inputs = [state.project_name, state.brief, state.data, *(a["text"] for a in answers)]
+        inputs.extend(text for doc in sources for text in doc["parts"])
+        sensitive = any(_SENSITIVE_DECISION.search(text) for text in inputs)
+        token = secrets.token_urlsafe(32)
+        if not hasattr(server, "reviews"):
+            server.reviews = {}
+        server.reviews[project_id] = (token, _light_signature(state), sensitive, blocked)
+        result.update({
+            "review": token, "revision": state._edit_revision,
+            "brief": state.brief, "name": state.project_name, "data": state.data,
+            "sensitive": sensitive, "risk": state.risk_classification, "blocked": blocked,
+            "answers": answers, "sources": sources, "configured": bool(llm_client.ANTHROPIC_API_KEY),
+            "estimate": _light_estimate(state, remaining, answers, sources),
+        })
+    return result
+
+
+def _check_light_review(state, token, risk):
+    import llm_client
+
+    server = getattr(app.state, "light", None)
+    records = getattr(server, "reviews", {})
+    receipt = records.get(state.project_id)
+    if (not receipt or not isinstance(token, str) or not token.isascii()
+            or not secrets.compare_digest(receipt[0], token) or receipt[1] != _light_signature(state)):
+        raise HTTPException(409, "La decisión o el presupuesto cambió. Vuelve a revisar el envío.")
+    if receipt[3]:
+        raise HTTPException(409, receipt[3])
+    if receipt[2] and risk != state.risk_classification:
+        raise HTTPException(409, "Confirma el nivel de riesgo antes de continuar.")
+    if not llm_client.ANTHROPIC_API_KEY:
+        raise HTTPException(409, "Guarda la clave de Anthropic antes de continuar.")
+    consumed = state.budget_consumed
+    if consumed["total_cost_usd"] + consumed.get("light_reserve_usd", 0) >= state.budget_caps["max_total_cost_usd"]:
+        raise HTTPException(409, "No queda presupuesto. Revisa el tope antes de reanudar.")
+    del records[state.project_id]
 
 
 @app.exception_handler(store.ProjectWriteConflict)
@@ -309,8 +536,6 @@ async def request_id_middleware(request: Request, call_next):
             return Response(status_code=403)
         if request.app.state.light.should_exit and request.method not in {"GET", "HEAD"}:
             return JSONResponse(status_code=409, content={"detail": "V4 se está cerrando. Vuelve a abrirlo."})
-        if request.method == "POST" and request.url.path.rstrip("/").endswith(("/phase", "/run")):
-            return JSONResponse(status_code=409, content={"detail": "Confirma el envío en la vista sencilla."})
     request_id = _normalize_request_id(request.headers.get(REQUEST_ID_HEADER))
     response = await call_next(request)
     response.headers[REQUEST_ID_HEADER] = request_id
@@ -666,6 +891,8 @@ async def create_project(payload: dict[str, Any] = Body(...)):
         created_at=datetime.now(),
     )
     # v4.4 — apply optional classification at create time
+    if store.light_home():
+        state.budget_caps["max_total_cost_usd"] = 2.0
     if req.risk_classification:
         valid = ("minimal_risk", "limited_risk", "high_risk", "prohibited")
         if req.risk_classification not in valid:
@@ -848,6 +1075,7 @@ async def answer_clarification(project_id: str, req: ClarificationAnswerRequest)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
+    await _light_changed_input(state, "strategy")
     await store.save(state)
     return _clarification_response(state, answer=answer)
 
@@ -1147,6 +1375,7 @@ async def _ingest_project_file(
         actor=actor,
         import_mode=normalized_import_mode,
     )
+    await _light_changed_input(state, "audit" if normalized_import_mode == "knowledge" else "classify")
     await store.save(state)
     return {
         "status": "uploaded",
@@ -1189,13 +1418,16 @@ async def delete_project_file(project_id: str, file_id: str):
             "deleted_by": "operator",
         },
     )
+    await _light_changed_input(state, "audit")
     await store.save(state)
     return result
 
 
 @app.post("/projects/{project_id}/run", dependencies=[Depends(require_operator_auth)])
 @_project_edit
-async def run_full_workflow(project_id: str, background_tasks: BackgroundTasks, accept_only: bool = False):
+async def run_full_workflow(
+    project_id: str, background_tasks: BackgroundTasks, accept_only: bool = False, request: Request = None,
+):
     if project_id in running:
         raise HTTPException(409, "Workflow already running")
     recovery = await workflow_run_state.recover_stale_project_run(project_id)
@@ -1213,6 +1445,9 @@ async def run_full_workflow(project_id: str, background_tasks: BackgroundTasks, 
         # concurrent edit. An acceptance request must never launch phases.
         raise HTTPException(409, "Analysis changed. Review the pending phases before running.")
 
+    if store.light_home():
+        headers = request.headers if request else {}
+        _check_light_review(state, headers.get("X-V4-Review"), headers.get("X-V4-Risk"))
     acquisition = await _acquire_project_run(project_id)
     if acquisition.durable and not store.light_home():
         try:
@@ -1275,6 +1510,8 @@ async def _settle_interrupted_usage(project_id: str, usage: dict) -> None:
 
 @app.post("/projects/{project_id}/phase", dependencies=[Depends(require_operator_auth)])
 async def run_single_phase_endpoint(project_id: str, req: RunPhaseRequest):
+    if store.light_home():
+        raise HTTPException(409, "Confirma el envío en la vista sencilla.")
     state, run_id = await _reserve_manual_phase(project_id, req.phase)
     project_id = state.project_id
     usage = _new_usage(run_id)
@@ -1542,6 +1779,8 @@ async def _load_delivery_state(project_id: str) -> ProjectState:
     state = await store.load(project_id)
     if not state:
         raise HTTPException(404, "Project not found")
+    if store.light_home() and (not is_workflow_complete(state) or project_id in running or not state.report):
+        raise HTTPException(409, "Termina el análisis actualizado antes de descargar el informe.")
     if _report_awaits_acceptance(state):
         raise HTTPException(409, "Analysis not accepted for this input. Review before delivery.")
     return state
@@ -1560,6 +1799,8 @@ async def get_report(project_id: str):
 
 @app.get("/projects/{project_id}/export/{fmt}")
 async def export_project(project_id: str, fmt: str):
+    from exporters import build_export_filename, export_project_docx_bytes, export_project_pdf_bytes
+
     state = await _load_delivery_state(project_id)
 
     fmt = fmt.strip().lower()
@@ -1582,6 +1823,8 @@ async def export_project(project_id: str, fmt: str):
 
 @app.get("/projects/{project_id}/export")
 async def export_project_profile(project_id: str, profile: str = "report", format: str | None = None):
+    from exporters import ExportProfileConflict, export_project_profile_bytes
+
     state = await _load_delivery_state(project_id)
     if not format:
         raise HTTPException(400, "format is required")
@@ -1923,6 +2166,8 @@ async def set_risk_classification(project_id: str, req: RiskClassificationReques
 
     See compliance/eu-ai-act-classification.md for the decision tree.
     """
+    if store.light_home():
+        await _ensure_project_not_running(project_id)
     valid = ("minimal_risk", "limited_risk", "high_risk", "prohibited")
     if req.classification not in valid:
         raise HTTPException(400, f"classification must be one of {valid}")
@@ -1984,13 +2229,21 @@ async def set_budget_caps(project_id: str, req: BudgetCapsRequest):
     """Update budget caps for a project. Only fields provided in the
     request are updated; omitted fields keep their existing values.
     Caps cannot be set below current consumption."""
+    if store.light_home():
+        await _ensure_project_not_running(project_id)
+        amount = req.max_total_cost_usd
+        if amount is not None and (not math.isfinite(amount) or amount <= 0 or amount != round(amount, 2)):
+            raise HTTPException(400, "Elige un tope mayor que cero, con un máximo de dos decimales.")
     async with store.edit_operator_controls(project_id) as state:
         if not state:
             raise HTTPException(404, "project not found")
 
         caps = state.budget_caps
         consumed = state.budget_consumed
-
+        if store.light_home() and amount is not None:
+            used = consumed.get("total_cost_usd", 0) + consumed.get("light_reserve_usd", 0)
+            if amount < used:
+                raise HTTPException(400, "El tope debe cubrir lo consumido y la reserva pendiente.")
         updates = req.model_dump(exclude_unset=True)
         for key, value in updates.items():
             if value is None:
@@ -2200,6 +2453,18 @@ def _mark_report_configuration_stale(state: ProjectState) -> bool:
     state.phase_confidence.pop("report", None)
     state.phase_summaries.pop("report", None)
     return True
+
+
+async def _light_changed_input(state: ProjectState, phase: str):
+    """Skip completed work only when its inputs still match."""
+    if not store.light_home() or state.project_type != "strategic_audit":
+        return
+    invalidated = _invalidate_from_phase(state, phase, include_self=True)
+    if invalidated:
+        state.current_phase = invalidated[0]
+        await prediction_ledger.withdraw_if_strategy_invalidated(
+            state, invalidated, reason="light_input_changed",
+        )
 
 
 def _invalidate_from_phase(
@@ -2622,6 +2887,9 @@ async def _run_workflow_sequence_for_run(project_id: str, run_id: str | None = N
                     error="Project vanished before workflow execution started.",
                 )
             return
+        if store.light_home():
+            elapsed = state.budget_consumed.get("light_elapsed_seconds", 0)
+            state.budget_consumed["wall_clock_started_at"] = time.monotonic() - elapsed
         current_phase = state.current_phase or ""
         if run_id:
             # Recovery may have closed the run after the job was claimed.

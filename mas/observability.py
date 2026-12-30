@@ -14,8 +14,9 @@ _langfuse = None
 _enabled = False
 
 try:
-    from langfuse import Langfuse
     if os.getenv("LANGFUSE_PUBLIC_KEY") and os.getenv("LANGFUSE_SECRET_KEY"):
+        from langfuse import Langfuse
+
         _langfuse = Langfuse(
             public_key=os.getenv("LANGFUSE_PUBLIC_KEY"),
             secret_key=os.getenv("LANGFUSE_SECRET_KEY"),

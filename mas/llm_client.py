@@ -9,11 +9,12 @@ import re
 import time
 import logging
 from dataclasses import dataclass
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from pydantic import BaseModel, Field, field_validator
 
-import anthropic
-import openai
+if TYPE_CHECKING:
+    import anthropic
+    import openai
 
 from config import (
     Provider, ModelConfig, MODEL_ROUTING, FALLBACK_CHAIN,
@@ -177,8 +178,8 @@ def estimate_cost(model: str, input_tokens: int, output_tokens: int,
 #   5. Wire LiteLLM cost callbacks back into LLMResponse.cost_usd
 
 # Global clients
-_anthropic: Optional[anthropic.AsyncAnthropic] = None
-_openai: Optional[openai.AsyncOpenAI] = None
+_anthropic: Optional["anthropic.AsyncAnthropic"] = None
+_openai: Optional["openai.AsyncOpenAI"] = None
 _breaker = CircuitBreaker()
 _semantic_cache = None
 
@@ -227,11 +228,16 @@ def _instrument_provider_client(sdk_client, provider: str):
 
 
 def _get_anthropic():
+    import anthropic
+    from store import light_home
+
     global _anthropic
     if _anthropic is None:
         _anthropic = _instrument_provider_client(
             anthropic.AsyncAnthropic(
-                api_key=ANTHROPIC_API_KEY, timeout=REQUEST_TIMEOUT
+                api_key=ANTHROPIC_API_KEY, timeout=REQUEST_TIMEOUT,
+                # Every paid attempt must pass through the local budget hook.
+                **({"max_retries": 0} if light_home() else {}),
             ),
             Provider.ANTHROPIC.value,
         )
@@ -239,6 +245,8 @@ def _get_anthropic():
 
 
 def _get_openai():
+    import openai
+
     global _openai
     if _openai is None:
         _openai = _instrument_provider_client(
@@ -425,10 +433,12 @@ async def _call_anthropic(
     model: str, system: str, prompt: str, max_tokens: int,
     temperature: float, thinking_budget: int = 0
 ) -> LLMResponse:
-    """Call Claude API with prompt caching on system prompt."""
+    """The light budget covers plain input and output, without cache writes."""
+    from store import light_home
+
     return await _call_anthropic_with_client(
         _get_anthropic(), model, system, prompt, max_tokens, temperature, thinking_budget,
-        cache_system=True,
+        cache_system=light_home() is None,
     )
 
 

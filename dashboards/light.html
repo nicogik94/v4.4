@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="es">
+<html lang="es-MX">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -9,28 +9,181 @@
   <script src="/light.js" defer></script>
 </head>
 <body>
+  <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18"/></symbol>
+    <symbol id="key" viewBox="0 0 24 24"><path d="M10 14a6 6 0 1 1 4 3l-2 2H9v3H3v-2z"/><circle cx="16" cy="8" r="1"/></symbol>
+    <symbol id="exit" viewBox="0 0 24 24"><path d="M9 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4m1-8h11m-5-5 5 5-5 5"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
+    <symbol id="clip" viewBox="0 0 24 24"><path d="M19 11 11 19A6 6 0 0 1 3 11L12 2a4 4 0 0 1 6 6l-9 9a2 2 0 0 1-3-3l8-8"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+  </svg>
   <header class="top">
     <div class="wrap bar">
-      <strong class="brand"><span>V4</span> Decisiones</strong>
+      <div class="brand"><b>V4</b> Decisiones</div>
       <nav aria-label="Aplicación">
-        <a href="/advanced">Vista avanzada</a>
-        <button class="quiet" id="quit">Cerrar V4</button>
+        <button id="projects-open"><svg><use href="#folder"/></svg>Mis decisiones</button>
+        <button id="settings-open"><svg><use href="#key"/></svg>Clave de Claude</button>
+        <a href="/advanced" id="advanced">Vista avanzada</a>
+        <button id="quit"><svg><use href="#exit"/></svg>Cerrar V4</button>
       </nav>
     </div>
   </header>
+
   <main class="wrap">
-    <p id="notice" role="status" hidden></p>
-    <section class="panel settings" aria-labelledby="key-heading">
-      <span class="eyebrow">Configuración</span>
-      <h1 id="key-heading">Conecta Claude</h1>
-      <p>Para analizar una decisión, V4 necesita una clave de la API de Anthropic. Se guardará en el Administrador de credenciales de Windows.</p>
-      <form id="key-form" autocomplete="off">
-        <label for="credential">Clave de Anthropic</label>
-        <input type="password" id="credential" required autocomplete="new-password" maxlength="512" spellcheck="false">
-        <p class="hint" id="key-state" role="status">Comprobando la configuración…</p>
-        <button class="primary">Guardar clave</button>
-      </form>
-    </section>
+    <p id="notice" role="status" tabindex="-1" hidden></p>
+    <nav class="steps" id="steps" aria-label="Pasos de la decisión">
+      <button data-page="1" aria-current="step"><span>1</span> Pregunta</button><i></i>
+      <button data-page="2"><span>2</span> Documentos</button><i></i>
+      <button data-page="3"><span>3</span> Análisis</button><i></i>
+      <button data-page="4" disabled><span>4</span> Resultado</button>
+    </nav>
+    <div class="layout" id="workspace">
+      <div class="panel">
+        <section id="p1">
+          <h1 tabindex="-1">¿Qué quieres decidir?</h1>
+          <p>Describe tus opciones y lo que más te importa. Puedes empezar con una frase.</p>
+          <label class="sr" for="brief">Tu decisión</label>
+          <textarea id="brief" required rows="5" placeholder="Por ejemplo, ¿conviene fabricar una primera tirada de cuadernos azules o verdes para la feria?"></textarea>
+          <details id="more">
+            <summary>Nombre y detalles opcionales</summary>
+            <label for="name">Nombre de la decisión</label>
+            <input id="name" placeholder="Usar el inicio de mi pregunta" maxlength="160">
+            <label for="data">Contexto, datos o límites</label>
+            <textarea id="data" rows="4" placeholder="Distingue las mediciones de las estimaciones."></textarea>
+            <div class="pair">
+              <label>Idioma del informe<select id="language"><option value="es-MX">Español de México</option><option value="en">Inglés</option></select></label>
+              <label>Formato<select id="format"><option value="decision_memo_pilot_plan">Resumen ejecutivo</option><option value="standard">Informe estándar</option></select></label>
+            </div>
+          </details>
+          <div class="risk-line"><label for="risk">Riesgo de la decisión</label>
+            <select id="risk"><option value="minimal_risk">Mínimo</option><option value="limited_risk">Limitado</option><option value="high_risk">Alto</option><option value="prohibited">Uso prohibido</option></select>
+          </div>
+          <p class="hint" id="risk-help">Si afecta al empleo, crédito, seguros o educación, revisa el nivel antes de analizar.</p>
+          <footer><button id="save" class="quiet">Guardar borrador</button><button class="primary" id="next">Continuar<svg><use href="#arrow"/></svg></button></footer>
+        </section>
+
+        <section id="p2" hidden>
+          <h1 tabindex="-1">Añade documentos</h1>
+          <p>Este paso es opcional. Los archivos quedan en tu equipo hasta que confirmes el análisis.</p>
+          <div id="upload-box">
+            <input type="file" id="picker" hidden accept=".pdf,.docx,.txt,.md,.csv,.xlsx">
+            <button id="pick"><svg><use href="#clip"/></svg>Elegir archivo</button>
+            <span class="hint">PDF, Word, texto, CSV o Excel</span>
+          </div>
+          <p class="message" role="status" id="upload-status" hidden></p>
+          <ul class="rows" id="files" aria-label="Archivos adjuntos"></ul>
+          <div id="follow">
+            <h2>Para afinar la respuesta</h2>
+            <p class="hint">Responde solo lo que sepas. Puedes dejar en blanco lo que ya explicaste.</p>
+            <div id="featured"></div>
+            <details id="extra-questions"><summary>Ver más preguntas</summary><div id="questions"></div></details>
+          </div>
+          <footer><button data-page="1">Atrás</button><button class="primary" id="to-review">Revisar envío<svg><use href="#arrow"/></svg></button></footer>
+        </section>
+
+        <section id="p3" hidden>
+          <div id="before">
+            <h1 tabindex="-1">Revisa el envío a Claude</h1>
+            <p>Confirmas el análisis completo con la API de Anthropic. Claude usará tu información y las respuestas de los pasos anteriores.</p>
+            <p class="message" id="problem" role="alert" hidden></p>
+            <div class="summary">
+              <div class="row"><h2>Información que se comparte</h2><button class="text" data-page="1">Editar</button></div>
+              <p id="preview-brief"></p>
+              <details><summary id="preview-label">Ver contenido</summary><div id="preview"></div></details>
+            </div>
+            <div id="sensitive" hidden>
+              <label for="risk-check">¿Qué nivel de riesgo corresponde a esta decisión?</label>
+              <p class="hint">Hay indicios de empleo, crédito, seguros o educación. Comprueba si la decisión afecta a personas en alguno de esos ámbitos.</p>
+              <select id="risk-check"><option value="">Elige un nivel de riesgo</option></select>
+            </div>
+            <div class="prices">
+              <div><h2>Costo estimado</h2><strong id="cost">—</strong></div>
+              <div><label for="limit">Tope total en USD</label><input id="limit" type="number" inputmode="decimal" min="0.01" step="0.01" required value="2.00"></div>
+            </div>
+            <p id="consumed" class="hint"></p>
+            <p class="hint">Si el siguiente envío puede superar el tope, V4 se detendrá y guardará el avance.</p>
+            <details class="fine"><summary>Cómo se calcula</summary>
+              <p class="hint">Se usa la tarifa del modelo previsto en V4 para cada paso pendiente. Se calcula una solicitud por paso, un segmento de texto por cada tres caracteres de entrada, 2.000 adicionales para las instrucciones y la mitad de la respuesta máxima. El uso real y los reintentos pueden variar.</p>
+            </details>
+            <p class="message" id="block" hidden></p>
+            <p id="missing-key" hidden>Para continuar, <button id="key-inline" class="text">guarda tu clave de Anthropic</button>.</p>
+            <footer><button data-page="2">Atrás</button><button class="primary" id="run">Confirmar y analizar</button></footer>
+          </div>
+          <div id="in-progress" hidden>
+            <h1 tabindex="-1">Analizando tu decisión</h1>
+            <p id="progress-text" role="status"></p>
+            <progress id="progress" value="0" max="8" aria-label="Avance del análisis"></progress>
+            <div class="row"><span id="done"></span><time id="elapsed">00:00</time></div>
+            <p class="hint">V4 guarda cada avance. Deja el equipo encendido hasta que termine.</p>
+          </div>
+        </section>
+
+        <section id="p4" hidden>
+          <div class="eyebrow">Resultado</div>
+          <h1 tabindex="-1">Recomendación</h1>
+          <p id="recommendation"></p>
+          <div class="reason"><h2>Por qué</h2><p id="why"></p></div>
+          <div class="reason"><h2>Qué cambiaría la decisión</h2><p id="change"></p></div>
+          <div class="reason"><h2>Riesgos</h2><p id="risks"></p></div>
+          <div class="reason action"><h2>Siguiente paso</h2><p id="action"></p></div>
+          <footer class="downloads">
+            <strong>Descargar informe</strong>
+            <a class="button" id="pdf" download><svg><use href="#download"/></svg>PDF</a>
+            <a class="button" id="docx" download><svg><use href="#download"/></svg>Word</a>
+          </footer>
+        </section>
+      </div>
+
+      <aside>
+        <div id="intro">
+          <svg viewBox="0 0 248 128" aria-hidden="true" fill="none">
+            <ellipse cx="123" cy="113" rx="96" ry="9" fill="#d9e6df"/>
+            <path d="m38 85 71-23 95 29-76 22z" fill="#accdc1" stroke="#477c70"/>
+            <path d="m38 80 71-23 95 29v5l-76 22-90-28z" fill="#fff" stroke="#477c70"/>
+            <path d="m38 79 71-23 95 29-76 22z" fill="#f1fbf3" stroke="#477c70"/>
+            <g transform="rotate(-9 112 60)">
+              <rect x="64" y="16" width="102" height="75" rx="6" fill="#c0e0cf" stroke="#376256" stroke-width="1.6"/>
+              <rect x="72" y="10" width="102" height="75" rx="6" fill="#fffefa" stroke="#376256" stroke-width="1.6"/>
+              <path d="M88 26h48m-48 9h68m-68 9h38" stroke="#9ab2ac" stroke-width="3" stroke-linecap="round"/>
+              <path d="M89 64h12l8-9h29m-37 9 9 9h11" stroke="#166958" stroke-width="2.5" stroke-linecap="round"/>
+              <circle cx="140" cy="55" r="3.8" fill="#086759"/><circle cx="124" cy="73" r="3.8" fill="#dfad55"/>
+            </g>
+            <circle cx="174" cy="71" r="21" fill="#0b6b59" stroke="white" stroke-width="3"/>
+            <path d="m164 71 7 6 12-13" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M190 18v14m-7-7h14m7 8v9m-4-4h9" stroke="#cb9137" stroke-width="2.5" stroke-linecap="round"/>
+          </svg>
+          <h2>De la pregunta a una recomendación</h2>
+          <p>Añade los documentos que quieras y revisa el costo. Recibirás una propuesta con sus razones, riesgos y próximos pasos.</p>
+        </div>
+        <div id="context" hidden>
+          <span class="eyebrow">Tu decisión</span>
+          <h2 id="side-title"></h2>
+          <p id="side-info"></p>
+          <button class="text" data-page="1" id="edit">Editar pregunta</button>
+        </div>
+        <div class="privacy"><svg><use href="#lock"/></svg><p id="privacy">Nada sale del equipo hasta que confirmes el envío.</p></div>
+        <div id="recents" hidden>
+          <h2>Retomar</h2><ul class="rows" id="recent"></ul>
+        </div>
+      </aside>
+    </div>
   </main>
+
+  <dialog id="projects" aria-labelledby="projects-title">
+    <div class="row"><h2 id="projects-title">Mis decisiones</h2><button class="x" data-close="projects" aria-label="Cerrar lista">×</button></div>
+    <button class="primary" id="new">Nueva decisión</button>
+    <ul id="list" class="rows"></ul>
+  </dialog>
+  <dialog id="credentials" aria-labelledby="key-heading">
+    <div class="row"><h2 id="key-heading">Clave de Claude</h2><button class="x" data-close="credentials" aria-label="Cerrar configuración">×</button></div>
+    <p>Escribe la clave de la API de Anthropic. Se guardará en el Administrador de credenciales de Windows.</p>
+    <form id="key-form" autocomplete="off">
+      <label for="credential">Clave de Anthropic</label>
+      <input type="password" id="credential" required autocomplete="new-password" maxlength="512" spellcheck="false">
+      <p id="key-state" class="hint" role="status"></p>
+      <button class="primary">Guardar clave</button>
+    </form>
+  </dialog>
 </body>
 </html>

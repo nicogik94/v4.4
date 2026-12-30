@@ -119,6 +119,7 @@ def prepare(home):
         if name.upper() not in keep:
             del os.environ[name]
     os.environ["V4_LIGHT_HOME"] = str(home)
+    os.environ["SCENARIO_SHADOW_SQLITE_PATH"] = str(home / "scenario_shadow.sqlite3")
     home.mkdir(parents=True, exist_ok=True)
     os.chdir(home)
     sys.path.insert(0, str(ROOT / "mas"))
