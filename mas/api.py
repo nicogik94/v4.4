@@ -11,13 +11,14 @@ import secrets
 import uuid
 import logging
 from datetime import datetime
+from pathlib import Path
 from contextlib import asynccontextmanager
 from functools import wraps
 from typing import Any
 
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from cdp.citation_resolvability import (
@@ -171,12 +172,123 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Light mode is one private, same-origin browser session. Other deployments
+# retain their dashboard support, including opening the dashboard as a file.
+if not store.light_home():
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+
+def _light_server(request: Request):
+    server = getattr(request.app.state, "light", None)
+    if not store.light_home() or server is None:
+        raise HTTPException(404)
+    return server
+
+
+def _local_request(request: Request) -> bool:
+    server = getattr(request.app.state, "light", None)
+    if server is None or request.scope.get("scheme") != "http":
+        return False
+    origin = server.origin
+    if not re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", origin):
+        return False
+    if request.headers.getlist("host") != [origin.removeprefix("http://")]:
+        return False
+    if any(site not in {"none", "same-origin"} for site in request.headers.getlist("sec-fetch-site")):
+        return False
+    origins = request.headers.getlist("origin")
+    return origins == [origin] or (not origins and request.method in {"GET", "HEAD"})
+
+
+def _protect_light(response: Response, request: Request):
+    for name in tuple(response.headers):
+        if name.lower().startswith("access-control-"):
+            del response.headers[name]
+    if "origin" in request.headers:
+        response.headers["Access-Control-Allow-Origin"] = request.app.state.light.origin
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
+        "frame-src 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; "
+        "img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
+        + ("script-src 'self' 'unsafe-inline'" if request.url.path == "/advanced" else "script-src 'self'")
+    )
+
+
+def _light_asset(request, filename):
+    _light_server(request)
+    return FileResponse(Path(__file__).resolve().parents[1] / "dashboards" / filename)
+
+
+@app.get("/", include_in_schema=False)
+async def light_screen(request: Request):
+    return _light_asset(request, "light.html")
+
+
+@app.get("/advanced", include_in_schema=False)
+async def advanced_screen(request: Request):
+    return _light_asset(request, "index.html")
+
+
+@app.get("/light.js", include_in_schema=False)
+async def light_script(request: Request):
+    return _light_asset(request, "light.js")
+
+
+@app.get("/light.css", include_in_schema=False)
+async def light_style(request: Request):
+    return _light_asset(request, "light.css")
+
+
+@app.get("/light/status", include_in_schema=False)
+async def light_status(request: Request):
+    import llm_client
+
+    server = _light_server(request)
+    return {"configured": bool(llm_client.ANTHROPIC_API_KEY), "alternate": server.alternate}
+
+
+@app.post("/light/key", include_in_schema=False)
+async def light_key(request: Request):
+    import llm_client
+
+    server = _light_server(request)
+    # Never bind a credential to a validation model or return the input on error.
+    if request.headers.get("content-type", "").split(";")[0] != "text/plain":
+        raise HTTPException(415)
+    value = bytearray()
+    async for chunk in request.stream():
+        if len(value) + len(chunk) > 512:
+            raise HTTPException(413, "Revisa la longitud de la clave y vuelve a pegarla.")
+        value.extend(chunk)
+    if not re.fullmatch(rb"[!-~]{12,512}", value):
+        raise HTTPException(400, "Pega la clave completa de Anthropic sin espacios.")
+    key = value.decode("ascii")
+    if running:
+        raise HTTPException(409, "Espera a que termine el análisis para cambiar la clave.")
+    try:
+        server.vault.write(key)
+    except OSError:
+        raise HTTPException(503, "Comprueba el acceso al Administrador de credenciales de Windows.") from None
+    llm_client.ANTHROPIC_API_KEY = key
+    llm_client.reset_provider_clients()
+    return {"configured": True}
+
+
+@app.post("/light/close", include_in_schema=False)
+async def light_close(request: Request):
+    server = _light_server(request)
+    if running or (await workflow_run_state.get_run_state_posture())["active_run_count"]:
+        raise HTTPException(409, "Hay un análisis en curso. Espera a que termine antes de cerrar V4.")
+    server.should_exit = True
+    return {"closing": True}
 
 
 @app.exception_handler(store.ProjectWriteConflict)
@@ -191,9 +303,19 @@ async def project_store_unavailable(request: Request, exc: store.ProjectStoreUna
 
 @app.middleware("http")
 async def request_id_middleware(request: Request, call_next):
+    light = store.light_home() is not None
+    if light:
+        if not _local_request(request):
+            return Response(status_code=403)
+        if request.app.state.light.should_exit and request.method not in {"GET", "HEAD"}:
+            return JSONResponse(status_code=409, content={"detail": "V4 se está cerrando. Vuelve a abrirlo."})
+        if request.method == "POST" and request.url.path.rstrip("/").endswith(("/phase", "/run")):
+            return JSONResponse(status_code=409, content={"detail": "Confirma el envío en la vista sencilla."})
     request_id = _normalize_request_id(request.headers.get(REQUEST_ID_HEADER))
     response = await call_next(request)
     response.headers[REQUEST_ID_HEADER] = request_id
+    if light:
+        _protect_light(response, request)
     return response
 
 

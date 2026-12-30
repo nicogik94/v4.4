@@ -3916,6 +3916,7 @@ a:hover { text-decoration: underline; }
       <span class="pill"><span class="dot"></span>connecting…</span>
     </div>
     <div class="header-controls">
+      <a href="/" id="light-return" hidden>Vista sencilla</a>
       <input type="text" id="api-url" value="http://localhost:8000" placeholder="API URL" title="API base URL" aria-label="API base URL">
       <button class="btn btn-ghost btn-icon" id="btn-refresh" title="Refresh now" aria-label="Refresh now">↻</button>
     </div>
@@ -4102,6 +4103,12 @@ const API_BASE_STORAGE_KEY = "v4ApiBase";
 const normalizeApiBase = (value) => String(value || '').trim().replace(/\/$/, '');
 const defaultApiBase = () => (window.location.protocol === 'file:') ? 'http://localhost:8000' : window.location.origin;
 const resolveApiBase = () => {
+  if (window.location.pathname === '/advanced' && window.location.hostname === '127.0.0.1') {
+    document.getElementById('light-return').hidden = false;
+    document.getElementById('api-url').hidden = true;
+    document.getElementById('api-url').disabled = true;
+    return { url: window.location.origin, source: 'local' };
+  }
   const urlParams = new URLSearchParams(window.location.search);
   if (urlParams.has('api')) {
     const apiVal = normalizeApiBase(urlParams.get('api'));

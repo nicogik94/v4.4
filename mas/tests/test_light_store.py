@@ -4,6 +4,7 @@ import json
 import sqlite3
 from contextlib import closing
 from datetime import date, timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -187,14 +188,18 @@ def test_postgres_priority_and_no_transient_fallback(home, monkeypatch):
     assert not home.exists()
 
 
-def test_restart_with_http_client(home):
-    with TestClient(api.app) as browser:
+def test_restart_with_http_client(home, monkeypatch):
+    url_base = "http://127.0.0.1:8765"
+    server = SimpleNamespace(origin=url_base, should_exit=False)
+    monkeypatch.setattr(api.app.state, "light", server, raising=False)
+    settings = {"base_url": url_base, "headers": {"Origin": url_base}}
+    with TestClient(api.app, **settings) as browser:
         created = browser.post("/projects", json={"name": "Bosque", "brief": "¿Qué turno usar?"})
         assert created.status_code == 200, created.text
         url = "/projects/" + created.json()["project_id"]
         reply = browser.post(url + "/files", files={"file": ("color.txt", b"green paper", "text/plain")})
         assert reply.status_code == 200, reply.text
-    with TestClient(api.app) as browser:
+    with TestClient(api.app, **settings) as browser:
         saved = browser.get(url + "/state").json()
         assert saved["brief"] == "¿Qué turno usar?"
         assert saved["knowledge_layer"]["uploaded_files"][0]["filename"] == "color.txt"

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>V4 · Decisiones</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/light.css">
+  <script src="/light.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="wrap bar">
+      <strong class="brand"><span>V4</span> Decisiones</strong>
+      <nav aria-label="Aplicación">
+        <a href="/advanced">Vista avanzada</a>
+        <button class="quiet" id="quit">Cerrar V4</button>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap">
+    <p id="notice" role="status" hidden></p>
+    <section class="panel settings" aria-labelledby="key-heading">
+      <span class="eyebrow">Configuración</span>
+      <h1 id="key-heading">Conecta Claude</h1>
+      <p>Para analizar una decisión, V4 necesita una clave de la API de Anthropic. Se guardará en el Administrador de credenciales de Windows.</p>
+      <form id="key-form" autocomplete="off">
+        <label for="credential">Clave de Anthropic</label>
+        <input type="password" id="credential" required autocomplete="new-password" maxlength="512" spellcheck="false">
+        <p class="hint" id="key-state" role="status">Comprobando la configuración…</p>
+        <button class="primary">Guardar clave</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<job id="V4">
+  <script language="JScript"><![CDATA[
+// Windows Script Host provides the dialogs and the per-user shortcut.
+// This bootstrap is only needed before the isolated Python runtime exists.
+var shell = new ActiveXObject("WScript.Shell");
+var files = new ActiveXObject("Scripting.FileSystemObject");
+var root = files.GetParentFolderName(WScript.ScriptFullName);
+var envDir = root + "\\.venv";
+var target = envDir + "\\Scripts\\pythonw.exe";
+var entry = root + "\\scripts\\start_light.pyw";
+var desktop = shell.SpecialFolders("Desktop");
+var link = desktop + "\\V4.lnk";
+var runtime, shortcut;
+
+function quote(s) { return '"' + s + '"'; }
+function confirmStep(text) { return shell.Popup(text, 0, "Preparar V4", 65) === 1; }
+function stop(text) {
+    shell.Popup(text, 0, "Instalar V4", 48);
+    WScript.Quit(1);
+}
+function run(cmd) {
+    try { return shell.Run(cmd, 0, true) === 0; }
+    catch (error) { return false; }
+}
+function findPython() {
+    var options = ["py.exe -3.12",
+        quote(shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\\Programs\\Python\\Python312\\python.exe")),
+        "python.exe"];
+    var probe = " -IB -c " + quote("import sys; sys.exit(sys.version_info[:2] != (3, 12) or sys.maxsize < 2**32)");
+    for (var i = 0; i < options.length; i++) {
+        if (run(options[i] + probe)) return options[i];
+    }
+    return "";
+}
+
+try {
+    if (!files.FileExists(entry) || !files.FileExists(root + "\\mas\\requirements.lock.txt")) {
+        stop("Faltan archivos. Abre el instalador desde la carpeta completa de V4.");
+    }
+    if (root.indexOf("%") >= 0) stop("Guarda V4 en una carpeta sin el signo % y vuelve a intentarlo.");
+    if (files.FileExists(link) && shell.CreateShortcut(link).TargetPath.toLowerCase() !== target.toLowerCase()) {
+        stop("Ya tienes otro acceso llamado V4. Cambia el nombre del acceso anterior y vuelve a intentarlo.");
+    }
+    if (!confirmStep("V4 necesita Python 3.12 y sus dependencias. Se instalarán solo para este usuario. " +
+                     "Mantente conectado a Internet. La instalación puede tardar unos minutos. Al terminar verás un aviso.")) {
+        WScript.Quit(0);
+    }
+    shell.CurrentDirectory = root;
+    runtime = findPython();
+    if (!runtime) {
+        if (!confirmStep("Falta Python 3.12. Pulsa Aceptar para instalarlo con Windows (winget) y aceptar los acuerdos del instalador de Python.")) {
+            WScript.Quit(0);
+        }
+        run("winget.exe install --id Python.Python.3.12 --exact --scope user --source winget --silent --disable-interactivity --accept-package-agreements");
+        runtime = findPython();
+        if (!runtime) stop("Falta Python 3.12 de 64 bits. Instálalo desde python.org para tu usuario y vuelve a abrir este instalador.");
+    }
+    if (!run(runtime + " -IB " + quote(root + "\\mas\\scripts\\validate_requirements_lock.py"))) {
+        stop("No se pudo comprobar la lista de dependencias. Recupera los archivos originales con finales de línea LF.");
+    }
+    if (!run(runtime + " -IB -m venv " + quote(envDir))) {
+        stop("No se pudo preparar Python. Comprueba que puedes escribir en la carpeta de V4.");
+    }
+    var pip = quote(envDir + "\\Scripts\\python.exe") + " -IB -m pip --isolated --disable-pip-version-check ";
+    if (!run(pip + "install --only-binary=:all: -r " + quote(root + "\\mas\\requirements.lock.txt")) ||
+        !run(pip + "check") || !files.FileExists(target)) {
+        stop("No se pudieron instalar las dependencias. Comprueba la conexión a Internet y vuelve a abrir el instalador.");
+    }
+    shortcut = shell.CreateShortcut(link);
+    shortcut.TargetPath = target;
+    shortcut.Arguments = "-IB -X utf8 " + quote(entry);
+    shortcut.WorkingDirectory = root;
+    shortcut.Description = "V4";
+    shortcut.Save();
+    shell.Popup("Ya puedes abrir V4 con doble clic en el acceso del escritorio.", 0, "V4 listo", 64);
+} catch (error) {
+    stop("No se pudo preparar el acceso a V4. Comprueba el espacio disponible y el permiso para guardar en el escritorio.");
+}
+  ]]></script>
+</job>
