@@ -4,6 +4,7 @@ Replaces the in-memory `projects: dict` in api.py with a PostgreSQL-backed store
 Uses the existing `projects` table from sql/init.sql plus a new `state_snapshots` table
 that holds the full ProjectState as JSONB. Operator edits and checkpoints serialize on the same project row.
 
+V4_LIGHT_HOME selects a single-owner SQLite workspace without DATABASE_URL.
 In-memory storage is only for a deliberately unconfigured database. A configured
 project store must not acknowledge an operation while PostgreSQL is unavailable.
 """
@@ -11,9 +12,14 @@ from copy import deepcopy
 import os
 import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from typing import Optional
-from datetime import datetime
+from datetime import date, datetime, timezone
+from pathlib import Path
+import asyncio
+import hashlib
+import sqlite3
+import time
 
 from state import PhaseStatus, ProjectState
 from decision_objects import ensure_decision_objects
@@ -69,6 +75,205 @@ class ProjectWriteConflict(RuntimeError):
 
 class ProjectStoreUnavailable(RuntimeError):
     """A configured database cannot be replaced by process-local state."""
+
+
+def light_home() -> Path | None:
+    """Only the lightweight launcher opts in. Never mask a configured PG failure."""
+    root = os.environ.get("V4_LIGHT_HOME")
+    if DATABASE_URL or not root:
+        return None
+    path = Path(root)
+    if not path.is_absolute():
+        raise ProjectStoreUnavailable("The light data directory must be absolute.")
+    return path
+
+
+@contextmanager
+def light_db(*, write: bool = False):
+    """A short transaction. Never hold a write lock across a provider call."""
+    home = light_home()
+    if not home or _light_owner != home:
+        raise ProjectStoreUnavailable("Light storage has not been opened.")
+    try:
+        uri = (home / "v4.sqlite3").as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys = ON")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+            db.commit()
+    except sqlite3.Error as exc:
+        raise ProjectStoreUnavailable("Light storage is unavailable.") from exc
+
+
+_light_owner: Path | None = None
+
+
+def _initialize_light(home: Path) -> None:
+    with closing(sqlite3.connect(home / "v4.sqlite3")) as db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY, snapshot TEXT NOT NULL, updated INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS files (
+                project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+                file_id TEXT NOT NULL, sha256 TEXT NOT NULL, content BLOB NOT NULL,
+                PRIMARY KEY (project_id, file_id)
+            );
+            CREATE TABLE IF NOT EXISTS runs (
+                run_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                status TEXT NOT NULL, current_phase TEXT NOT NULL, created_at TEXT NOT NULL,
+                started_at TEXT, finished_at TEXT, heartbeat_at TEXT NOT NULL,
+                error_summary TEXT NOT NULL, code_version TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS one_active_run
+                ON runs(project_id) WHERE status IN ('queued', 'running');
+            CREATE TABLE IF NOT EXISTS prediction_ledgers (
+                project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                entries TEXT NOT NULL
+            );
+        """)
+        # We hold the process lease. No previous worker can still own these runs.
+        with db:
+            now = datetime.now(timezone.utc).isoformat()
+            active = db.execute(
+                "SELECT project_id, snapshot FROM runs JOIN projects ON projects.id = runs.project_id "
+                "WHERE status IN ('queued','running')"
+            ).fetchall()
+            for project_id, raw in active:
+                fields = json.loads(raw)
+                for key, status in fields.get("phase_status", {}).items():
+                    if status == PhaseStatus.RUNNING:
+                        fields["phase_status"][key] = PhaseStatus.FAILED.value
+                fields["_edit_revision"] = fields.get("_edit_revision", 0) + 1
+                db.execute("UPDATE projects SET snapshot = ? WHERE id = ?", (json.dumps(fields), project_id))
+            db.execute(
+                "UPDATE runs SET status='failed', finished_at=?, error_summary='Interrupted by shutdown' "
+                "WHERE status IN ('queued','running')", (now,),
+            )
+
+
+def backup_light(*, refresh: bool = False) -> None:
+    """Use SQLite's snapshot API, publish atomically, then keep seven daily files."""
+    home = light_home()
+    if not home or _light_owner != home:
+        return
+    output = home / "backups"
+    output.mkdir(exist_ok=True)
+    destination = output / f"v4-{date.today().isoformat()}.sqlite3"
+    if not refresh and destination.exists():
+        return
+    temporary = destination.with_suffix(".pending")
+    try:
+        with closing(sqlite3.connect((home / "v4.sqlite3").as_uri() + "?mode=ro", uri=True)) as source:
+            if not source.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
+                return
+            with closing(sqlite3.connect(temporary)) as copy:
+                source.backup(copy)
+                if copy.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                    raise sqlite3.DatabaseError("Invalid light backup.")
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    backups = sorted(output.glob("v4-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].sqlite3"))
+    for old in backups[:-7]:
+        old.unlink()
+
+
+async def _daily_backups(stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            await asyncio.to_thread(backup_light)
+        except (OSError, sqlite3.Error):
+            logger.warning("Daily light backup failed. Check disk space and permissions.")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=3600)
+        except TimeoutError:
+            pass
+
+
+@asynccontextmanager
+async def light_session():
+    global _light_owner
+    home = light_home()
+    if not home:
+        yield
+        return
+    home.mkdir(parents=True, exist_ok=True)
+    # A separate SQLite lock is released by Windows even on power loss. It
+    # does not lock the project database during a run or between requests.
+    with closing(sqlite3.connect(home / "owner.lock", timeout=0)) as lease:
+        try:
+            lease.execute("BEGIN EXCLUSIVE")
+            _initialize_light(home)
+        except sqlite3.Error as exc:
+            raise ProjectStoreUnavailable("Cannot open the light database exclusively.") from exc
+        _light_owner = home
+        stop = asyncio.Event()
+        task = asyncio.create_task(_daily_backups(stop))
+        try:
+            yield
+        finally:
+            stop.set()
+            try:
+                await task
+                await asyncio.to_thread(backup_light, refresh=True)
+            except (OSError, sqlite3.Error):
+                logger.warning("Light backup failed. Check disk space and permissions.")
+            finally:
+                _light_owner = None
+
+
+def _light_read(db, project_id: str) -> dict | None:
+    row = db.execute("SELECT snapshot FROM projects WHERE id = ?", (project_id,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def _light_write(db, state: ProjectState, *, controls_only: bool = False) -> None:
+    payload = state.model_dump(mode="json")
+    revision = state._edit_revision + int(not controls_only)
+    payload["_edit_revision"] = revision
+    db.execute(
+        "INSERT INTO projects(id, snapshot, updated) VALUES (?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET snapshot=excluded.snapshot, updated=excluded.updated",
+        (state.project_id, json.dumps(payload, ensure_ascii=False, allow_nan=False), time.time_ns()),
+    )
+    if controls_only:
+        return
+    stored = dict(db.execute("SELECT file_id, sha256 FROM files WHERE project_id=?", (state.project_id,)))
+    for file in state.knowledge_layer.uploaded_files if state.knowledge_layer else ():
+        checksum = stored.pop(file.file_id, None)
+        if checksum is None:
+            data = state._pending_uploads.get(file.file_id)
+            if data is None or hashlib.sha256(data).hexdigest() != file.checksum_sha256:
+                raise ProjectWriteConflict("Missing upload bytes.")
+            db.execute("INSERT INTO files VALUES (?, ?, ?, ?)",
+                       (state.project_id, file.file_id, file.checksum_sha256, data))
+        elif checksum != file.checksum_sha256:
+            raise ProjectWriteConflict("Upload checksum changed.")
+    db.executemany("DELETE FROM files WHERE project_id=? AND file_id=?",
+                   ((state.project_id, file_id) for file_id in stored))
+
+
+def _save_light(state: ProjectState, checkpoint: bool) -> None:
+    with light_db(write=True) as db:
+        fields = _light_read(db, state.project_id)
+        if fields is None and state._stored_policy_events is not None:
+            raise ProjectWriteConflict("This project was deleted.")
+        if fields is not None:
+            if state._stored_policy_events is None:
+                raise ProjectWriteConflict("This project already exists.")
+            _merge_operator_controls(state, fields)
+        changed = checkpoint and state._analysis_input_changed
+        result = _interrupted_checkpoint(_read_snapshot(fields), state) if changed else state
+        _light_write(db, result)
+    if changed:
+        raise ProjectWriteConflict("Analysis input changed before checkpoint.")
+    state._pending_uploads.clear()
+    state._stored_policy_events = len(state.policy_audit_log)
+    state._pending_failure_times.clear()
+    state._edit_revision += 1
 
 
 async def _project_pool():
@@ -147,6 +352,13 @@ async def _sync_controls(state: ProjectState, conn=None) -> dict | None:
     if state._stored_policy_events is None:
         return
     if conn is None:
+        if light_home():
+            with light_db() as db:
+                fields = _light_read(db, state.project_id)
+            if fields is None:
+                raise ProjectWriteConflict("This project was deleted.")
+            _merge_operator_controls(state, fields)
+            return fields
         current = _mem.get(state.project_id)
         if current is None:
             raise RuntimeError("Project controls unavailable.")
@@ -246,6 +458,14 @@ async def edit_operator_controls(project_id: str):
     """Read, edit and commit one authoritative snapshot. No provider I/O here."""
     pool = await _project_pool()
     if pool is None:
+        if light_home():
+            with light_db(write=True) as db:
+                fields = _light_read(db, project_id)
+                state = _read_snapshot(fields) if fields else None
+                yield state
+                if state is not None:
+                    _light_write(db, state, controls_only=True)
+            return
         current = _mem.get(project_id)
         if current is None:
             yield None
@@ -334,6 +554,9 @@ async def save(
     pool = await _project_pool()
     if pool is None:
         await lock_active_workflow(None, state.project_id)
+        if light_home():
+            _save_light(state, checkpoint or pending_acceptance is not None)
+            return
         await _sync_controls(state)
         changed = checkpoint and state._analysis_input_changed
         result = _interrupted_checkpoint(_mem[state.project_id].model_copy(deep=True), state) if changed else state
@@ -439,6 +662,14 @@ def _read_snapshot(fields: dict) -> ProjectState:
 
 async def load(project_id: str) -> Optional[ProjectState]:
     """Return an independent working copy. Other processes can edit controls."""
+    if light_home():
+        with light_db() as db:
+            fields = _light_read(db, project_id)
+        if not fields:
+            return None
+        state = _read_snapshot(fields)
+        ensure_decision_objects(state, trigger="store.load:sqlite")
+        return state
     if not DATABASE_URL and project_id in _mem:
         state = _mem[project_id].model_copy(deep=True)
         state._stored_policy_events = len(state.policy_audit_log)
@@ -470,6 +701,13 @@ async def load(project_id: str) -> Optional[ProjectState]:
 async def list_all() -> list[ProjectState]:
     pool = await _project_pool()
     if pool is None:
+        if light_home():
+            with light_db() as db:
+                states = [_read_snapshot(json.loads(row[0])) for row in
+                          db.execute("SELECT snapshot FROM projects ORDER BY updated DESC")]
+            for state in states:
+                ensure_decision_objects(state, trigger="store.list_all:sqlite")
+            return states
         states = [item.model_copy(deep=True) for item in _mem.values()]
         for state in states:
             state._stored_policy_events = len(state.policy_audit_log)
@@ -496,6 +734,9 @@ async def list_all() -> list[ProjectState]:
 async def delete(project_id: str) -> bool:
     pool = await _project_pool()
     if pool is None:
+        if light_home():
+            with light_db(write=True) as db:
+                return db.execute("DELETE FROM projects WHERE id=?", (project_id,)).rowcount == 1
         _mem.pop(project_id, None)
         return True
     async with pool.acquire() as conn:

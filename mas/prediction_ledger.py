@@ -70,10 +70,12 @@ Lifecycle (persisted as ``outcomes`` rows, sql/v65)
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import re
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
@@ -907,6 +909,36 @@ def _jsonable(row: dict[str, Any], today: date) -> dict[str, Any]:
     return out
 
 
+@contextmanager
+def _local_rows(project_id: str | None = None, *, write: bool = False):
+    """Keep the same prediction lifecycle in transient and SQLite sessions."""
+    import store
+
+    if not store.light_home():
+        yield _memory_rows
+        return
+    with store.light_db(write=write) as db:
+        sql = "SELECT project_id, entries FROM prediction_ledgers"
+        records = db.execute(sql) if project_id is None else db.execute(
+            sql + " WHERE project_id=?", (project_id,)
+        )
+        projects = {key: json.loads(payload) for key, payload in records}
+        for rows in projects.values():
+            for row in rows.values():
+                row["due_date"] = date.fromisoformat(row["due_date"])
+                for name in ("created_at", "expired_at", "superseded_at", "resolution_date"):
+                    if row.get(name):
+                        row[name] = datetime.fromisoformat(row[name])
+        yield projects
+        if write:
+            for key, rows in projects.items():
+                entries = json.dumps(rows, default=_iso, allow_nan=False)
+                db.execute(
+                    "INSERT INTO prediction_ledgers VALUES (?, ?) "
+                    "ON CONFLICT(project_id) DO UPDATE SET entries=excluded.entries", (key, entries),
+                )
+
+
 async def _pool():
     import store
 
@@ -946,7 +978,8 @@ async def sync_predictions(state: Any, *, pool: Any = None) -> dict[str, Any]:
             from runtime.run_state import lock_active_workflow
 
             await lock_active_workflow(None, project_id)
-            result = _memory_sync(project_id, predictions, keep_keys, ledger)
+            with _local_rows(project_id, write=True) as projects:
+                result = _local_sync(project_id, predictions, keep_keys, ledger, projects)
         else:
             result = await _pg_sync(pool, project_id, predictions, keep_keys, ledger)
     except Exception as exc:
@@ -1029,11 +1062,12 @@ async def withdraw_predictions(state: Any, *, reason: str, pool: Any = None) -> 
         if pool is None:
             await lock_active_workflow(None, project_id)
             superseded = []
-            for key, row in _memory_rows.get(project_id, {}).items():
-                if row["status"] == STATUS_PENDING:
-                    row["status"] = STATUS_SUPERSEDED
-                    row["superseded_at"] = datetime.now(timezone.utc)
-                    superseded.append(key)
+            with _local_rows(project_id, write=True) as local_rows:
+                for key, row in local_rows.get(project_id, {}).items():
+                    if row["status"] == STATUS_PENDING:
+                        row["status"] = STATUS_SUPERSEDED
+                        row["superseded_at"] = datetime.now(timezone.utc)
+                        superseded.append(key)
         else:
             async with _acquire(pool) as conn, conn.transaction():
                 await lock_active_workflow(conn, project_id)
@@ -1072,10 +1106,11 @@ def _event_payload(prediction: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _memory_sync(
-    project_id: str, predictions: list[dict[str, Any]], keep_keys: list[str], ledger: dict[str, Any]
+def _local_sync(
+    project_id: str, predictions: list[dict[str, Any]], keep_keys: list[str], ledger: dict[str, Any],
+    projects: dict[str, dict[str, dict[str, Any]]],
 ) -> dict[str, Any]:
-    rows = _memory_rows.setdefault(project_id, {})
+    rows = projects.setdefault(project_id, {})
     build = ledger.get("build") or {}
     created, reinstated, updated, superseded = [], [], [], []
     previous: dict[str, dict[str, Any]] = {}
@@ -1149,7 +1184,8 @@ def _memory_sync(
             row["superseded_at"] = datetime.now(timezone.utc)
             superseded.append(key)
     return {
-        "backend": "memory", "created": created, "reinstated": reinstated, "updated": updated,
+        "backend": "memory" if projects is _memory_rows else "sqlite",
+        "created": created, "reinstated": reinstated, "updated": updated,
         "superseded": superseded, "skipped_manual": [], "previous": previous,
     }
 
@@ -1270,23 +1306,24 @@ async def resolve_prediction(
     today = today or date.today()
     pool = pool if pool is not None else await _pool()
     if pool is None:
-        row = next(
-            (r for r in _memory_rows.get(project_id, {}).values() if r["id"] == str(prediction_id)),
-            None,
-        )
-        if row is None:
-            raise PredictionNotFound(prediction_id)
-        if row["status"] not in RESOLVABLE_STATUSES:
-            raise PredictionNotResolvable(row["status"])
-        row.update(
-            status=STATUS_RESOLVED,
-            realized=bool(realized),
-            realized_value=realized_value,
-            notes=notes,
-            recorded_by=recorded_by,
-            resolution_date=datetime.now(timezone.utc),
-        )
-        resolved = dict(row)
+        with _local_rows(project_id, write=True) as local_rows:
+            row = next(
+                (r for r in local_rows.get(project_id, {}).values() if r["id"] == str(prediction_id)),
+                None,
+            )
+            if row is None:
+                raise PredictionNotFound(prediction_id)
+            if row["status"] not in RESOLVABLE_STATUSES:
+                raise PredictionNotResolvable(row["status"])
+            row.update(
+                status=STATUS_RESOLVED,
+                realized=bool(realized),
+                realized_value=realized_value,
+                notes=notes,
+                recorded_by=recorded_by,
+                resolution_date=datetime.now(timezone.utc),
+            )
+            resolved = dict(row)
     else:
         if not (_is_uuid(project_id) and _is_uuid(prediction_id)):
             raise PredictionNotFound(prediction_id)
@@ -1333,8 +1370,9 @@ async def list_predictions(
         raise ValueError(f"unknown status filter {status!r}")
     pool = pool if pool is not None else await _pool()
     if pool is None:
-        projects = [project_id] if project_id else list(_memory_rows)
-        rows = [dict(r) for p in projects for r in _memory_rows.get(p, {}).values()]
+        with _local_rows(project_id) as local_rows:
+            projects = [project_id] if project_id else list(local_rows)
+            rows = [dict(r) for p in projects for r in local_rows.get(p, {}).values()]
     else:
         if project_id is not None and not _is_uuid(project_id):
             return []
@@ -1373,13 +1411,14 @@ async def expire_overdue_predictions(
     pool = pool if pool is not None else await _pool()
     if pool is None:
         expired: list[dict[str, Any]] = []
-        for project_id, rows in _memory_rows.items():
-            for row in rows.values():
-                if row["status"] == STATUS_PENDING and row["due_date"] < today:
-                    if not dry_run:
-                        row["status"] = STATUS_EXPIRED
-                        row["expired_at"] = datetime.now(timezone.utc)
-                    expired.append({"id": row["id"], "project_id": project_id, "prediction_key": row["prediction_key"]})
+        with _local_rows(write=not dry_run) as local_rows:
+            for project_id, rows in local_rows.items():
+                for row in rows.values():
+                    if row["status"] == STATUS_PENDING and row["due_date"] < today:
+                        if not dry_run:
+                            row["status"] = STATUS_EXPIRED
+                            row["expired_at"] = datetime.now(timezone.utc)
+                        expired.append({"id": row["id"], "project_id": project_id, "prediction_key": row["prediction_key"]})
     elif dry_run:
         async with _acquire(pool) as conn:
             records = await conn.fetch(
@@ -1423,18 +1462,19 @@ async def due_summary(*, today: Optional[date] = None, pool: Any = None) -> dict
     pool = pool if pool is not None else await _pool()
     projects: list[dict[str, Any]] = []
     if pool is None:
-        for project_id, rows in _memory_rows.items():
-            due = [
-                row for row in rows.values()
-                if row["status"] == STATUS_EXPIRED or (row["status"] == STATUS_PENDING and row["due_date"] < today)
-            ]
-            if due:
-                projects.append({
-                    "project_id": project_id,
-                    "overdue": sum(1 for row in due if row["status"] == STATUS_PENDING),
-                    "expired": sum(1 for row in due if row["status"] == STATUS_EXPIRED),
-                    "oldest_due_date": min(row["due_date"] for row in due),
-                })
+        with _local_rows() as local_rows:
+            for project_id, rows in local_rows.items():
+                due = [
+                    row for row in rows.values()
+                    if row["status"] == STATUS_EXPIRED or (row["status"] == STATUS_PENDING and row["due_date"] < today)
+                ]
+                if due:
+                    projects.append({
+                        "project_id": project_id,
+                        "overdue": sum(1 for row in due if row["status"] == STATUS_PENDING),
+                        "expired": sum(1 for row in due if row["status"] == STATUS_EXPIRED),
+                        "oldest_due_date": min(row["due_date"] for row in due),
+                    })
     else:
         async with _acquire(pool) as conn:
             projects = [dict(r) for r in await conn.fetch(_DUE_SUMMARY_SQL, today)]

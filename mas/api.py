@@ -2,8 +2,7 @@
 v4 Multi-Agent System — REST API (v4.4)
 Endpoints: create project, run workflow, get status, run single phase, get phase output.
 
-v4.1: state persisted via store.py (PostgreSQL JSONB) — falls back to in-memory
-if DATABASE_URL is unset. Langfuse tracing wired via observability.py.
+store.py provides PostgreSQL, lightweight SQLite and transient test backends.
 """
 import asyncio
 import json
@@ -151,17 +150,18 @@ async def lifespan(app: FastAPI):
     logger.info("🚀 v4 Multi-Agent Workflow API starting")
     if observability.enabled():
         logger.info("📊 Langfuse tracing: ON")
-    await store._get_pool()  # warm pool
-    # Daily decision-ledger run (expire overdue predictions, refresh priors).
-    # None unless MAS_LEDGER_DAILY_JOB_ENABLED and DATABASE_URL are set.
-    ledger_task = ledger_scheduler.start()
-    yield
-    # Wait for the task to end, and release its advisory lock, before the
-    # pool it uses is closed.
-    await ledger_scheduler.stop(ledger_task)
-    await store.close()
-    observability.flush()
-    logger.info("🛑 Shutting down")
+    async with store.light_session():
+        await store._get_pool()  # warm pool
+        # Daily decision-ledger run (expire overdue predictions, refresh priors).
+        # None unless MAS_LEDGER_DAILY_JOB_ENABLED and DATABASE_URL are set.
+        ledger_task = ledger_scheduler.start()
+        yield
+        # Wait for the task to end, and release its advisory lock, before the
+        # pool it uses is closed.
+        await ledger_scheduler.stop(ledger_task)
+        await store.close()
+        observability.flush()
+        logger.info("🛑 Shutting down")
 
 
 app = FastAPI(
@@ -1092,7 +1092,7 @@ async def run_full_workflow(project_id: str, background_tasks: BackgroundTasks, 
         raise HTTPException(409, "Analysis changed. Review the pending phases before running.")
 
     acquisition = await _acquire_project_run(project_id)
-    if acquisition.durable:
+    if acquisition.durable and not store.light_home():
         try:
             await workflow_queue.enqueue_workflow_job(acquisition.run.run_id, project_id)
         except workflow_queue.WorkflowQueueError as exc:

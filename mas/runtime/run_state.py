@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import asyncio
 import logging
@@ -165,7 +165,7 @@ async def lock_active_workflow(conn, project_id: str | None = None) -> str | Non
         raise WorkflowRunStateError("Workflow project mismatch.")
     if conn is None:
         # A database outage must not turn a durable write into a memory write.
-        run = _memory_runs.get(run_id)
+        run = await get_workflow_run(run_id) if store.light_home() else _memory_runs.get(run_id)
         active = run and run.project_id == expected and run.status in ACTIVE_RUN_STATUSES
     else:
         active = await conn.fetchval(
@@ -187,6 +187,18 @@ async def create_workflow_run(project_id: str, *, code_version: str | None = Non
     version = code_version or APP_VERSION or "unknown"
     pool = await _get_ready_pool()
     if pool is None:
+        if store.light_home():
+            with store.light_db(write=True) as db:
+                active = _light_active(db, project_id)
+                if active:
+                    return WorkflowRunAcquisition(created=False, run=active, durable=True)
+                run = _new_run(project_id, version)
+                db.execute(
+                    "INSERT INTO runs VALUES (:run_id, :project_id, :status, :current_phase, :created_at, "
+                    ":started_at, :finished_at, :heartbeat_at, :error_summary, :code_version)",
+                    asdict(run),
+                )
+                return WorkflowRunAcquisition(created=True, run=run, durable=True)
         return _create_memory_run(project_id, version)
 
     async with pool.acquire() as conn:
@@ -218,6 +230,9 @@ async def has_active_project_run(project_id: str) -> bool:
 async def get_active_project_run(project_id: str) -> WorkflowRunRecord | None:
     pool = await _get_ready_pool()
     if pool is None:
+        if store.light_home():
+            with store.light_db() as db:
+                return _light_active(db, project_id)
         active_id = _memory_active_by_project.get(project_id)
         if not active_id:
             return None
@@ -234,6 +249,10 @@ async def get_active_project_run(project_id: str) -> WorkflowRunRecord | None:
 async def get_workflow_run(run_id: str) -> WorkflowRunRecord | None:
     pool = await _get_ready_pool()
     if pool is None:
+        if store.light_home():
+            with store.light_db() as db:
+                row = db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                return WorkflowRunRecord(**row) if row else None
         return _memory_runs.get(run_id)
 
     async with pool.acquire() as conn:
@@ -338,6 +357,8 @@ async def recover_stale_active_runs(
             message="Workflow run-state recovery failed; see server logs.",
         )
     if pool is None:
+        if store.light_home():
+            return _light_recovery_status(threshold)
         stale_count = _memory_stale_active_count(threshold, excluded)
         return WorkflowRunRecoveryResult(
             status="degraded",
@@ -439,6 +460,8 @@ async def recover_stale_project_run(
             message="Workflow run-state recovery failed; see server logs.",
         )
     if pool is None:
+        if store.light_home():
+            return _light_recovery_status(threshold)
         return WorkflowRunRecoveryResult(
             status="degraded",
             durable=False,
@@ -506,19 +529,25 @@ async def get_run_state_posture(
             "message": "Workflow run-state table is unavailable; see server logs.",
         }
     if pool is None:
+        light = store.light_home() is not None
+        if light:
+            with store.light_db() as db:
+                active_count = db.execute(
+                    "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running')"
+                ).fetchone()[0]
         return {
-            "status": "degraded",
-            "durable_run_state_active": False,
-            "workflow_run_tracking": "process_local",
-            "cross_process_run_guard_enabled": False,
-            "active_run_count": _memory_active_count(),
-            "stale_recovery_available": False,
+            "status": "ok" if light else "degraded",
+            "durable_run_state_active": light,
+            "workflow_run_tracking": "durable_sqlite" if light else "process_local",
+            "cross_process_run_guard_enabled": light,
+            "active_run_count": active_count if light else _memory_active_count(),
+            "stale_recovery_available": light,
             "stale_active_run_count": recovery.stale_active_run_count,
             "last_recovery_check_status": recovery.status,
             "recovered_count": recovery.recovered_count,
             "stale_after_seconds": threshold,
             "local_running_count": local_running_count,
-            "message": "Workflow run state is process-local because Postgres is unavailable.",
+            "message": recovery.message if light else "Workflow run state is process-local because Postgres is unavailable.",
         }
 
     active_count = 0
@@ -778,6 +807,21 @@ async def _update_run(
 ) -> WorkflowRunRecord | None:
     pool = await _get_ready_pool()
     if pool is None:
+        if store.light_home():
+            with store.light_db(write=True) as db:
+                now = _now_iso()
+                updated = db.execute(
+                    "UPDATE runs SET status=COALESCE(?, status), current_phase=COALESCE(?, current_phase), "
+                    "error_summary=COALESCE(?, error_summary), started_at=COALESCE(started_at, ?), "
+                    "finished_at=COALESCE(?, finished_at), heartbeat_at=COALESCE(?, heartbeat_at) "
+                    "WHERE run_id=? AND status IN ('queued','running')",
+                    (status, current_phase, error_summary, now if set_started else None,
+                     now if set_finished else None, now if touch_heartbeat else None, run_id),
+                )
+                if not updated.rowcount:
+                    return None
+                row = db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                return WorkflowRunRecord(**row)
         return _update_memory_run(
             run_id,
             status=status,
@@ -824,14 +868,22 @@ async def _update_run(
     return _row_to_record(row) if row else None
 
 
-def _create_memory_run(project_id: str, code_version: str) -> WorkflowRunAcquisition:
-    active_id = _memory_active_by_project.get(project_id)
-    if active_id:
-        active = _memory_runs.get(active_id)
-        if active and active.status in ACTIVE_RUN_STATUSES:
-            return WorkflowRunAcquisition(created=False, run=active, durable=False)
+def _light_recovery_status(threshold: int) -> WorkflowRunRecoveryResult:
+    return WorkflowRunRecoveryResult(
+        status="ok", durable=True, recovered_count=0, stale_active_run_count=0,
+        stale_after_seconds=threshold, message="SQLite recovers interrupted runs at exclusive startup.",
+    )
 
-    run = WorkflowRunRecord(
+
+def _light_active(db, project_id: str) -> WorkflowRunRecord | None:
+    row = db.execute(
+        "SELECT * FROM runs WHERE project_id=? AND status IN ('queued','running')", (project_id,),
+    ).fetchone()
+    return WorkflowRunRecord(**row) if row else None
+
+
+def _new_run(project_id: str, code_version: str) -> WorkflowRunRecord:
+    return WorkflowRunRecord(
         run_id=str(uuid.uuid4()),
         project_id=project_id,
         status="queued",
@@ -843,6 +895,16 @@ def _create_memory_run(project_id: str, code_version: str) -> WorkflowRunAcquisi
         error_summary="",
         code_version=code_version,
     )
+
+
+def _create_memory_run(project_id: str, code_version: str) -> WorkflowRunAcquisition:
+    active_id = _memory_active_by_project.get(project_id)
+    if active_id:
+        active = _memory_runs.get(active_id)
+        if active and active.status in ACTIVE_RUN_STATUSES:
+            return WorkflowRunAcquisition(created=False, run=active, durable=False)
+
+    run = _new_run(project_id, code_version)
     _memory_runs[run.run_id] = run
     _memory_active_by_project[project_id] = run.run_id
     return WorkflowRunAcquisition(created=True, run=run, durable=False)
