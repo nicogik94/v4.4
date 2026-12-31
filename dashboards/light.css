@@ -119,7 +119,18 @@ details[open] { padding-bottom: 14px; }
 .risk-line select { width: auto; background: #eef5f1; color: #135647; padding: 6px 8px; font-weight: 600; font-size: .875rem; border-color: #d3e6db; }
 .hint, .fine summary { font-size: .86rem; color: var(--muted); }
 p.hint { margin: 7px 0; }
-#upload-box { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+#upload-box {
+  display: flex; gap: 5px 18px; align-items: center; justify-content: center; flex-wrap: wrap;
+  border: 1px dashed #98b8ad; border-radius: 12px; background: #f6faf8; padding: 13px;
+}
+#upload-box.drag { outline: 2px solid var(--accent); background: var(--wash); }
+#upload-box span { width: 100%; text-align: center; }
+#choose-folder { margin-block: 12px 6px; }
+#matches { overflow-y: auto; max-height: 38vh; }
+#upload-status { white-space: pre-line; }
+#files { max-height: 160px; overflow-y: auto; scrollbar-gutter: stable; }
+#files small.caution { color: #824216; font-size: .88rem; }
+#files:empty { margin: 0; }
 #follow { margin-top: 24px; padding-top: 22px; border-top: 1px solid var(--edge); }
 .rows { list-style: none; padding: 0; margin-top: 12px; }
 .rows li + li { border-top: 1px solid var(--edge); }
@@ -128,7 +139,10 @@ p.hint { margin: 7px 0; }
 .rows button:hover { text-decoration: underline; }
 .rows small { display: block; font-weight: 400; font-size: .81rem; color: var(--muted); margin-top: 4px; }
 #files li { display: flex; align-items: center; gap: 18px; padding: 10px 0; }
-#files li > div { flex: 1; }
+#files li > div { flex: 1; min-width: 0; }
+#files div { font-weight: 600; }
+#files li .text { padding: 5px 6px; }
+#files small:not(.caution) { display: inline; padding-left: 10px; }
 #files button { width: auto; flex-shrink: 0; }
 .summary { background: var(--quiet); border-radius: 13px; padding: 18px; }
 .summary h2, .prices h2 { font-size: .98rem; }
@@ -201,7 +215,9 @@ dialog .row { margin-bottom: 16px; }
   h1 + p { margin-block: 8px 15px; }
   #follow { margin-top: 12px; padding-top: 14px; }
   #featured label, #extra-questions { margin-top: 9px; }
+  #files { max-height: 122px; margin-top: 6px; }
   #files li { padding-block: 4px; }
+  #upload-box { padding-block: 9px; }
   .summary { padding: 12px 16px; }
   .prices { margin-block: 14px 6px; }
   .reason { margin-top: 12px; }

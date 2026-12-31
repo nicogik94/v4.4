@@ -54,4 +54,4 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: playwright==1.59.0
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -IB -X utf8 tests/light_browser.py --channel msedge --cycles 1
+          python -IB -X utf8 tests/light_browser.py --channel msedge --cycles 20

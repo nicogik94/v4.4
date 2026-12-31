@@ -114,7 +114,11 @@ def ingest_uploaded_file(
         light = store.light_home() is not None
         storage_ref = (f"sqlite:{file_id}" if light else
                        _store_upload_bytes(state.project_id, file_id, filename, content))
-        parsed = parse_upload_bytes(filename, media_type, content, sheet_name=sheet_name)
+        parsed = parse_upload_bytes(
+            filename, media_type, content, sheet_name=sheet_name, check_coverage=light,
+        )
+        if light and parsed.file_kind == "table" and not parsed.row_count:
+            raise UploadParseError("No readable data rows.")
         role_value = _normalize_role(role)
         layer = ensure_knowledge_layer(state)
         source = upsert_source_entry(
@@ -176,6 +180,7 @@ def ingest_uploaded_file(
             parser_kind=parsed.parser_kind,
             status=FileParseStatus.COMPLETED,
             page_count=parsed.page_count,
+            read_issues=parsed.read_issues,
             row_count=parsed.row_count,
             sheet_count=parsed.sheet_count,
             sheet_name=parsed.sheet_name,
