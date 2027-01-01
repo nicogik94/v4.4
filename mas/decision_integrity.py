@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from decision_economics import compare_costs
 from dataclasses import dataclass
 from typing import Any
 
@@ -852,16 +853,23 @@ def option_review(state: Any) -> dict:
     """Recompute eligibility from operator inputs, never from a model score."""
     comparison = getattr(state, "comparison", None)
     eligible, failed, pending = [], {}, {}
+    economics = compare_costs(comparison, _report_language(state) == "es-MX") if comparison and comparison.economics else None
     for option in comparison.options if comparison else ():
         rejected = [item.name for item in option.requirements if item.status == "failed"]
         missing = [item.name for item in option.requirements if item.status != "met"]
+        if economics:
+            deadline = "Plazo máximo" if _report_language(state) == "es-MX" else "Deadline"
+            if option.name in economics["failed"]:
+                rejected.append(deadline)
+            if option.name in economics["pending"]:
+                missing.append(deadline)
         if rejected:
             failed[option.name] = rejected
         elif missing:
             pending[option.name] = missing
         else:
             eligible.append(option.name)
-    return {"eligible": eligible, "failed": failed, "pending": pending}
+    return {"eligible": eligible, "failed": failed, "pending": pending, "economics": economics}
 
 
 def comparison_summary(state: Any) -> str:
@@ -878,6 +886,8 @@ def comparison_summary(state: Any) -> str:
             lines.append(f"- {item.name} · {label}" + (f" · {item.evidence}" if item.evidence else ""))
     if comparison.owner:
         lines.append(("Responsable · " if es else "Owner · ") + comparison.owner)
+    if comparison.economics:
+        lines.append(compare_costs(comparison, es)["summary"])
     return "\n".join(lines)
 
 
@@ -933,7 +943,10 @@ def comparison_hold(state: Any, report: str) -> str:
         return ""
     result = option_review(state)
     selected = proposed_option(state, report)
-    if selected in result["eligible"] and not result["pending"]:
+    calculation = result["economics"]
+    if selected in result["eligible"] and not result["pending"] and (
+        not calculation or calculation["winner"] == selected
+    ):
         return ""
     es = _report_language(state) == "es-MX"
     reasons = []
@@ -946,7 +959,12 @@ def comparison_hold(state: Any, report: str) -> str:
     if result["eligible"]:
         labels = ", ".join(result["eligible"])
         reasons.append(("Siguen en evaluación · " if es else "Still under review · ") + labels + ".")
-    if not result["pending"] and result["eligible"]:
+    if calculation:
+        reasons.append(calculation["explanation"])
+        if calculation["winner"] and calculation["winner"] != selected:
+            reasons.append("La propuesta no confirma la opción que cumple el criterio económico. Revisa la diferencia."
+                           if es else "The proposal does not confirm the economic result. Review the difference.")
+    elif not result["pending"] and result["eligible"]:
         reasons.append("El informe no identifica una única opción admisible." if es
                        else "The report does not identify one admissible choice.")
     if es:
@@ -978,6 +996,13 @@ def apply_decision_integrity(state: Any) -> DecisionIntegrityReport:
     guarded = comparison_hold(state, strip_surfaced_section(original))
     if guarded:
         state.report = original = guarded
+    elif getattr(state, "comparison", None) and state.comparison.economics and original.strip():
+        es = _report_language(state) == "es-MX"
+        section = ("## Cálculo comparativo\n" if es else "## Cost calculation\n") + compare_costs(
+            state.comparison, es
+        )["summary"]
+        if section not in original:
+            state.report = original = original.rstrip() + "\n\n" + section
     before, after = _split_surfaced_section(original)
     stripped = before if after is None else _join_report_parts(before, after)
     if stripped != original:
@@ -1098,6 +1123,8 @@ def delivery_blocking_reasons(state: Any) -> list[str]:
             reasons.append("Unverified mandatory conditions require a decision hold.")
         elif not result["eligible"]:
             reasons.append("Every option fails at least one mandatory condition.")
+        elif result["economics"] and not result["economics"]["winner"]:
+            reasons.append("The cost comparison has no unique, verifiable winner.")
         elif comparison_hold(state, strip_surfaced_section(getattr(state, "report", ""))):
             reasons.append("No single eligible recommendation was verified.")
     return reasons + [

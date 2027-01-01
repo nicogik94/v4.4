@@ -63,6 +63,22 @@
             <div id="comparison" hidden>
               <div id="options"></div>
               <button id="add-option" class="text">+ Otra opción</button>
+              <label id="cost-choice"><input type="checkbox" id="compare-cost"> Elegir el menor costo neto dentro de un plazo</label>
+              <div id="cost-terms" hidden>
+                <p class="hint">Usa costos totales para la misma cantidad y calidad. Si falta un dato, déjalo en blanco. Usa cero solo si lo comprobaste.</p>
+                <div class="pair">
+                  <label>Plazo máximo<input id="deadline" inputmode="decimal"></label>
+                  <label>Unidad de tiempo<select id="time-unit"><option value="day">Días</option><option value="hour">Horas</option><option value="week">Semanas</option></select></label>
+                </div>
+                <label>Moneda común<input id="currency" maxlength="3" value="MXN"></label>
+                <div id="quotes" class="pair"></div>
+                <label><input type="checkbox" id="already-included"> Los costos ya descuentan el ahorro de tiempo</label>
+                <div class="pair" id="time-benefit">
+                  <label>Anticipo aprovechable<input id="usable-time" inputmode="decimal"></label>
+                  <label>Valor por unidad de tiempo<input id="time-value" inputmode="decimal"></label>
+                </div>
+                <p class="hint">Si adelantar dos días solo te permite aprovechar uno, escribe 1. Si adelantar la entrega no te aporta valor, escribe 0.</p>
+              </div>
               <label>Quién lo comprobará (opcional)<input id="owner" maxlength="80"></label>
               <button id="clear-options" class="text">Quitar comparación</button>
             </div>
@@ -76,6 +92,13 @@
                 <button class="text add-condition">+ Requisito indispensable</button>
                 <button class="text remove-option">Quitar opción</button>
               </div>
+            </fieldset>
+          </template>
+          <template id="quote-template">
+            <fieldset class="offer">
+              <legend></legend>
+              <label>Costo total<input class="cost" inputmode="decimal"></label>
+              <label>Tiempo necesario<input class="duration" inputmode="decimal"></label>
             </fieldset>
           </template>
           <template id="condition-template">
@@ -159,6 +182,7 @@
           <h1 tabindex="-1">Recomendación</h1>
           <p id="recommendation"></p>
           <div class="reason"><h2>Por qué</h2><p id="why"></p></div>
+          <details id="calculation" hidden><summary>Ver cálculo de costos y plazo</summary><p id="cost-detail"></p></details>
           <div class="reason"><h2>Qué cambiaría la decisión</h2><p id="change"></p></div>
           <div class="reason"><h2>Riesgos</h2><p id="risks"></p></div>
           <div class="reason action"><h2>Siguiente paso</h2><p id="action"></p></div>

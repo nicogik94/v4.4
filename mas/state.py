@@ -5,6 +5,7 @@ All project data flows through this typed state. Each agent reads scoped slices 
 from __future__ import annotations
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 from typing import Literal, Optional, Any, get_args, get_origin
+from decision_economics import CostComparison
 from datetime import datetime
 from enum import Enum
 import json
@@ -1354,9 +1355,12 @@ class DecisionOption(BaseModel, extra="forbid", str_strip_whitespace=True):
 class DecisionComparison(BaseModel, extra="forbid", str_strip_whitespace=True):
     options: list[DecisionOption] = Field(min_length=2, max_length=8)
     owner: str = Field(default="", max_length=80, pattern=r"^[^\x00-\x1f\x7f]*$")
+    economics: CostComparison | None = None
 
     @model_validator(mode="after")
     def distinct_names(self):
+        if self.economics is not None and len(self.options) != 2:
+            raise ValueError("Economic comparison requires exactly two offers")
         names = {" ".join(o.name.casefold().split()).rstrip(".") for o in self.options}
         if "" in names or len(names) != len(self.options):
             raise ValueError("Comparison options need distinct names")
