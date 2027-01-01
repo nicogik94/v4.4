@@ -84,6 +84,13 @@ def test_sample_size_does_not_prove_significance_and_terms_are_explained_once():
     text = client_simplify_text(raw)
     assert "decision quality indicator" in text and "evidence quality signal" not in text
     assert text.count("risk priority score") == 1
+    from report_quality import qualify_analytical_terms
+    assert qualify_analytical_terms("RPN RPN RPN 48") == "RPN 48"
+    assert qualify_analytical_terms("RPN 48 and RPN 51") == "RPN 48 and RPN 51"
+    assert normalize_export_text("RPN RPN RPN 48", audience="operator").strip() == "RPN=48, provisional risk estimate"
+    assert normalize_export_text("RPN 48 and RPN 51", audience="operator") == (
+        "RPN=48, provisional risk estimate and RPN=51, provisional risk estimate"
+    )
     assert "statistically meaningful" not in text and "exploratory" in text and "n=8" in text
     assert normalize_export_text(text).count("expected value of sample information") == 1
     assert "statistically meaningful" in normalize_export_text("n=80 is statistically meaningful.")

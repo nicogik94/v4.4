@@ -3329,6 +3329,7 @@ def _normalize_export_line(line: str, audience: str) -> str:
 
 def qualify_analytical_terms(value: str) -> str:
     """Clarify prose claims without treating a count as a significance test."""
+    value = re.sub(r"\bRPN(?:[ \t]+RPN)+\b", "RPN", value)
     value = re.sub(r"\bEVSI\b(?!\s*\((?:expected value|valor esperado))",
                    "EVSI (expected value of sample information)", value)
     value = re.sub(r"\brisk priority score(?:[ \t]*(?:[,:/·—-][ \t]*)?\(?risk priority score\)?)+",
