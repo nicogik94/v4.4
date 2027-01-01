@@ -55,7 +55,9 @@ def decision_report(state: ProjectState, *, include_web=True) -> str:
     return original
 
 
-def build_decision_brief(state: ProjectState) -> dict | None:
+def build_decision_brief(state: ProjectState, *, preserve_citations: bool = False) -> dict | None:
+    """Keep registered marker syntax only for the client export's citation resolver."""
+    from cdp.citation_format import EVIDENCE_CITATION_MARKER_REGEX
     from orchestrator import _decision_memo_headings
 
     report = decision_report(state, include_web=False)
@@ -100,7 +102,20 @@ def build_decision_brief(state: ProjectState) -> dict | None:
         for key in keys:
             lines = sections.get(key.casefold())
             if lines:
-                return public("\n".join(lines))
+                text = "\n".join(lines)
+                if not preserve_citations or "[Evidence:" not in text:
+                    return public(text)
+                # public() removes both the marker and IDs inside it. Protect
+                # complete markers from the filtered report, never raw IDs or
+                # fallback strategy text. Preserve their position by the claim.
+                markers = []
+
+                def protect(match):
+                    markers.append(match[0])
+                    return f"\x00{len(markers) - 1}\x00"
+
+                masked = re.sub(EVIDENCE_CITATION_MARKER_REGEX, protect, text.replace("\x00", ""))
+                return re.sub(r"\x00(\d+)\x00", lambda m: markers[int(m[1])], public(masked))
         return ""
 
     strategy = state.strategy

@@ -20,6 +20,34 @@ DECISION = "¿Conviene una tirada azul o verde para la feria del papel?"
 SECRET = "invented-credential-only"
 
 
+def exercise_quote_ownership(page):
+    """Changing the compared pair must never transfer a removed option's quote."""
+    page.locator("#compare-panel summary").click()
+    page.locator("#start-options").click()
+    names = page.locator("#options .option-name")
+    for i, name in enumerate(("Norte", "Sur")):
+        names.nth(i).fill(name)
+    compare = page.locator("#compare-cost")
+    compare.check()
+    for i, cost in enumerate(("106", "100")):
+        offer = page.locator("#quotes .offer").nth(i)
+        offer.locator(".cost").fill(cost)
+        offer.locator(".duration").fill(str(12 + 2 * i))
+    page.locator("#usable-time").fill("2")
+    compare.uncheck()
+    page.locator("#add-option").click()
+    names.nth(2).fill("Este")
+    page.locator(".remove-option").first.click()
+    compare.check()
+    assert page.locator("#quotes legend").all_text_contents() == ["Sur", "Este"]
+    data = page.evaluate("optionData()")
+    assert [o["name"] for o in data["options"]] == ["Sur", "Este"]
+    quotes = data["economics"]["quotes"]
+    assert [(q["cost"], q["duration"]) for q in quotes] == [("100", "14"), (None, None)]
+    assert data["economics"]["usable_time"] is None
+    page.locator("#clear-options").click()
+
+
 def exercise_draft_save(page, title):
     """Check the actual pending interval without using a timing delay."""
     origin = page.evaluate("location.origin")
@@ -357,6 +385,7 @@ def run_cycle(browser, folder, args, boots, number):
         page.locator("#more summary").click()
         page.locator("#name").fill(title)
         if number == 1:
+            exercise_quote_ownership(page)
             page.locator("#name").fill("Borrador de feria")
             exercise_draft_save(page, title)
         page.locator("#next").click()

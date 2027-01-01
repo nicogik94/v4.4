@@ -531,7 +531,9 @@ def _render_client_dossier(
         return _technology_readiness_client_dossier_markdown(state, warning=warning, citations=citations)
 
     quality = assess_report_quality_context(state)
-    sections = _extract_report_sections(state.report or "")
+    # Render the plan once in its own slot, not again as a child of e.g. Roadmap.
+    report, _ = _split_sprint0_plan(state.report or "")
+    sections = _extract_report_sections(report)
     lines = [
         "# Client Dossier",
         _client_project_metadata_line(state),
@@ -614,7 +616,7 @@ def _render_client_dossier(
     if state.comparison and state.report:
         # Keep the ordinary client evidence and disclosure filters. Only the
         # decision sections must never fall back to a superseded strategy.
-        brief = build_decision_brief(state)
+        brief = build_decision_brief(state, preserve_citations=True)
         section_bodies.update({
             "Recommended path": brief["recommendation"],
             "Why this is recommended": brief["why"],
@@ -2988,13 +2990,29 @@ def _client_open_questions(state: ProjectState) -> str:
     return "\n\n".join(parts) if parts else "No open assumptions or questions are recorded yet."
 
 
+def _split_sprint0_plan(markdown: str) -> tuple[str, str]:
+    """Detach the supplied plan, including subheadings, up to its next peer."""
+    rest, plan = [], []
+    level = 0
+    for line in markdown.splitlines():
+        heading = re.match(r"^(#{1,6})\s+(.+)$", line.strip())
+        if heading:
+            depth = len(heading[1])
+            if depth <= level:
+                level = 0
+            if _normalize_heading(heading[2]) == "sprint 0 evidence pack required":
+                level = depth
+                continue
+        (plan if level else rest).append(line)
+    return "\n".join(rest).strip(), "\n".join(plan).strip()
+
+
 def _project_evidence_plan(state: ProjectState, *, growth: bool) -> str:
     """Prefer the actual validation plan. Otherwise derive a short list from this case."""
-    supplied = _extract_report_sections(_client_report_body(state)).get(
-        _normalize_heading("Sprint 0 Evidence Pack Required"), ""
-    )
-    if supplied.strip():
-        return supplied.strip()
+    report = _client_report_body(state)
+    _, supplied = _split_sprint0_plan(report)
+    if supplied:
+        return _redact_unsafe_string(supplied)
     items = []
     for h in state.hypotheses or ():
         if str(h.status).upper() in {"REJECTED", "CLOSED", "RESOLVED"}:
@@ -3004,7 +3022,7 @@ def _project_evidence_plan(state: ProjectState, *, growth: bool) -> str:
         if signal:
             items.append(signal + (" · " + test if test else ""))
     if growth:
-        context = state.brief + " " + _client_report_body(state)
+        context = state.brief + " " + report
         for pattern, need in (
             (r"billing|revenue|facturac|ingresos", "billing/product metric reconciliation"),
             (r"retention|churn|cohort|retenci", "cohort retention curves"),
@@ -3022,7 +3040,8 @@ def _project_evidence_plan(state: ProjectState, *, growth: bool) -> str:
 
 def _client_sprint0_pack(quality, state: ProjectState) -> str:
     if not (quality.sparse_evidence or quality.evidence_warning):
-        return ""
+        _, supplied = _split_sprint0_plan(_client_report_body(state))
+        return ("### Sprint 0 Evidence Pack Required\n" + _redact_unsafe_string(supplied)) if supplied else ""
     return ("Sprint 0 evidence collection should validate the current recommendation before acting.\n\n"
             + _project_evidence_plan(state, growth=_requires_sparse_growth_decision_package(quality)))
 
@@ -3997,8 +4016,8 @@ def _prepend_evidence_maturity_badge(markdown: str, state: ProjectState, quality
 
 
 def _with_sparse_growth_decision_package(markdown: str, state: ProjectState) -> str:
-    source = _remove_markdown_section(markdown, "Decision Gates")
-    source = _remove_markdown_section(source, "Sprint 0 Evidence Pack Required")
+    source, _ = _split_sprint0_plan(markdown)
+    source = _remove_markdown_section(source, "Decision Gates")
     source = _remove_markdown_section(source, "Governance fallback if leadership overrides the diagnostic hold")
     source = _remove_markdown_section(source, "Spend Gate Owner and Enforcement")
     source = _remove_markdown_section(source, "What the team may do during Sprint 0")
