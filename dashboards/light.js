@@ -333,6 +333,7 @@ function formData() {
     project_name: $('name').value.trim() || brief.replace(/\s+/g, ' ').slice(0, 72),
     brief, data: $('data').value.trim(), output_language: $('language').value,
     report_mode: $('format').value,
+    confidential: $('confidential').checked,
     comparison: optionData(),
   };
 }
@@ -344,6 +345,8 @@ function loadForm(state = {}) {
   $('data').value = state.data || '';
   $('language').value = state.output_language || 'es-MX';
   $('format').value = state.report_mode || 'decision_memo_pilot_plan';
+  $('confidential').checked = state.confidential !== false;
+  $('web-search').checked = false;
   $('risk').value = state.risk_classification || 'minimal_risk';
   $('more').open = false;
   loadOptions(state.comparison);
@@ -736,6 +739,33 @@ $('folder-input').onchange = () => {
   filterNames();
 };
 
+function showWebChoice(data) {
+  const offer = data.web_offer;
+  $('web-option').hidden = !!data.confidential || !offer;
+  $('web-search').checked = false;
+  $('web-search').disabled = $('web-option').hidden;
+  $('web-preview').open = false;
+  $('web-question').textContent = offer?.question || '';
+  $('web-instructions').textContent = offer?.instructions || '';
+  $('web-hint').hidden = !$('web-option').hidden;
+  $('web-hint').textContent = data.confidential
+    ? 'Web bloqueada por confidencialidad. Puedes revisar la privacidad en Pregunta.'
+    : data.web ? 'El paso web ya se registró y no se repetirá.'
+    : 'Web desactivada. Se necesita presupuesto suficiente y que el paso de verificación siga pendiente.';
+  $('web-warning').textContent = offer
+    ? 'Claude usará solo tu pregunta para formular consultas públicas. Los buscadores pueden recibir esos términos. Hasta ' +
+      offer.limit + (offer.limit === 1 ? ' búsqueda. ' : ' búsquedas. ') +
+      'Reserva máxima de ' + money(offer.reserve) + ' dentro de tu tope.'
+    : '';
+  const updateCost = () => {
+    const selected = offer && $('web-search').checked;
+    $('cost-label').textContent = selected ? 'Estimación más reserva web' : 'Costo estimado';
+    $('cost').textContent = money(data.estimate + (selected ? offer.reserve : 0));
+  };
+  $('web-search').onchange = updateCost;
+  updateCost();
+}
+
 function showPreview(data) {
   info = data;
   complete = active = false;
@@ -763,7 +793,7 @@ function showPreview(data) {
   $('sensitive').hidden = !data.sensitive;
   $('risk-check').value = '';
   $('limit').value = data.cap.toFixed(2);
-  $('cost').textContent = money(data.estimate);
+  showWebChoice(data);
   $('consumed').textContent = (configured ? 'Clave guardada en Windows. ' : '') +
     (data.spent ? 'Usado hasta ahora ' + money(data.spent) + '. ' : '') +
     (data.reserved ? 'Reserva por respuestas sin confirmar ' + money(data.reserved) + '. Se descuenta del disponible.' : '');
@@ -787,11 +817,12 @@ $('risk-check').onchange = () => $('risk-check').setCustomValidity('');
 $('limit').oninput = () => $('limit').setCustomValidity('');
 
 function sameInput(a, b) {
-  return ['revision', 'name', 'brief', 'data', 'comparison', 'answers', 'sources', 'spent', 'reserved', 'done', 'estimate', 'sensitive']
+  return ['revision', 'name', 'brief', 'data', 'comparison', 'answers', 'sources', 'spent', 'reserved', 'done', 'estimate', 'sensitive', 'confidential', 'web_offer', 'web']
     .every(field => JSON.stringify(a[field]) === JSON.stringify(b[field]));
 }
 
 async function confirmReview() {
+  const searchLimit = !info.confidential && $('web-search').checked && info.web_offer?.limit;
   const cap = $('limit').valueAsNumber;
   const risk = info.sensitive ? $('risk-check').value : info.risk;
   if (!risk) {
@@ -818,7 +849,9 @@ async function confirmReview() {
   }
   $('run').disabled = true;
   try {
-    await request(path('/run'), { method: 'POST', headers: { 'X-V4-Review': token, 'X-V4-Risk': risk } });
+    const headers = { 'X-V4-Review': token, 'X-V4-Risk': risk };
+    if (searchLimit) headers['X-V4-Web-Search'] = String(searchLimit);
+    await request(path('/run'), { method: 'POST', headers });
     watch({ done: info.done, steps: info.steps });
   } catch (error) {
     $('run').disabled = false;
@@ -873,10 +906,38 @@ async function checkProgress() {
   }
 }
 
+function showWebSources(web) {
+  const list = $('web-sources');
+  list.replaceChildren();
+  $('web-evidence').hidden = !web;
+  $('web-evidence').open = !!web && web.status !== 'cited';
+  $('web-status').textContent = '';
+  if (!web) return;
+  const status = {
+    cited: 'Consulta las páginas originales antes de tomar una decisión. Fechas de consulta en UTC.',
+    no_citations: 'No se recibieron citas verificables.',
+    unavailable: 'No se pudo iniciar la búsqueda dentro de los límites.',
+    incomplete: 'Búsqueda incompleta. No se usaron citas parciales.',
+    started: 'Se interrumpió la búsqueda. V4 no la repetirá automáticamente.',
+  };
+  $('web-status').textContent = (web.used == null ? '' : 'Búsquedas realizadas · ' + web.used + ' de ' + web.limit + '. ') + status[web.status];
+  for (const source of web.sources) {
+    let address;
+    try { address = new URL(source.url); } catch { continue; }
+    if (!['http:', 'https:'].includes(address.protocol) || address.username || address.password) continue;
+    const item = node('li', '');
+    const link = node('a', source.title || address.hostname);
+    Object.assign(link, {href: address.href, target: '_blank', rel: 'noopener noreferrer', referrerPolicy: 'no-referrer'});
+    item.append(link, document.createTextNode(' · ' + address.hostname + ' · ' + source.accessed_on));
+    list.append(item);
+  }
+}
+
 function result(data) {
   complete = true;
   active = false;
   const summary = data.result;
+  showWebSources(data.confidential ? null : data.web);
   $('decision-details').hidden = !summary.details;
   $('decision-details').open = !!summary.disagreement;
   $('decision-context').textContent = summary.details || '';

@@ -230,7 +230,7 @@ def _light_read(db, project_id: str) -> dict | None:
     return json.loads(row[0]) if row else None
 
 
-def reserve_light_attempt(state: ProjectState, cost: float) -> None:
+def reserve_light_attempt(state: ProjectState, cost: float, *, web_review=None) -> None:
     """Hold the maximum outstanding cost before I/O without inventing usage.
 
     The next checkpoint replaces this disk-only hold with the worker's measured
@@ -240,6 +240,14 @@ def reserve_light_attempt(state: ProjectState, cost: float) -> None:
         fields = _light_read(db, state.project_id)
         if not fields or fields.get("_edit_revision") != state._edit_revision:
             raise ProjectWriteConflict("Project changed before dispatch.")
+        if web_review is not None:
+            # Atomic single-use marker survives process loss even if no response
+            # was recorded. A restart cannot issue another tool-enabled turn.
+            if (state.confidential or fields.get("confidential") is not False
+                    or fields.get("web_review") or fields.get("brief") != state.brief
+                    or state._web_limit != web_review.limit or state.web_review is not None):
+                raise ProjectWriteConflict("Web review is not available.")
+            fields["web_review"] = web_review.model_dump(mode="json")
         consumed = fields["budget_consumed"]
         confirmed = state.budget_consumed.get("total_cost_usd", 0.0)
         ceiling = confirmed + cost

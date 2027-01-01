@@ -62,7 +62,7 @@ from knowledge.citations import projected_citation
 from knowledge.retrieval import RetrievalEligibleItem, evaluate_phase_retrieval
 from monitoring_templates import monitoring_template_xlsx_bytes
 from state import REPORT_MODE_DECISION_MEMO_PILOT_PLAN, ProjectState
-from decision_brief import build_decision_brief, decision_report, has_final_memo
+from decision_brief import build_decision_brief, decision_report, has_final_memo, web_appendix
 from technology_readiness_workbook import (
     TECHNOLOGY_READINESS_WORKBOOK_PROFILE,
     technology_readiness_workbook_xlsx_bytes,
@@ -692,7 +692,7 @@ def build_operator_dossier_markdown(
     lines.extend(_quality_warning_blocks(state, quality, client=False))
     if has_final_memo(state):
         brief = build_decision_brief(state)
-        lines.extend([_redact_unsafe_string(state.project_name), _redact_unsafe_string(decision_report(state))])
+        lines.extend([_redact_unsafe_string(state.project_name), _redact_unsafe_string(decision_report(state, include_web=False))])
         if state.comparison:
             es = (state.report_output_language or state.output_language) == "es-MX"
             if brief["details"]:
@@ -1232,6 +1232,9 @@ def _finalize_export_markdown(
         value = _polish_client_report_citation_rendering(value)
         if citations is None:
             value += _citation_appendix_markdown(notes)
+    appendix = _redact_unsafe_string(web_appendix(state))
+    if appendix and appendix not in value:
+        value = value.rstrip() + "\n\n" + appendix
     return value
 
 
@@ -4439,7 +4442,7 @@ def _client_export_state(state: ProjectState) -> ProjectState:
     """Project only the report. Do not change stored metadata or operator views."""
     if not state.report:
         return state
-    checked = state.model_copy(update={"report": decision_report(state)}) if state.comparison else state
+    checked = state.model_copy(update={"report": decision_report(state, include_web=False)}) if state.comparison else state
     return state.model_copy(update={"report": _redact_unsafe_string(_client_report_body(checked))})
 
 

@@ -1367,6 +1367,34 @@ class DecisionComparison(BaseModel, extra="forbid", str_strip_whitespace=True):
         return self
 
 
+class WebSource(BaseModel, extra="forbid"):
+    """Attributed public citation, not a project upload or independently validated fact."""
+    url: str = Field(min_length=1, max_length=2048)
+    title: str = Field(max_length=240)
+    accessed_on: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    excerpt: str = Field(default="", max_length=150)
+
+    @field_validator("url")
+    @classmethod
+    def public_link(cls, value):
+        from urllib.parse import urlsplit
+
+        link = urlsplit(value)
+        if (link.scheme not in {"http", "https"} or not link.hostname or link.username is not None
+                or link.password is not None or link.port not in {None, 80, 443}
+                or re.search(r"[\s<>\\\x00-\x1f\x7f]", value)):
+            raise ValueError("Unsupported public citation")
+        return value
+
+
+class WebReview(BaseModel, extra="forbid"):
+    status: Literal["started", "cited", "no_citations", "unavailable", "incomplete"] = "started"
+    limit: int = Field(ge=1, le=10, strict=True)
+    used: int | None = Field(default=None, ge=0, le=10, strict=True)
+    cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    sources: list[WebSource] = Field(default_factory=list, max_length=100)
+
+
 class ProjectState(BaseModel):
     """The shared blackboard. All agents read from and write to this."""
     # Identity
@@ -1386,6 +1414,9 @@ class ProjectState(BaseModel):
     brief: str = ""
     data: str = ""
     comparison: Optional[DecisionComparison] = None
+    # Explicit public designation is not, by itself, permission to search.
+    confidential: bool = Field(default=True, strict=True)
+    web_review: WebReview | None = None
     ingestion_contract_version: str = LEGACY_CONTRACT_VERSION
     ingestion_source: str = DEFAULT_INGESTION_SOURCE
     ingestion_external_case_id: str = ""
@@ -1530,6 +1561,7 @@ class ProjectState(BaseModel):
     # Only full snapshot saves advance this revision. Operator-only changes
     # can still be reconciled into a working copy of the same revision.
     _edit_revision: int = PrivateAttr(default=0)
+    _web_limit: int = PrivateAttr(default=0)
     # Sticky on a detached copy, including changes observed between attempts.
     _analysis_input_changed: bool = PrivateAttr(default=False)
     # Usage accrued since this worker's last durable checkpoint. Never
