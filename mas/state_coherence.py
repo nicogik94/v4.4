@@ -97,6 +97,7 @@ def effective_input_payload(state: ProjectState) -> dict[str, Any]:
             "brief": state.brief,
             "operator_data": state.data,
             "project_type": state.project_type,
+            **({"comparison": _jsonable(state.comparison)} if getattr(state, "comparison", None) else {}),
         },
         "ingestion": {
             "contract_version": state.ingestion_contract_version,

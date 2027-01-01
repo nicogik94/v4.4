@@ -232,6 +232,7 @@ def _decision_integrity_signal(state: ProjectState) -> tuple[dict[str, Any], lis
     report = decision_integrity.build_decision_integrity_report(state)
     signal = {
         "available": True,
+        **({"options": decision_integrity.option_review(state)} if getattr(state, "comparison", None) else {}),
         "schema_version": report.schema_version,
         "sqi_finding_count": len(report.sqi_findings),
         "impossible_criterion_count": len(report.impossible_criteria),

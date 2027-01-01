@@ -2855,6 +2855,8 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
     else:
         prompt = builder(state)
 
+    prompt += decision_integrity.comparison_prompt(state, phase)
+
     # v4.2: fetch calibration hint from prior_snapshots (lazy import; fail-soft)
     calibration_hint = ""
     try:

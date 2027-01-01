@@ -56,6 +56,40 @@
               <label>Formato<select id="format"><option value="decision_memo_pilot_plan">Resumen ejecutivo</option><option value="standard">Informe estándar</option></select></label>
             </div>
           </details>
+          <details id="compare-panel">
+            <summary>Comparar opciones y requisitos <span class="hint">· Opcional</span></summary>
+            <p class="hint">Un requisito incumplido descarta esa opción. Si falta confirmarlo, V4 aplaza la decisión.</p>
+            <button id="start-options">Comparar dos opciones</button>
+            <div id="comparison" hidden>
+              <div id="options"></div>
+              <button id="add-option" class="text">+ Otra opción</button>
+              <label>Quién lo comprobará (opcional)<input id="owner" maxlength="80"></label>
+              <button id="clear-options" class="text">Quitar comparación</button>
+            </div>
+          </details>
+          <template id="option-template">
+            <fieldset class="option">
+              <legend></legend>
+              <label>Nombre de la opción<input class="option-name" maxlength="60" required></label>
+              <div class="requirements"></div>
+              <div class="row">
+                <button class="text add-condition">+ Requisito indispensable</button>
+                <button class="text remove-option">Quitar opción</button>
+              </div>
+            </fieldset>
+          </template>
+          <template id="condition-template">
+            <div class="condition">
+              <div class="pair">
+                <label>Requisito<input class="condition-name" required maxlength="140" placeholder="Ej. Entrega el viernes"></label>
+                <label>Estado<select class="condition-status">
+                  <option value="unknown">Sin confirmar</option><option value="met">Cumple</option><option value="failed">No cumple</option>
+                </select></label>
+              </div>
+              <label>Cómo lo sabes (opcional)<input class="condition-evidence" maxlength="220"></label>
+              <button class="text remove-condition">Quitar requisito</button>
+            </div>
+          </template>
           <div class="risk-line"><label for="risk">Riesgo de la decisión</label>
             <select id="risk"><option value="minimal_risk">Mínimo</option><option value="limited_risk">Limitado</option><option value="high_risk">Alto</option><option value="prohibited">Uso prohibido</option></select>
           </div>

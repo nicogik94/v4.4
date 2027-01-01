@@ -110,6 +110,13 @@ textarea { resize: vertical; min-height: 74px; }
 #brief { padding: 16px 17px; font-size: 1.05rem; line-height: 1.6; }
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 .pair select { margin-top: 6px; font-size: .92rem; }
+#compare-panel { margin-top: 2px; }
+#compare-panel .option { min-width: 0; border: 1px solid var(--edge); border-radius: 12px; padding: 14px; margin: 12px 0; }
+#compare-panel legend { font-weight: 650; padding: 0 6px; }
+#compare-panel .condition { margin-block: 12px; padding: 10px 14px; background: var(--quiet); border-radius: 8px; }
+#compare-panel label { display: block; margin-block: 8px; }
+#compare-panel input { margin-top: 6px; }
+#compare-panel .row { flex-wrap: wrap; }
 details { margin-top: 17px; }
 summary { color: var(--accent); font-size: .94rem; font-weight: 600; cursor: pointer; padding: 6px 0; }
 summary:hover { text-decoration: underline; }
