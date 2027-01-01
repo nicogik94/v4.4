@@ -103,6 +103,11 @@ def compare_costs(comparison, es: bool) -> dict:
     if any(q.currency != currency for q in quotes) or quotes[0].basis != quotes[1].basis:
         return finish("Unifica moneda y base de costo antes de comparar." if es else
                       "Align currencies and cost bases before comparing.")
+    # A shared unit basis is not a total. Without an order quantity or a
+    # horizon the premium cannot be offset against a one-time lead benefit.
+    if quotes[0].basis != "total":
+        return finish("Indica los costos totales para la misma cantidad y periodo." if es else
+                      "Enter total costs for the same quantity and period.")
     if any(q.cost is None for q in quotes):
         return finish("Falta un costo comparable." if es else "A comparable cost is missing.")
 
