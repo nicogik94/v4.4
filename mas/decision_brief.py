@@ -9,6 +9,7 @@ import re
 
 from decision_integrity import comparison_hold, option_review, proposed_option, strip_surfaced_section
 from state import REPORT_MODE_DECISION_MEMO_PILOT_PLAN, ProjectState
+from report_quality import qualify_analytical_terms, resolve_hypothesis_titles
 
 
 def has_final_memo(state: ProjectState) -> bool:
@@ -48,6 +49,9 @@ def build_decision_brief(state: ProjectState) -> dict | None:
 
     def public(text):
         # Leave the full technical appendix in the downloaded report.
+        text = qualify_analytical_terms(resolve_hypothesis_titles(text, state))
+        if es:
+            text = text.replace("EVSI (expected value of sample information)", "EVSI (valor esperado de la información muestral)")
         text = re.sub(r"\*\*|__|^\s*[-*]\s+", "", text, flags=re.M)
         text = re.sub(r"\[(?:evidence|evidencia|item_id)\s*[:=][^\]]*\]", "", text, flags=re.I)
         text = re.sub(

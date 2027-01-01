@@ -114,11 +114,12 @@ from runtime import run_state as workflow_run_state
 from runtime import work_queue as workflow_queue
 from runtime.preflight import build_runtime_preflight
 from tools.scoring import (
-    check_gate, compute_det_scores, invalidate_downstream, summarize_phase_output,
+    check_gate, record_gate_confidence, compute_det_scores, invalidate_downstream, summarize_phase_output,
 )
 from workspace import QueueItem, WorkspaceSummary, build_queue_item, build_workspace_summary
 from config import APP_VERSION, OPERATOR_AUTH_HEADER, get_operator_auth_config
 import decision_integrity
+from decision_quality import dq_export_projection
 from decision_brief import build_decision_brief, decision_report
 import ledger_scheduler
 import prediction_ledger
@@ -946,6 +947,7 @@ async def get_full_state(project_id: str):
         raise HTTPException(404, "Project not found")
     ensure_decision_objects(state, trigger="api.state")
     payload = state.model_dump(mode="json")
+    payload["recorded_dq"] = dq_export_projection(state)
     payload["decision"] = None
     if _report_awaits_acceptance(state):
         payload["report"] = None
@@ -2585,7 +2587,6 @@ def _apply_phase_output(state: ProjectState, phase: str, validated) -> None:
 
 def _finalize_phase_output_edit(state: ProjectState, phase: str) -> None:
     state.phase_status[phase] = PhaseStatus.COMPLETED
-    state.phase_confidence[phase] = 1.0
     if phase == "hypotheses":
         state.sealed = True
         state.seal_date = datetime.now().date().isoformat()
@@ -2594,6 +2595,7 @@ def _finalize_phase_output_edit(state: ProjectState, phase: str) -> None:
         # deterministic guarantees apply to it.
         decision_integrity.apply_decision_integrity(state)
         prediction_ledger.apply_prediction_ledger(state)
+    record_gate_confidence(state, phase)
     state.phase_summaries[phase] = summarize_phase_output(phase, state)
 
 

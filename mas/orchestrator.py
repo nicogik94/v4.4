@@ -58,7 +58,7 @@ from report_quality import (
     assess_report_quality_context,
 )
 from tools.scoring import (
-    check_gate, evaluate_reentry_triggers, invalidate_downstream,
+    check_gate, record_gate_confidence, evaluate_reentry_triggers, invalidate_downstream,
     compute_det_scores, compute_brier_score, summarize_phase_output
 )
 from workflow_templates import (
@@ -2096,7 +2096,7 @@ def _record_prerequisite_failure(
     """Fail one requested phase and stale any outputs that depend on it."""
     _invalidate_phase_outputs(state, phase)
     state.phase_status[phase] = PhaseStatus.FAILED
-    state.phase_confidence[phase] = 0.0
+    record_gate_confidence(state, phase, failed=True)
     _record_phase_failure(
         state,
         phase,
@@ -2742,7 +2742,7 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
     if not decision.allowed:
         logger.error(f"POLICY GATE BLOCKED phase {phase}: {decision.reason}")
         state.phase_status[phase] = PhaseStatus.FAILED
-        state.phase_confidence[phase] = 0.0
+        record_gate_confidence(state, phase, failed=True)
         _record_phase_failure(
             state,
             phase,
@@ -2765,7 +2765,7 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
     if not builder:
         logger.error(f"No prompt builder for phase: {phase}")
         state.phase_status[phase] = PhaseStatus.FAILED
-        state.phase_confidence[phase] = 0.0
+        record_gate_confidence(state, phase, failed=True)
         _record_phase_failure(
             state,
             phase,
@@ -2802,7 +2802,7 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
                 f"{consumption.blocked_reason}"
             )
             state.phase_status[phase] = PhaseStatus.FAILED
-            state.phase_confidence[phase] = 0.0
+            record_gate_confidence(state, phase, failed=True)
             _record_phase_failure(
                 state,
                 phase,
@@ -2823,7 +2823,7 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
         except DocumentCoverageError as exc:
             _invalidate_phase_outputs(state, phase)
             state.phase_status[phase] = PhaseStatus.FAILED
-            state.phase_confidence[phase] = 0.0
+            record_gate_confidence(state, phase, failed=True)
             _record_phase_failure(state, phase, "document_coverage_incomplete", str(exc))
             log_policy_event(state, "knowledge_retrieval_blocked", {"phase": phase, "reason": str(exc)})
             return state
@@ -3248,7 +3248,7 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
                     f"did not populate valid structured output. Marking phase FAILED."
                 )
                 state.phase_status[phase] = PhaseStatus.FAILED
-                state.phase_confidence[phase] = 0.0
+                record_gate_confidence(state, phase, failed=True)
                 _record_phase_failure(
                     state,
                     phase,
@@ -3257,7 +3257,6 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
                 )
             else:
                 state.phase_status[phase] = PhaseStatus.COMPLETED
-                state.phase_confidence[phase] = 1.0
                 _clear_phase_failure(state, phase)
                 if phase == "hypotheses":
                     state.sealed = True
@@ -3286,7 +3285,7 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
             if phase == "audit":
                 state.audit_raw = response.text
                 state.phase_status[phase] = PhaseStatus.FAILED
-                state.phase_confidence[phase] = 0.0
+                record_gate_confidence(state, phase, failed=True)
                 logger.error(
                     f"Phase {phase}: stored raw diagnostic output after parse/schema "
                     "failure; raw output is not accepted as structured completion."
@@ -3294,14 +3293,14 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
             elif phase == "strategy":
                 state.strategy_raw = response.text
                 state.phase_status[phase] = PhaseStatus.FAILED
-                state.phase_confidence[phase] = 0.0
+                record_gate_confidence(state, phase, failed=True)
                 logger.error(
                     f"Phase {phase}: stored raw diagnostic output after parse/schema "
                     "failure; raw output is not accepted as structured completion."
                 )
             else:
                 state.phase_status[phase] = PhaseStatus.FAILED
-                state.phase_confidence[phase] = 0.0
+                record_gate_confidence(state, phase, failed=True)
                 logger.error(
                     f"Phase {phase}: JSON parsing/schema validation failed twice "
                     f"and no fallback path exists. Phase marked FAILED."
@@ -3348,11 +3347,11 @@ async def run_phase_node(state: ProjectState, phase: str) -> ProjectState:
         prediction_ledger.apply_prediction_ledger(state)
         await prediction_ledger.sync_predictions(state)
         state.phase_status[phase] = PhaseStatus.COMPLETED
-        state.phase_confidence[phase] = 1.0
         _clear_phase_failure(state, phase)
 
     # A failed replacement must not recreate a summary from raw diagnostics.
     if state.phase_status.get(phase) == PhaseStatus.COMPLETED:
+        record_gate_confidence(state, phase)
         state.phase_summaries[phase] = summarize_phase_output(phase, state)
         state.phase_run_completed_at[phase] = datetime.now().isoformat()
     ensure_decision_objects(state, trigger=f"phase:{phase}")
@@ -3529,7 +3528,7 @@ def _reject_phase_response(
         state.strategy_raw = response.text
     logger.error("Phase %s failed: %s", phase, category)
     state.phase_status[phase] = PhaseStatus.FAILED
-    state.phase_confidence[phase] = 0.0
+    record_gate_confidence(state, phase, failed=True)
     _record_phase_failure(state, phase, category, message)
     return True
 
