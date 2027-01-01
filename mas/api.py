@@ -88,7 +88,7 @@ from scenarios import (
     build_project_shadow_view,
 )
 from state import (
-    ProjectState, PhaseStatus,
+    ProjectState, PhaseStatus, DecisionComparison,
     ClassifyOutput, Hypothesis, GauntletOutput,
     AuditOutput, MonitorOutput, SQIOutput,
     normalize_output_language, normalize_report_mode,
@@ -371,14 +371,14 @@ def _light_result(state: ProjectState) -> dict:
         return public("\n".join(sections.get(headings[index].casefold(), [])))
 
     strategy = state.strategy
-    first = strategy.strategies[0] if strategy and strategy.strategies else None
+    first = strategy.strategies[0] if strategy and strategy.strategies and not state.comparison else None
     risks = (sections.get("riesgos") or sections.get("risks") or [])
     if not risks and first and first.risk_if_ignored:
         risks = [first.risk_if_ignored]
     if not risks and state.audit:
         risks = state.audit.top_findings
     return {
-        "recommendation": section(1) or public(strategy.executive_strategy if strategy else ""),
+        "recommendation": section(1) or public(strategy.executive_strategy if strategy and not state.comparison else ""),
         "why": section(2) or public(first.justification if first else ""),
         "change": section(9) or public(strategy.reentry_check if strategy else ""),
         "risks": public("\n".join(risks)) or section(5),
@@ -441,6 +441,7 @@ def _light_estimate(state, remaining, answers, sources):
     for phase in remaining:
         config = MODEL_ROUTING[phase]
         count = chars + (extra if phase in {"audit", "strategy", "report"} else 0)
+        count += len(decision_integrity.comparison_prompt(state, phase))
         # One request per unfinished step, 2k framing tokens plus a context
         # allowance, three characters per input token and half the output limit.
         total += estimate_cost(config.model, 2_000 + (count + 2) // 3, config.max_tokens // 2)
@@ -497,7 +498,8 @@ async def light_project(project_id: str, request: Request, review: bool = False)
             blocked = "Este uso se marcó como prohibido. V4 no enviará información."
         if state.kill_switch_active:
             blocked = "El proyecto está detenido. Revisa el bloqueo en Vista avanzada."
-        inputs = [state.project_name, state.brief, state.data, *(a["text"] for a in answers)]
+        comparison = decision_integrity.comparison_summary(state)
+        inputs = [state.project_name, state.brief, state.data, comparison, *(a["text"] for a in answers)]
         inputs.extend(text for doc in sources for text in doc["parts"])
         sensitive = any(_SENSITIVE_DECISION.search(text) for text in inputs)
         token = secrets.token_urlsafe(32)
@@ -507,6 +509,7 @@ async def light_project(project_id: str, request: Request, review: bool = False)
         result.update({
             "review": token, "revision": state._edit_revision,
             "brief": state.brief, "name": state.project_name, "data": state.data,
+            "comparison": comparison,
             "sensitive": sensitive, "risk": state.risk_classification, "blocked": blocked,
             "answers": answers, "sources": sources, "configured": bool(llm_client.ANTHROPIC_API_KEY),
             "estimate": _light_estimate(state, remaining, answers, sources),
@@ -614,6 +617,7 @@ def _output_config_from_project_payload(payload: Any) -> dict[str, str]:
 
 
 class CreateProjectRequest(BaseModel):
+    comparison: DecisionComparison | None = None
     name: str = "New Project"
     brief: str
     data: str = ""
@@ -631,6 +635,7 @@ class RunPhaseRequest(BaseModel):
     phase: str
 
 class PatchProjectInputRequest(BaseModel):
+    comparison: DecisionComparison | None = None
     project_name: str | None = None
     brief: str | None = None
     data: str | None = None
@@ -885,6 +890,8 @@ def _release_readiness_items(checks: dict[str, Any], target_status: str) -> list
 
 @app.post("/projects", response_model=ProjectResponse, dependencies=[Depends(require_operator_auth)])
 async def create_project(payload: dict[str, Any] = Body(...)):
+    if isinstance(payload, CreateProjectRequest):
+        payload = payload.model_dump(mode="json", exclude_none=True)
     try:
         req = normalize_project_ingestion(payload)
     except IngestionContractError as exc:
@@ -894,7 +901,21 @@ async def create_project(payload: dict[str, Any] = Body(...)):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
+    case = payload.get("case") if isinstance(payload, dict) else None
+    comparison = payload.get("comparison") if isinstance(payload, dict) else None
+    if isinstance(case, dict) and "comparison" in case:
+        if "comparison" in payload and case["comparison"] != comparison:
+            raise HTTPException(400, "Conflicting comparisons")
+        comparison = case["comparison"]
+    if comparison is not None:
+        if req.project_type != "strategic_audit":
+            raise HTTPException(400, "El tipo de proyecto no admite esta comparación.")
+        try:
+            comparison = DecisionComparison.model_validate(comparison)
+        except ValueError as exc:
+            raise HTTPException(400, "Revisa los nombres de las opciones, los requisitos y sus valores.") from exc
     state = ProjectState(
+        comparison=comparison,
         project_id=str(uuid.uuid4()),
         project_name=req.name,
         brief=req.brief,
@@ -1628,7 +1649,11 @@ async def patch_project_input(project_id: str, req: PatchProjectInputRequest):
     changed_keys: list[str] = []
     changed_field_paths: list[str] = []
     for field, value in updates.items():
-        if field == "output_language":
+        if field == "comparison":
+            if state.project_type != "strategic_audit":
+                raise HTTPException(400, "El tipo de proyecto no admite esta comparación.")
+            value = req.comparison
+        elif field == "output_language":
             try:
                 value = normalize_output_language(value)
             except ValueError as exc:
@@ -1655,7 +1680,7 @@ async def patch_project_input(project_id: str, req: PatchProjectInputRequest):
 
     invalidated: list[str] = []
     sequence = get_workflow_phase_sequence(getattr(state, "project_type", "strategic_audit"))
-    if any(key in ("brief", "data") for key in changed_keys):
+    if any(key in ("brief", "data", "comparison") for key in changed_keys):
         restart_phase = "classify" if "classify" in sequence else sequence[0]
         invalidated = _invalidate_from_phase(state, restart_phase, include_self=True)
         state.current_phase = invalidated[0] if invalidated else restart_phase

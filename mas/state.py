@@ -4,7 +4,7 @@ All project data flows through this typed state. Each agent reads scoped slices 
 """
 from __future__ import annotations
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
-from typing import Optional, Any, get_args, get_origin
+from typing import Literal, Optional, Any, get_args, get_origin
 from datetime import datetime
 from enum import Enum
 import json
@@ -1339,6 +1339,30 @@ def invalidate_strategy_dependency_cone(
 
 # ═══ MASTER PROJECT STATE ═══
 
+class RequiredCondition(BaseModel, extra="forbid", str_strip_whitespace=True):
+    """Operator assertions. Missing status never counts as verification."""
+    name: str = Field(min_length=1, max_length=140, pattern=r"^[^\x00-\x1f\x7f]+$")
+    status: Literal["met", "failed", "unknown"] = "unknown"
+    evidence: str = Field(default="", max_length=220, pattern=r"^[^\x00-\x1f\x7f]*$")
+
+
+class DecisionOption(BaseModel, extra="forbid", str_strip_whitespace=True):
+    name: str = Field(min_length=1, max_length=60, pattern=r"^[^\x00-\x1f\x7f#*<>\[\]]+$")
+    requirements: list[RequiredCondition] = Field(default_factory=list, max_length=10)
+
+
+class DecisionComparison(BaseModel, extra="forbid", str_strip_whitespace=True):
+    options: list[DecisionOption] = Field(min_length=2, max_length=8)
+    owner: str = Field(default="", max_length=80, pattern=r"^[^\x00-\x1f\x7f]*$")
+
+    @model_validator(mode="after")
+    def distinct_names(self):
+        names = {" ".join(o.name.casefold().split()).rstrip(".") for o in self.options}
+        if "" in names or len(names) != len(self.options):
+            raise ValueError("Comparison options need distinct names")
+        return self
+
+
 class ProjectState(BaseModel):
     """The shared blackboard. All agents read from and write to this."""
     # Identity
@@ -1357,6 +1381,7 @@ class ProjectState(BaseModel):
     # Input
     brief: str = ""
     data: str = ""
+    comparison: Optional[DecisionComparison] = None
     ingestion_contract_version: str = LEGACY_CONTRACT_VERSION
     ingestion_source: str = DEFAULT_INGESTION_SOURCE
     ingestion_external_case_id: str = ""

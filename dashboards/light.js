@@ -72,7 +72,7 @@ function change(url, body, method = 'POST') {
 // Leave unrelated controls (including file selection) and pre-disabled fields alone.
 const lockedEditors = new Set();
 function lockDraft() {
-  for (const field of nodes('#p1 :is(input, textarea, select, #save):enabled, #follow textarea:enabled')) {
+  for (const field of nodes('#p1 :is(input, textarea, select, #save):enabled, #compare-panel button:enabled, #follow textarea:enabled')) {
     lockedEditors.add(field);
     field.disabled = true;
   }
@@ -168,12 +168,83 @@ function show(pageNumber, focus = true) {
   }
 }
 
+function refreshOptions() {
+  const options = nodes('#options .option');
+  $('start-options').hidden = options.length > 0;
+  $('comparison').hidden = !options.length;
+  $('add-option').hidden = options.length >= 8;
+  options.forEach((row, i) => {
+    row.querySelector('legend').textContent = 'Opción ' + (i + 1);
+    row.querySelector('.remove-option').hidden = options.length <= 2;
+    row.querySelector('.add-condition').hidden = row.querySelectorAll('.condition').length >= 10;
+  });
+}
+
+function addCondition(row, value = {}) {
+  const item = $('condition-template').content.firstElementChild.cloneNode(true);
+  item.querySelector('.condition-name').value = value.name || '';
+  item.querySelector('.condition-status').value = value.status || 'unknown';
+  item.querySelector('.condition-evidence').value = value.evidence || '';
+  item.querySelector('.remove-condition').onclick = () => { item.remove(); refreshOptions(); markDirty(); };
+  row.querySelector('.requirements').append(item);
+  return item;
+}
+
+function addOption(value = {}) {
+  const row = $('option-template').content.firstElementChild.cloneNode(true);
+  row.querySelector('.option-name').value = value.name || '';
+  for (const item of value.requirements || []) addCondition(row, item);
+  row.querySelector('.add-condition').onclick = () => {
+    addCondition(row).querySelector('input').focus();
+    refreshOptions();
+    markDirty();
+  };
+  row.querySelector('.remove-option').onclick = () => { row.remove(); refreshOptions(); markDirty(); };
+  $('options').append(row);
+  return row;
+}
+
+function loadOptions(value) {
+  $('options').replaceChildren();
+  $('owner').value = value?.owner || '';
+  for (const option of value?.options || []) addOption(option);
+  refreshOptions();
+  $('compare-panel').open = Boolean(value);
+}
+$('start-options').onclick = () => {
+  loadOptions({options: [{}, {}]});
+  $('options').querySelector('input').focus();
+  markDirty();
+};
+$('add-option').onclick = () => { addOption().querySelector('input').focus(); refreshOptions(); markDirty(); };
+$('clear-options').onclick = () => { loadOptions(null); markDirty(); };
+
+function optionData() {
+  const options = nodes('#options .option').map(row => ({
+    name: row.querySelector('.option-name').value.trim(),
+    requirements: Array.from(row.querySelectorAll('.condition'), item => ({
+      name: item.querySelector('.condition-name').value.trim(),
+      status: item.querySelector('.condition-status').value,
+      evidence: item.querySelector('.condition-evidence').value.trim(),
+    })),
+  }));
+  if (!options.length) return null;
+  const names = options.map(o => o.name.toLowerCase().replace(/\s+/g, ' ').replace(/\.+$/, ''));
+  if (names.some(n => !n || /[#*<>\[\]]/.test(n)) || new Set(names).size !== names.length ||
+      options.some(o => o.requirements.some(r => !r.name))) {
+    $('compare-panel').open = true;
+    throw new Error('Pon un nombre distinto a cada opción y completa los requisitos o quítalos.');
+  }
+  return {options, owner: $('owner').value.trim()};
+}
+
 function formData() {
   const brief = $('brief').value.trim();
   return {
     project_name: $('name').value.trim() || brief.replace(/\s+/g, ' ').slice(0, 72),
     brief, data: $('data').value.trim(), output_language: $('language').value,
     report_mode: $('format').value,
+    comparison: optionData(),
   };
 }
 
@@ -186,6 +257,7 @@ function loadForm(state = {}) {
   $('format').value = state.report_mode || 'decision_memo_pilot_plan';
   $('risk').value = state.risk_classification || 'minimal_risk';
   $('more').open = false;
+  loadOptions(state.comparison);
   saved = { ...formData(), risk: $('risk').value };
   $('save').textContent = id ? 'Guardado' : 'Guardar borrador';
   dirty = false;
@@ -228,7 +300,7 @@ async function saveForm() {
     });
     id = created.project_id;
   } else {
-    const edits = Object.fromEntries(Object.entries(values).filter(([k, v]) => v !== saved[k]));
+    const edits = Object.fromEntries(Object.entries(values).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(saved[k])));
     if (Object.keys(edits).length) await change(path('/input'), edits, 'PATCH');
     if (risk !== saved.risk) await saveRisk(risk);
   }
@@ -587,6 +659,7 @@ function showPreview(data) {
   };
   add('Nombre', data.name);
   if (data.data) add('Contexto', data.data);
+  if (data.comparison) add('Opciones y requisitos', data.comparison);
   for (const answer of data.answers) {
     const field = nodes('#follow textarea').find(f => f.dataset.question === answer.question);
     add(field?.labels[0]?.textContent || 'Respuesta adicional', answer.text);
@@ -625,7 +698,7 @@ $('risk-check').onchange = () => $('risk-check').setCustomValidity('');
 $('limit').oninput = () => $('limit').setCustomValidity('');
 
 function sameInput(a, b) {
-  return ['revision', 'name', 'brief', 'data', 'answers', 'sources', 'spent', 'reserved', 'done', 'estimate', 'sensitive']
+  return ['revision', 'name', 'brief', 'data', 'comparison', 'answers', 'sources', 'spent', 'reserved', 'done', 'estimate', 'sensitive']
     .every(field => JSON.stringify(a[field]) === JSON.stringify(b[field]));
 }
 
