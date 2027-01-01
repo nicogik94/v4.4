@@ -482,6 +482,7 @@ async def light_project(project_id: str, request: Request, review: bool = False)
     consumed = state.budget_consumed
     result = {
         "active": active, "complete": complete, "failed": failed,
+        "economics": decision_integrity.option_review(state)["economics"],
         "started": (last["started_at"] or last["created_at"]) if active and last else None,
         "done": position, "steps": len(sequence),
         "spent": consumed["total_cost_usd"], "reserved": consumed.get("light_reserve_usd", 0),

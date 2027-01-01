@@ -168,11 +168,85 @@ function show(pageNumber, focus = true) {
   }
 }
 
+function updateCosts() {
+  const fields = nodes('#options .option-name');
+  const compare = fields.length === 2 && $('compare-cost').checked;
+  $('cost-choice').hidden = fields.length !== 2;
+  $('cost-terms').hidden = !compare;
+  $('time-benefit').hidden = $('already-included').checked;
+  $('add-option').hidden = compare || fields.length >= 8;
+  nodes('#quotes legend').forEach((label, i) => {
+    label.textContent = fields[i]?.value.trim() || 'Opción ' + (i + 1);
+  });
+}
+
+function loadCosts(terms) {
+  $('compare-cost').checked = Boolean(terms);
+  $('deadline').value = terms?.deadline ?? '';
+  $('time-unit').value = terms?.unit ?? 'day';
+  $('currency').value = terms?.currency ?? 'MXN';
+  $('usable-time').value = terms?.usable_time ?? '';
+  $('time-value').value = terms?.time_value ?? '';
+  $('already-included').checked = Boolean(terms?.already_included);
+  $('quotes').replaceChildren();
+  for (const quote of terms?.quotes || [{}, {}]) {
+    const field = $('quote-template').content.firstElementChild.cloneNode(true);
+    field.querySelector('.cost').value = quote.cost ?? '';
+    field.querySelector('.duration').value = quote.duration ?? '';
+    if ((quote.basis && quote.basis !== 'total') || (quote.unit && quote.unit !== terms.unit) ||
+        (quote.currency && quote.currency !== terms.currency)) {
+      // Never reinterpret a heterogeneous API quotation as a total in the common unit.
+      field.originalQuote = quote;
+      field.querySelector('.cost').value = '';
+      field.querySelector('.duration').value = '';
+      field.append(node('p', 'Se conserva la oferta con otra base o unidad. Para reemplazarla, completa costo y tiempo en las unidades comunes.', 'hint'));
+    }
+    $('quotes').append(field);
+  }
+  updateCosts();
+}
+$('compare-cost').onchange = $('already-included').onchange = updateCosts;
+$('options').addEventListener('input', updateCosts);
+
+function magnitude(field) {
+  const value = field.value.trim();
+  if (!value) return null;
+  if (!/^\d{1,10}([.]\d{1,6})?$/.test(value)) {
+    $('compare-panel').open = true;
+    field.focus();
+    throw new Error('Usa números desde cero y punto decimal, sin símbolos ni separadores de miles.');
+  }
+  return value;
+}
+
+function costData() {
+  if (!$('compare-cost').checked) return null;
+  const currency = $('currency').value.trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(currency)) throw new Error('Escribe la moneda con tres letras, por ejemplo MXN.');
+  const unit = $('time-unit').value;
+  const included = $('already-included').checked;
+  return {
+    quotes: nodes('#quotes .offer').map(field => {
+      const cost = magnitude(field.querySelector('.cost'));
+      const duration = magnitude(field.querySelector('.duration'));
+      if (field.originalQuote && cost == null && duration == null) return field.originalQuote;
+      if (field.originalQuote && (cost == null || duration == null)) {
+        throw new Error('Para reemplazar la oferta con otra unidad, completa costo y tiempo.');
+      }
+      return {cost, duration, currency, unit, basis: 'total'};
+    }),
+    deadline: magnitude($('deadline')), currency, unit,
+    usable_time: included ? null : magnitude($('usable-time')),
+    time_value: included ? null : magnitude($('time-value')),
+    already_included: included,
+  };
+}
+
 function refreshOptions() {
   const options = nodes('#options .option');
   $('start-options').hidden = options.length > 0;
   $('comparison').hidden = !options.length;
-  $('add-option').hidden = options.length >= 8;
+  updateCosts();
   options.forEach((row, i) => {
     row.querySelector('legend').textContent = 'Opción ' + (i + 1);
     row.querySelector('.remove-option').hidden = options.length <= 2;
@@ -208,6 +282,7 @@ function loadOptions(value) {
   $('options').replaceChildren();
   $('owner').value = value?.owner || '';
   for (const option of value?.options || []) addOption(option);
+  loadCosts(value?.economics);
   refreshOptions();
   $('compare-panel').open = Boolean(value);
 }
@@ -235,7 +310,7 @@ function optionData() {
     $('compare-panel').open = true;
     throw new Error('Pon un nombre distinto a cada opción y completa los requisitos o quítalos.');
   }
-  return {options, owner: $('owner').value.trim()};
+  return {options, owner: $('owner').value.trim(), economics: costData()};
 }
 
 function formData() {
@@ -788,6 +863,9 @@ function result(data) {
   complete = true;
   active = false;
   const summary = data.result;
+  $('calculation').hidden = !data.economics;
+  $('calculation').open = false;
+  $('cost-detail').textContent = data.economics?.summary || '';
   for (const field of ['recommendation', 'why', 'change', 'risks', 'next']) {
     $(field === 'next' ? 'action' : field).textContent = summary[field] || 'El informe no especifica este punto. Revísalo antes de decidir.';
   }
