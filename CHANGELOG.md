@@ -2,6 +2,29 @@
 
 > **Reading this file:** the product version has stayed at `4.4.0` while work landed inside it, so several dated entries below share that same version heading. Each `4.4.0` entry is distinguished by its subtitle and date; none of them supersedes another as a version number. The canonical version value lives in `mas/version.py`.
 
+## December 2026 — Unreleased
+
+**Proposed next version · 4.5.0.** The guided Windows workflow and optional decision controls add capabilities to the existing product. The runtime stays at `4.4.0` until a separate release decision. This entry creates no tag or deployment.
+
+### Windows light mode
+
+- Store local projects, workflow checkpoints, files and predictions in SQLite. Retain seven daily backup snapshots.
+- Install a per-user desktop shortcut, serve the guided Spanish interface on loopback and keep the Anthropic key in Windows Credential Manager.
+- Review extracted document text, risk, estimated cost and a configurable cap before analysis. Resume unfinished work and download PDF or Word. The Windows check exercises the launcher with a simulated provider.
+
+### Decision quality and reporting
+
+- Enforce explicit mandatory conditions. Separate a missed deadline from unused or economically valuable early delivery. Show the break-even calculation for comparable offers.
+- Share the final choice or deferral across the result view, structured response and report. Surface exclusions, evidence, disagreements, ownership and reasons to revisit the decision.
+- Record configured gate checks and leave unconfigured values empty. Show the recorded decision quality score and project-specific hypothesis titles. Clarify exploratory samples, risk labels, the value of additional information and the first evidence checklist.
+
+### Optional search
+
+- Add a single reviewed Claude web-search request within the audit of a public light-mode case. Search starts off, stays disabled for confidential projects and evaluations, and uses at most ten searches within the analysis cap.
+- Keep dated public citations separate from operator documents. Persist the budget hold and the attempt before dispatch so a restart cannot repeat the lookup automatically.
+
+See [Windows light mode](START_HERE.md#windows-light-mode) for the data flow and operator controls. Offline checks use invented projects and simulated replies. A live provider evaluation requires separate approval.
+
 ## v4.4.0 — V7 release milestone closed (2026-08-21)
 
 **No version change.** `APP_VERSION` remains `4.4.0`. V7 is an internal release/provider milestone *inside* `4.4.0`, not a product version; no `5.x`, `6.x` or `7.x` product version exists.

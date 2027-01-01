@@ -1,10 +1,12 @@
 # Universal Project Workflow v4.4
 
-A multi-agent decision engine that applies 30 analytical frameworks across 6 phases with mathematical convergence gates, Bayesian priors, a meta-learner that closes the loop on calibration, deterministic policy enforcement (v4.3), and a single-screen operator console (v4.4).
+V4 helps an operator compare options, test assumptions and review a recommendation. The strategic audit uses 30 analytical frameworks across **eight phases**. The Spanish Windows interface groups them into four steps.
+
+**Start on Windows.** Follow [the light mode guide](START_HERE.md#windows-light-mode) to set up the shortcut, describe a decision, attach documents and review the estimated cost. Local storage uses SQLite. A confirmed analysis uses the Anthropic API and can incur charges. Search is off by default.
 
 **Status:** v4.4.0 — internal V7 release/provider milestone closed (see [Release identity](#release-identity))
 **Author:** Nicolás Grinberg
-**Date:** August 2026
+**Guide updated:** December 2026 · [Unreleased changes and proposed version](CHANGELOG.md#december-2026--unreleased)
 
 > **Wave 10.1 (landed):** CI pytest gate and provenance reporting are in place. A pytest workflow runs on every PR and push to main. Version and git SHA are stamped in `/health`, `/runtime/preflight`, and machine-readable export manifests. This was hardening work; it did not change runtime behavior and it does not claim public SaaS or `5.x` production readiness. Recorded in [CHANGELOG.md](CHANGELOG.md).
 
@@ -83,11 +85,14 @@ See [CHANGELOG.md](CHANGELOG.md) for the full diff. The headline items:
 ```
 v4.4/
 ├── START_HERE.md                      # ⟵ READ THIS FIRST
+├── Instalar V4.wsf                    # Windows setup for one user
+├── scripts/start_light.pyw            # Local launcher used by the shortcut
 ├── README.md                          # you are here
 ├── CHANGELOG.md                       # v4.0 → v4.4 diff
 │
 ├── dashboards/
-│   ├── index.html                     # ⟵ canonical/default operator dashboard
+│   ├── light.html                     # Guided view served by the Windows launcher
+│   ├── index.html                     # Advanced operator dashboard
 │   └── index-v5.html                  # compatibility entry point to index.html
 │
 ├── compliance/
@@ -168,7 +173,9 @@ v4.4/
 
 ---
 
-## Getting started in 5 minutes
+## Advanced service setup
+
+The steps below are for a separately managed service. Windows light mode runs through the [V4 shortcut](START_HERE.md#windows-light-mode) and has its own local storage.
 
 ### 1. Clone and install
 
@@ -244,18 +251,24 @@ The `API base URL` field at the top defaults to `http://localhost:8000` for loca
 
 ---
 
-## The 6 phases at a glance
+## The eight phases at a glance
 
-| Phase | Agent | Primary model | What it produces | Gate |
-|---|---|---|---|---|
-| 0 · Classify | ClassifyAgent | Haiku 4.5 | Cynefin domain, Bayes Factor, DQ frame | BF > 10, DQ ≥ 60 |
-| 1 · Hypotheses | HypothesesAgent (+ Gauntlet) | Opus 4.6 | 8–12 testable hypotheses with priors | H_norm < 0.15 |
-| 2 · Audit | AuditAgent | Sonnet 4.6 | FMEA, HAZOP, FTA, Swiss Cheese | Top findings ≥ 3 |
-| 3 · Strategy | StrategyAgent (+ SQI) | Opus 4.6 | Ranked strategies + preliminary verdicts | SQI ≥ 70 |
-| 4 · Monitor | MonitorAgent | Sonnet 4.6 | OODA loop, circuit breakers, canaries | Human review |
-| 5 · Report | ReportAgent | Sonnet 4.6 | Final dossier + lessons + calibration | Brier logged |
+| Order | Phase | Default model | What the operator can review |
+|---|---|---|---|
+| 1 | `classify` | Haiku 4.5 | Decision framing, domain, Bayes factor and decision quality |
+| 2 | `hypotheses` | Opus 4.6 | Testable alternatives and their initial assumptions |
+| 3 | `gauntlet` | Sonnet 4.6 | Challenges to the hypotheses |
+| 4 | `audit` | Sonnet 4.6 | Risks, failure modes and findings |
+| 5 | `strategy` | Opus 4.6 | Proposed actions and preliminary verdicts |
+| 6 | `sqi` | Sonnet 4.6 | Review of the proposed strategy |
+| 7 | `monitor` | Sonnet 4.6 | Measurements and conditions for review |
+| 8 | `report` | Sonnet 4.6 | Final recommendation or deferral, rationale and next steps |
 
-Every gate is a hard stop. Re-entry triggers (R1–R8) route the state back to a prior phase if downstream evidence invalidates upstream assumptions.
+[Model defaults and gate settings](mas/config.py) are separate. The recorded gate value describes checks satisfied by the output. An unconfigured gate has no value. Neither a completed workflow nor a high score authorizes execution.
+
+For a structured comparison, a failed mandatory requirement excludes that option. An unresolved requirement on an otherwise possible option defers the decision. The optional two-offer calculation values only usable early delivery and checks units. If the proposal conflicts with a constraint or the selected cost objective, V4 asks for review. The operator makes the final decision.
+
+The additional [Claude web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) request is optional within the audit. Only a reviewed public question in light mode can enable it. The normal analysis and evaluation paths do not opt in.
 
 ---
 
@@ -263,6 +276,7 @@ Every gate is a hard stop. Re-entry triggers (R1–R8) route the state back to a
 
 | If you want to... | Open... |
 |---|---|
+| Run a guided Windows decision | [Light mode instructions](START_HERE.md#windows-light-mode) |
 | Sell the system to a client | `deck/v4-AI-Decision-Engine-Opportunity.pptx` + `lead-magnets/roi-calculator.html` |
 | Run a project manually in the chat UI | `frontend/v4-workflow-app.jsx` |
 | Show a prospect what the output looks like | `lead-magnets/sample-decision-audit.md` |
@@ -289,9 +303,8 @@ Every gate is a hard stop. Re-entry triggers (R1–R8) route the state back to a
 
 ## Non-goals
 
-- This is **not** a general agentic framework. Use CrewAI or LangGraph directly for that. v4 is a prescriptive workflow with opinionated gates.
-- This is **not** a replacement for domain expertise. The frameworks catch blind spots; they do not substitute judgment.
-- This is **not** a black box. Every claim in the final report is traceable to a named framework, a hypothesis, and an evidence chain.
+- V4 follows a defined workflow with review points. The operator retains decision authority.
+- Check evidence, units and applicability before acting. A citation identifies a source. Its relevance and accuracy still require review.
 
 ---
 
