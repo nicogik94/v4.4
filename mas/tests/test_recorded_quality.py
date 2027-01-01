@@ -90,6 +90,10 @@ def test_supplied_sprint_plan_replaces_fallback_even_when_rebuilding_sparse_repo
     state = make_sparse_growth_state()
     state.report += (
         "\n## Sprint 0 Evidence Pack Required\nCheck the signed register.\n"
+        "\n| Evidence Item | Why It Is Needed | Decision It Validates | Owner Role | Expected Output |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| Dispatch log | Verify transfers | Stock order | Buyer | Register A17 |\n"
+        "| Delivery slips | Verify arrival | Replenishment | Seller | Receipt B28 |\n\n"
         "### Validation details\nCompare the two totals.\n"
         "## Internal notes\nHIDDENPLAN995.\n"
         "## Limits\nOutside the plan.\n"
@@ -102,6 +106,7 @@ def test_supplied_sprint_plan_replaces_fallback_even_when_rebuilding_sparse_repo
         for fmt in ("docx", "pdf"):
             text = export_text(state, profile, fmt)
             assert text.count("Check the signed register.") == 1
+            assert text.count("Register A17") == text.count("Receipt B28") == 1
             assert text.count("Compare the two totals.") == 1
             assert "HIDDENPLAN995" not in text
             assert "billing/product metric reconciliation" not in text
@@ -117,6 +122,14 @@ def test_private_or_empty_plan_still_uses_the_case_specific_fallback():
     output = build_client_dossier_markdown(state)
     assert "HIDDENPLAN771" not in output
     assert "cohort retention curves" in output
+
+
+def test_repeated_sprint_plan_keeps_distinct_instructions_without_copying_identical_ones():
+    state = make_sparse_growth_state()
+    first = "\n## Sprint 0 Evidence Pack Required\nReconcile the records."
+    state.report += first + first + "\n## Sprint 0 Evidence Pack Required\nVerify signed receipts."
+    output = build_client_dossier_markdown(state)
+    assert output.count("Reconcile the records.") == output.count("Verify signed receipts.") == 1
 
 
 def test_sample_size_does_not_prove_significance_and_terms_are_explained_once():

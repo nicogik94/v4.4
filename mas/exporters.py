@@ -2992,7 +2992,8 @@ def _client_open_questions(state: ProjectState) -> str:
 
 def _split_sprint0_plan(markdown: str) -> tuple[str, str]:
     """Detach the supplied plan, including subheadings, up to its next peer."""
-    rest, plan = [], []
+    rest: list[str] = []
+    plans: list[list[str]] = []
     level = 0
     for line in markdown.splitlines():
         heading = re.match(r"^(#{1,6})\s+(.+)$", line.strip())
@@ -3002,9 +3003,12 @@ def _split_sprint0_plan(markdown: str) -> tuple[str, str]:
                 level = 0
             if _normalize_heading(heading[2]) == "sprint 0 evidence pack required":
                 level = depth
+                plans.append([])
                 continue
-        (plan if level else rest).append(line)
-    return "\n".join(rest).strip(), "\n".join(plan).strip()
+        (plans[-1] if level else rest).append(line)
+    # Match whole repeated plans, not table headings shared by different plans.
+    blocks = dict.fromkeys("\n".join(lines).strip() for lines in plans)
+    return "\n".join(rest).strip(), "\n\n".join(filter(None, blocks))
 
 
 def _project_evidence_plan(state: ProjectState, *, growth: bool) -> str:
@@ -4057,12 +4061,6 @@ def _dedupe_client_sparse_growth_sprint0(markdown: str) -> str:
         sprint_section_repl,
         main,
     )
-    if seen:
-        main = re.sub(
-            r"(?ims)^\|\s*Evidence Item\s*\|\s*Why It Is Needed\s*\|\s*Decision It Validates\s*\|.*?(?=^\s*$|^#{1,6}\s+|\Z)",
-            "",
-            main,
-        )
     return "\n\n".join(part.strip() for part in (main, appendix) if part.strip())
 
 
