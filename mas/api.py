@@ -401,6 +401,21 @@ def _light_estimate(state, remaining, answers, sources):
     return round(total, 4)
 
 
+def _web_offer(state, remaining, estimate):
+    """A public project permits a choice. Only the single-use review can authorize it."""
+    import llm_client
+
+    if state.confidential or state.web_review or "audit" not in remaining or not state.brief.strip():
+        return None
+    used, caps = state.budget_consumed, state.budget_caps
+    available = caps["max_total_cost_usd"] - used["total_cost_usd"] - used.get("light_reserve_usd", 0)
+    for limit in range(10, 0, -1):
+        tokens, cost = llm_client.web_ceiling(limit)
+        if tokens + used["total_tokens"] <= caps["max_total_tokens"] and cost + estimate <= available:
+            return dict(limit=limit, reserve=cost, question=state.brief, instructions=llm_client.WEB_INSTRUCTIONS)
+    return None
+
+
 def _light_signature(state):
     # Hash the committed snapshot (including controls and upload checksums),
     # not a freshly derived view with volatile timestamps.
@@ -435,6 +450,8 @@ async def light_project(project_id: str, request: Request, review: bool = False)
     consumed = state.budget_consumed
     result = {
         "active": active, "complete": complete, "failed": failed,
+        "confidential": state.confidential, "web_offer": None,
+        "web": state.web_review.model_dump(mode="json") if state.web_review and not state.confidential else None,
         "economics": decision_integrity.option_review(state)["economics"],
         "started": (last["started_at"] or last["created_at"]) if active and last else None,
         "done": position, "steps": len(sequence),
@@ -459,19 +476,21 @@ async def light_project(project_id: str, request: Request, review: bool = False)
         token = secrets.token_urlsafe(32)
         if not hasattr(server, "reviews"):
             server.reviews = {}
-        server.reviews[project_id] = (token, _light_signature(state), sensitive, blocked)
+        estimate = _light_estimate(state, remaining, answers, sources)
+        offer = None if blocked else _web_offer(state, remaining, estimate)
+        server.reviews[project_id] = (token, _light_signature(state), sensitive, blocked, offer)
         result.update({
             "review": token, "revision": state._edit_revision,
             "brief": state.brief, "name": state.project_name, "data": state.data,
             "comparison": comparison,
             "sensitive": sensitive, "risk": state.risk_classification, "blocked": blocked,
             "answers": answers, "sources": sources, "configured": bool(llm_client.ANTHROPIC_API_KEY),
-            "estimate": _light_estimate(state, remaining, answers, sources),
+            "estimate": estimate, "web_offer": offer,
         })
     return result
 
 
-def _check_light_review(state, token, risk):
+def _check_light_review(state, token, risk, web=None):
     import llm_client
 
     server = getattr(app.state, "light", None)
@@ -482,6 +501,9 @@ def _check_light_review(state, token, risk):
         raise HTTPException(409, "La decisión o el presupuesto cambió. Vuelve a revisar el envío.")
     if receipt[3]:
         raise HTTPException(409, receipt[3])
+    if web is not None and (not receipt[4] or state.confidential or state.web_review
+                            or web != str(receipt[4]["limit"]) or receipt[4]["question"] != state.brief):
+        raise HTTPException(409, "Esta revisión no autoriza búsquedas web. Revisa la privacidad y el presupuesto.")
     if receipt[2] and risk != state.risk_classification:
         raise HTTPException(409, "Confirma el nivel de riesgo antes de continuar.")
     if not llm_client.ANTHROPIC_API_KEY:
@@ -490,6 +512,7 @@ def _check_light_review(state, token, risk):
     if consumed["total_cost_usd"] + consumed.get("light_reserve_usd", 0) >= state.budget_caps["max_total_cost_usd"]:
         raise HTTPException(409, "No queda presupuesto. Revisa el tope antes de reanudar.")
     del records[state.project_id]
+    return (state._edit_revision, state.brief, receipt[4]["limit"]) if web else None
 
 
 @app.exception_handler(store.ProjectWriteConflict)
@@ -571,6 +594,7 @@ def _output_config_from_project_payload(payload: Any) -> dict[str, str]:
 
 
 class CreateProjectRequest(BaseModel):
+    confidential: bool = Field(default=True, strict=True)
     comparison: DecisionComparison | None = None
     name: str = "New Project"
     brief: str
@@ -589,6 +613,7 @@ class RunPhaseRequest(BaseModel):
     phase: str
 
 class PatchProjectInputRequest(BaseModel):
+    confidential: bool = Field(default=True, strict=True)
     comparison: DecisionComparison | None = None
     project_name: str | None = None
     brief: str | None = None
@@ -868,8 +893,15 @@ async def create_project(payload: dict[str, Any] = Body(...)):
             comparison = DecisionComparison.model_validate(comparison)
         except ValueError as exc:
             raise HTTPException(400, "Revisa los nombres de las opciones, los requisitos y sus valores.") from exc
+    confidential = payload.get("confidential", True) if isinstance(payload, dict) else True
+    if isinstance(case, dict) and "confidential" in case:
+        if "confidential" in payload and case["confidential"] is not confidential:
+            raise HTTPException(400, "Conflicting privacy settings")
+        confidential = case["confidential"]
+    if type(confidential) is not bool:
+        raise HTTPException(400, "Revisa si el proyecto es confidencial.")
     state = ProjectState(
-        comparison=comparison,
+        confidential=confidential, comparison=comparison,
         project_id=str(uuid.uuid4()),
         project_name=req.name,
         brief=req.brief,
@@ -1440,6 +1472,8 @@ async def run_full_workflow(
         raise HTTPException(503, workflow_run_state.WorkflowRunStateError.public_message)
     state = await _load_idle_project(project_id)
     if is_workflow_complete(state):
+        if store.light_home() and request and "X-V4-Web-Search" in request.headers:
+            raise HTTPException(409, "El análisis ya terminó. No se repetirá la búsqueda.")
         if store.DATABASE_URL and not state.analysis_generation_id:
             await _retry_completed_analysis(state)
             return {"status": "accepted", "project_id": project_id}
@@ -1449,9 +1483,11 @@ async def run_full_workflow(
         # concurrent edit. An acceptance request must never launch phases.
         raise HTTPException(409, "Analysis changed. Review the pending phases before running.")
 
+    web = None
     if store.light_home():
         headers = request.headers if request else {}
-        _check_light_review(state, headers.get("X-V4-Review"), headers.get("X-V4-Risk"))
+        web = _check_light_review(state, headers.get("X-V4-Review"), headers.get("X-V4-Risk"),
+                                  headers.get("X-V4-Web-Search"))
     acquisition = await _acquire_project_run(project_id)
     if acquisition.durable and not store.light_home():
         try:
@@ -1471,7 +1507,7 @@ async def run_full_workflow(
         return {"status": "started", "project_id": project_id, "run_id": acquisition.run.run_id}
 
     running.add(project_id)
-    background_tasks.add_task(_run_workflow, project_id, acquisition.run.run_id)
+    background_tasks.add_task(_run_workflow, project_id, acquisition.run.run_id, **({"web": web} if web else {}))
     return {"status": "started", "project_id": project_id, "run_id": acquisition.run.run_id}
 
 
@@ -1639,7 +1675,8 @@ async def patch_project_input(project_id: str, req: PatchProjectInputRequest):
 
     invalidated: list[str] = []
     sequence = get_workflow_phase_sequence(getattr(state, "project_type", "strategic_audit"))
-    if any(key in ("brief", "data", "comparison") for key in changed_keys):
+    if any(key in ("brief", "data", "comparison", "confidential") for key in changed_keys):
+        state.web_review = None
         restart_phase = "classify" if "classify" in sequence else sequence[0]
         invalidated = _invalidate_from_phase(state, restart_phase, include_self=True)
         state.current_phase = invalidated[0] if invalidated else restart_phase
@@ -2766,7 +2803,7 @@ def _phase_failure_detail_value(detail, key: str) -> str:
     return str(getattr(detail, key, "") or "")
 
 
-async def _run_workflow(project_id: str, run_id: str | None = None, *, job_id: str = ""):
+async def _run_workflow(project_id: str, run_id: str | None = None, *, job_id: str = "", web=None):
     """Bind telemetry and write ownership to the same worker task."""
     async with telemetry_scope(
         entry_point=ENTRY_POINT_API_WORKFLOW_RUN,
@@ -2775,7 +2812,7 @@ async def _run_workflow(project_id: str, run_id: str | None = None, *, job_id: s
         job_id=job_id,
     ):
         async with workflow_run_state.workflow_owner(run_id, project_id):
-            await _run_workflow_sequence_for_run(project_id, run_id)
+            await _run_workflow_sequence_for_run(project_id, run_id, **({"web": web} if web else {}))
 
 
 async def _current_generation_id(state: ProjectState) -> str | None:
@@ -2883,7 +2920,7 @@ async def _accept_completed_analysis(
         raise
 
 
-async def _run_workflow_sequence_for_run(project_id: str, run_id: str | None = None):
+async def _run_workflow_sequence_for_run(project_id: str, run_id: str | None = None, *, web=None):
     current_phase = ""
     try:
         state = await store.load(project_id)
@@ -2897,6 +2934,8 @@ async def _run_workflow_sequence_for_run(project_id: str, run_id: str | None = N
                 )
             return
         if store.light_home():
+            if web and not state.confidential and web[:2] == (state._edit_revision, state.brief):
+                state._web_limit = web[2]
             elapsed = state.budget_consumed.get("light_elapsed_seconds", 0)
             state.budget_consumed["wall_clock_started_at"] = time.monotonic() - elapsed
         current_phase = state.current_phase or ""

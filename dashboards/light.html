@@ -46,7 +46,9 @@
           <label class="sr" for="brief">Tu decisión</label>
           <textarea id="brief" required rows="5" placeholder="Por ejemplo, ¿conviene fabricar una primera tirada de cuadernos azules o verdes para la feria?"></textarea>
           <details id="more">
-            <summary>Nombre y detalles opcionales</summary>
+            <summary>Privacidad, nombre y detalles opcionales</summary>
+            <label class="web-check"><input id="confidential" type="checkbox" checked>Proyecto confidencial</label>
+            <p class="hint">Bloquea las búsquedas web. El análisis sigue usando la API de Anthropic. Solo si la pregunta es pública puedes quitar esta marca y elegir si buscar al revisar el envío.</p>
             <label for="name">Nombre de la decisión</label>
             <input id="name" placeholder="Usar el inicio de mi pregunta" maxlength="160">
             <label for="data">Contexto, datos o límites</label>
@@ -155,8 +157,14 @@
               <p class="hint">Hay indicios de empleo, crédito, seguros o educación. Comprueba si la decisión afecta a personas en alguno de esos ámbitos.</p>
               <select id="risk-check"><option value="">Elige un nivel de riesgo</option></select>
             </div>
+            <p id="web-hint" class="hint"></p>
+            <div class="summary" id="web-option" hidden>
+              <label class="web-check"><input id="web-search" type="checkbox" autocomplete="off" aria-describedby="web-warning">Buscar en la web en este análisis</label>
+              <p id="web-warning" class="hint"></p>
+              <details id="web-preview"><summary>Ver pregunta e instrucciones para la búsqueda</summary><p id="web-question"></p><p id="web-instructions" lang="en"></p></details>
+            </div>
             <div class="prices">
-              <div><h2>Costo estimado</h2><strong id="cost">—</strong></div>
+              <div><h2 id="cost-label">Costo estimado</h2><strong id="cost" aria-live="polite">—</strong></div>
               <div><label for="limit">Tope total en USD</label><input id="limit" type="number" inputmode="decimal" min="0.01" step="0.01" required value="2.00"></div>
             </div>
             <p id="consumed" class="hint"></p>
@@ -189,6 +197,11 @@
           <details id="decision-details" hidden>
             <summary>Ver requisitos, diferencias y responsable</summary>
             <p id="decision-context"></p>
+          </details>
+          <details id="web-evidence" hidden>
+            <summary>Fuentes web · separadas de tus documentos</summary>
+            <p id="web-status" class="hint"></p>
+            <ul id="web-sources"></ul>
           </details>
           <footer class="downloads">
             <strong>Descargar informe</strong>

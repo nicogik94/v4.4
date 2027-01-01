@@ -78,6 +78,10 @@ def server(folder):
         from tests.test_light_flow import SyntheticAnthropic
 
         fake = SyntheticAnthropic()
+        if (folder / "public-case").exists():
+            from tests.test_optional_web_search import response, stub
+            requests = stub(fake, response())
+            fake.outputs["report"] = "## Recomendación\nElegir Azul.\n\n## Por qué se recomienda\nEntrega antes."
 
         def record(phase):
             with (folder / "calls").open("a", encoding="ascii") as log:
@@ -85,6 +89,8 @@ def server(folder):
             if phase == "audit" and (folder / "interrupt").exists():
                 (folder / "interrupt").unlink()
                 os._exit(77)  # Simulate a power loss without cleanup in this test child only.
+            if phase == "audit" and (folder / "public-case").exists():
+                assert len(requests) == 1 and NOTE not in str(requests)
             if phase in {"audit", "strategy", "report"}:
                 expected = [NOTE]
                 if (folder / "trio").exists():
@@ -440,6 +446,63 @@ def run_cycle(browser, folder, args, boots, number):
             assert db.execute("SELECT status FROM runs").fetchall() == [("succeeded",)]
 
 
+def exercise_public_choice(browser, folder, args, boots):
+    """Review a public question, withhold private context and veto a fictional offer."""
+    (folder / "configured").touch()
+    (folder / "public-case").touch()
+    with opened_browser(browser, folder, args, boots) as page:
+        page.locator("#brief").fill(DECISION)
+        page.locator("#more summary").click()
+        assert page.locator("#confidential").is_checked()
+        page.locator("#data").fill(NOTE)
+        page.locator("#confidential").uncheck()
+        page.locator("#compare-panel summary").click()
+        page.locator("#start-options").click()
+        for index, color in enumerate(("Azul", "Verde")):
+            option = page.locator("#options .option").nth(index)
+            option.locator(".option-name").fill(color)
+            option.locator(".add-condition").click()
+            option.locator(".condition-name").fill("Muestra aprobada")
+            option.locator(".condition-status").select_option("failed" if index == 0 else "met")
+            option.locator(".condition-evidence").fill("Registro de papel")
+        page.locator("#compare-cost").check()
+        page.locator("#deadline").fill("14")
+        for index, cost in enumerate(("106", "100")):
+            row = page.locator("#quotes .offer").nth(index)
+            row.locator(".cost").fill(cost)
+            row.locator(".duration").fill(str(12 + index * 2))
+        page.locator("#usable-time").fill("2")
+        page.locator("#time-value").fill("1")
+        page.locator("#owner").fill("Coordinación")
+        page.locator("#next").click()
+        page.locator("#to-review").click()
+        page.locator("#web-option").wait_for()
+        assert not page.locator("#web-search").is_checked()
+        page.locator("#web-preview summary").click()
+        assert page.locator("#web-question").inner_text() == DECISION
+        assert NOTE not in page.locator("#web-option").inner_text()
+        page.locator("#web-preview summary").click()
+        initial = page.locator("#cost").inner_text()
+        page.locator("#web-search").check()
+        assert page.locator("#cost").inner_text() != initial
+        screen(page, args, "3-public")
+        button = page.locator("#run").bounding_box()
+        assert button["y"] + button["height"] <= page.viewport_size["height"], button
+        page.locator("#run").click()
+        page.locator("#p4").wait_for(timeout=45_000)
+        assert page.locator("#recommendation").inner_text() == "Aplazar la decisión."
+        page.locator("#decision-details").evaluate("el => el.open = true")
+        assert "Coordinación" in page.locator("#decision-context").inner_text()
+        assert "Descartada" in page.locator("#decision-context").inner_text()
+        page.locator("#calculation summary").click()
+        assert "MXN" in page.locator("#cost-detail").inner_text()
+        page.locator("#web-evidence summary").click()
+        assert page.locator("#web-sources a").get_attribute("href") == "https://example.org/fictional-paper"
+        assert page.locator("#web-sources a").get_attribute("referrerpolicy") == "no-referrer"
+        screen(page, args, "4-public")
+    print("Public opt-in and mandatory veto passed offline.", flush=True)
+
+
 def run(args):
     from playwright.sync_api import sync_playwright
 
@@ -451,6 +514,8 @@ def run(args):
         ])
         try:
             exercise_recovery(browser, args, boots)
+            with TemporaryDirectory(prefix="light-public-") as directory:
+                exercise_public_choice(browser, Path(directory), args, boots)
             for number in range(1, args.cycles + 1):
                 with TemporaryDirectory(prefix="light-") as directory:
                     run_cycle(browser, Path(directory), args, boots, number)

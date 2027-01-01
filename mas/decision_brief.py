@@ -24,21 +24,41 @@ def has_final_memo(state: ProjectState) -> bool:
     return state.project_type == "strategic_audit" and state.report_output_mode == "standard"
 
 
-def decision_report(state: ProjectState) -> str:
+def web_appendix(state: ProjectState) -> str:
+    """Read-only attribution. Uploaded files and public citations have different provenance."""
+    web = getattr(state, "web_review", None)
+    if getattr(state, "confidential", True) or not web or not state.report:
+        return ""
+    es = (state.report_output_language or state.output_language) == "es-MX"
+    lines = ["## Fuentes web · consulta en UTC" if es else "## Web sources · accessed in UTC"]
+    if web.status != "cited" or not web.sources:
+        lines.append("Sin citas web utilizables." if es else "No usable web citations.")
+    else:
+        for source in web.sources:
+            # Keep untrusted headings, HTML and markdown links out of document layout.
+            label = re.sub(r"[\[\]<>*_#|!\\]", " ", " ".join(source.title.split())).strip()
+            lines.append(f"- {source.accessed_on} · {label or 'Web'} · <{source.url}>")
+    return "\n".join(lines)
+
+
+def decision_report(state: ProjectState, *, include_web=True) -> str:
     """Recheck structured controls even on a historical or imported report."""
     original = state.report or ""
     if state.comparison and original.strip():
         body = strip_surfaced_section(original)
         hold = comparison_hold(state, body)
         if hold and body.strip() != hold.strip():
-            return hold
+            original = hold
+    appendix = web_appendix(state) if include_web else ""
+    if appendix and appendix not in original:
+        return original.rstrip() + "\n\n" + appendix
     return original
 
 
 def build_decision_brief(state: ProjectState) -> dict | None:
     from orchestrator import _decision_memo_headings
 
-    report = decision_report(state)
+    report = decision_report(state, include_web=False)
     if not report.strip():
         return None
     language = state.report_output_language or state.output_language
@@ -105,6 +125,8 @@ def build_decision_brief(state: ProjectState) -> dict | None:
         "risks": risks or section(headings[5]),
         "next": section(headings[7], "Next steps", "Próximos pasos", "Siguientes pasos") or public(first.action if first else ""),
     }
+    if not state.confidential and state.web_review:
+        brief["web"] = state.web_review.model_dump(mode="json")
     if not controlled:
         return brief
 
