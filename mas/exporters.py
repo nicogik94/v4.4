@@ -622,7 +622,7 @@ def _render_client_dossier(
     if state.comparison and state.report:
         # Keep the ordinary client evidence and disclosure filters. Only the
         # decision sections must never fall back to a superseded strategy.
-        brief = build_decision_brief(state)
+        brief = build_decision_brief(state, preserve_citations=True)
         section_bodies.update({
             "Recommended path": brief["recommendation"],
             "Why this is recommended": brief["why"],

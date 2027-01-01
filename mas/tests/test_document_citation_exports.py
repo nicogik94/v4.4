@@ -115,6 +115,70 @@ class TestDocumentCitationExports(unittest.TestCase):
     def test_delivery_quoted_internal_heading_hides_its_section(self):
         self._check_delivery_sections("quoted", "> ### Notas internas\n> SOLOEQUIPO731.")
 
+    def test_compared_options_keep_public_decision_citations_in_both_downloads(self):
+        from decision_brief import build_decision_brief
+        from state import DecisionComparison
+        from tests.test_required_conditions import comparison
+
+        self.state.comparison = DecisionComparison(**comparison())
+        ids = [self.upload(f"Measured sample {n}.", f"record{n}.txt") for n in range(3)]
+        self.state.report = (
+            "## Recommendation\nChoose Norte.\n\n"
+            f"## Why this is recommended\nMeasured sample 0. [Evidence: {ids[0]} | chunk=1]\n\n"
+            "## Evidence Used\nSee the individual claims.\n\n"
+            f"## Key risks\nMeasured sample 1. [Evidence: {ids[1]} | chunk=1]\n\n"
+            f"## Next steps\nMeasured sample 2. [Evidence: {ids[2]} | chunk=1]\n\n"
+            "## Internal notes\nHIDDENINTERNAL932.\n"
+        )
+        brief = build_decision_brief(self.state)
+        self.assertEqual(brief["selected"], "Norte")
+        self.assertNotIn("[Evidence:", str(brief))
+
+        def check(profile, text):
+            self.assertIn("Choose Norte.", text)
+            self.assertNotIn("HIDDENINTERNAL932", text)
+            # The dossier orders rationale, next steps, then risks.
+            for number, n in enumerate((0, 2, 1), start=1):
+                self.assertIn(f"Measured sample {n}. [Source {number}]", text)
+                self.assertIn(f"[Source {number}] record{n}.txt", text)
+                self.assertNotIn(ids[n], text)
+
+        self._check_delivery(self.state, check, ("client_dossier",))
+
+    def test_comparison_in_spanish_keeps_only_markers_from_the_final_report(self):
+        from state import DecisionComparison
+        from tests.test_required_conditions import comparison
+
+        self.state.report_output_language = "es-MX"
+        item = self.upload("Entrega medida.", "registro.txt")
+        self.state.report = (
+            "## Recomendación\nElegir Norte.\n\n"
+            f"## Por qué se recomienda\nEntrega medida. [Evidence: {item} | chunk=1]\n"
+            "\n## Evidencia utilizada\nRegistro del ensayo.\n"
+        )
+        for status in ("met", "failed"):
+            self.state.comparison = DecisionComparison(**comparison(status))
+            text = export_text(self.state, "client_dossier", "docx")
+            self.assertEqual("Entrega medida. [Fuente 1]" in text, status == "met")
+            self.assertEqual("Aplazar la decisión." in text, status == "failed")
+            self.assertNotIn(item, text)
+
+    def test_compared_options_never_restore_a_revoked_claim(self):
+        from state import DecisionComparison
+        from tests.test_required_conditions import comparison
+
+        self.state.comparison = DecisionComparison(**comparison())
+        marker = self._delivery_marker(self.state, "WITHHELDINFO938.", restricted=True)
+        self.state.report = ("## Recommendation\nChoose Sur.\n\n"
+                             f"## Why this is recommended\nWITHHELDCLAIM938. {marker}\n")
+
+        def check(profile, text):
+            self.assertNotIn("WITHHELD", text)
+            self.assertNotIn("ejemplo.docx", text)
+            self.assertIn("[Unresolved reference]", text)
+
+        self._check_delivery(self.state, check, ("client_dossier",))
+
     def test_delivery_plain_internal_heading_hides_its_section(self):
         self._check_delivery_sections("plain", "### Notas internas\nSOLOEQUIPO731.")
 
