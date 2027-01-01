@@ -189,8 +189,9 @@ function loadCosts(terms) {
   $('time-value').value = terms?.time_value ?? '';
   $('already-included').checked = Boolean(terms?.already_included);
   $('quotes').replaceChildren();
-  for (const quote of terms?.quotes || [{}, {}]) {
-    const field = $('quote-template').content.firstElementChild.cloneNode(true);
+  const rows = nodes('#options .option');
+  for (const [i, quote] of (terms?.quotes || []).entries()) {
+    const field = rows[i].quoteField;
     field.querySelector('.cost').value = quote.cost ?? '';
     field.querySelector('.duration').value = quote.duration ?? '';
     if ((quote.basis && quote.basis !== 'total') || (quote.unit && quote.unit !== terms.unit) ||
@@ -201,9 +202,7 @@ function loadCosts(terms) {
       field.querySelector('.duration').value = '';
       field.append(node('p', 'Se conserva la oferta con otra base o unidad. Para reemplazarla, completa costo y tiempo en las unidades comunes.', 'hint'));
     }
-    $('quotes').append(field);
   }
-  updateCosts();
 }
 $('compare-cost').onchange = $('already-included').onchange = updateCosts;
 $('options').addEventListener('input', updateCosts);
@@ -220,13 +219,15 @@ function magnitude(field) {
 }
 
 function costData() {
-  if (!$('compare-cost').checked) return null;
+  const rows = nodes('#options .option');
+  if (!$('compare-cost').checked || rows.length !== 2) return null;
   const currency = $('currency').value.trim().toUpperCase();
   if (!/^[A-Z]{3}$/.test(currency)) throw new Error('Escribe la moneda con tres letras, por ejemplo MXN.');
   const unit = $('time-unit').value;
   const included = $('already-included').checked;
   return {
-    quotes: nodes('#quotes .offer').map(field => {
+    quotes: rows.map(row => {
+      const field = row.quoteField;
       const cost = magnitude(field.querySelector('.cost'));
       const duration = magnitude(field.querySelector('.duration'));
       if (field.originalQuote && cost == null && duration == null) return field.originalQuote;
@@ -246,6 +247,16 @@ function refreshOptions() {
   const options = nodes('#options .option');
   $('start-options').hidden = options.length > 0;
   $('comparison').hidden = !options.length;
+  if (options.length === 2) {
+    const fields = options.map(row => row.quoteField);
+    const previous = nodes('#quotes .offer');
+    if (previous.some((field, i) => field !== fields[i])) {
+      // The reusable lead and its value belonged to the previous pair.
+      $('usable-time').value = $('time-value').value = '';
+      $('already-included').checked = false;
+    }
+    $('quotes').replaceChildren(...fields);
+  }
   updateCosts();
   options.forEach((row, i) => {
     row.querySelector('legend').textContent = 'Opción ' + (i + 1);
@@ -266,6 +277,9 @@ function addCondition(row, value = {}) {
 
 function addOption(value = {}) {
   const row = $('option-template').content.firstElementChild.cloneNode(true);
+  // Keep the offer (including any original API units) with its option even
+  // while the cost panel is hidden or a third alternative is being edited.
+  row.quoteField = $('quote-template').content.firstElementChild.cloneNode(true);
   row.querySelector('.option-name').value = value.name || '';
   for (const item of value.requirements || []) addCondition(row, item);
   row.querySelector('.add-condition').onclick = () => {

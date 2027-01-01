@@ -64,6 +64,27 @@ def test_no_silent_currency_scope_or_time_conversion(change):
     assert evaluate(data)["winner"] is None
 
 
+@pytest.mark.parametrize("basis", ["item", "batch", "month"])
+def test_unit_premiums_cannot_be_subtracted_from_a_total_time_benefit(basis):
+    data = terms(time_value=4)
+    for q, price in zip(data["quotes"], (106, 100)):
+        q.update(basis=basis, cost=price)
+    result = evaluate(data)
+    assert result["status"] == "pending" and result["winner"] is None
+    assert result["benefit"] is result["net_saving"] is result["break_even"] is None
+    assert "total" in result["explanation"]
+    state = ProjectState(comparison=comparison() | {"economics": data},
+                         output_language="es-MX", report=proposal("Norte"))
+    integrity.apply_decision_integrity(state)
+    assert "Aplazar la decisión." in state.report and "Contratar Norte" not in state.report
+
+    # Only the operator knows the quantity or horizon. Here it is 100.
+    for q in data["quotes"]:
+        q.update(basis="total", cost=q["cost"] * 100)
+    result = evaluate(data)
+    assert (result["winner"], result["benefit"], result["net_saving"]) == ("Sur", "8", "592")
+
+
 @pytest.mark.parametrize("value", [True, "-1", "NaN", Decimal("Infinity"), "0.1234567", "1,000"])
 def test_invalid_and_unsafe_amounts(value):
     with pytest.raises(ValidationError):
