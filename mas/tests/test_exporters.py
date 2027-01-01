@@ -716,6 +716,8 @@ def make_client_language_polish_state(project_id: str = "client-language-polish"
         project_id=project_id,
         project_name="Automation ROI client language polish",
         brief="Decide whether the Automation ROI pilot is ready for client rollout.",
+        hypotheses=[Hypothesis(id="H5", text="Queue occupancy drives delays"),
+                    Hypothesis(id="H9", text="Weekly training lifts adoption")],
         report="""# Executive Summary
 Run Sprint 0 first.
 
@@ -871,8 +873,10 @@ def _assert_client_language_polished(testcase: unittest.TestCase, compact: str) 
     testcase.assertIn("This helps indicate that the tool and staff time budget is approved and available", compact)
     testcase.assertIn("This indicates that minimum controls are in place before go-live", compact)
     testcase.assertIn("Operations Lead indicates the output is trustworthy", compact)
-    testcase.assertIn("the technical feasibility check", compact)
-    testcase.assertIn("the momentum assumption", compact)
+    testcase.assertIn("Queue occupancy drives delays", compact)
+    testcase.assertIn("Weekly training lifts adoption", compact)
+    testcase.assertNotIn("the technical feasibility check", compact)
+    testcase.assertNotIn("the momentum assumption", compact)
     testcase.assertIn("the automation architecture assumption", compact)
 
 
@@ -1637,7 +1641,8 @@ Decision Gates remain the threshold source of truth.
         ):
             self.assertIn(concrete, client_combined)
         self.assertNotRegex(client_combined, r"\bH(10|[1-9])\b")
-        self.assertIn("hypothesis 1", client_combined)
+        self.assertIn("Lead quality controls activation-to-conversion lag", client_combined)
+        self.assertNotIn("hypothesis 1", client_combined)
         self.assertIn("Expected trend under remediation: down", client_combined)
         self.assertIn("Expected trend under remediation: up", client_combined)
         self.assertNotIn("Direction: up", client_combined)
@@ -2672,10 +2677,10 @@ FMEA RPN 336 BF 12 DQ 65 H_norm 0.12 rho 0.45 [#24]
             "risk priority",
             "structured risk review",
             "structural confidence signal",
-            "evidence quality signal",
+            "decision quality indicator",
             "uncertainty signal",
             "related-hypothesis risk",
-            "user-value hypothesis",
+            "Search-driven briefs increase CTR",
             "schema overlap score",
             "forecast accuracy check",
             "calibration check",
@@ -2690,6 +2695,8 @@ FMEA RPN 336 BF 12 DQ 65 H_norm 0.12 rho 0.45 [#24]
         self.assertNotIn("model-generated prior", client_markdown)
         self.assertNotIn("internal confidence diagnostic", client_markdown)
         self.assertNotIn("evidence quality diagnostic", client_markdown)
+        self.assertNotIn("evidence quality signal", client_markdown)
+        self.assertNotIn("user-value hypothesis", client_markdown)
         self.assertNotIn("structured risk priority", client_markdown)
 
     def test_monitor_signals_fill_success_metrics_when_strategy_metrics_empty(self):

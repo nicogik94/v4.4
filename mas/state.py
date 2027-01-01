@@ -1403,7 +1403,7 @@ class ProjectState(BaseModel):
     phase_status: dict[str, PhaseStatus] = Field(default_factory=lambda: {
         p: PhaseStatus.PENDING for p in STRATEGIC_AUDIT_PHASE_SEQUENCE
     })
-    phase_confidence: dict[str, float] = Field(default_factory=dict)
+    phase_confidence: dict[str, float | None] = Field(default_factory=dict)
     phase_run_completed_at: dict[str, str] = Field(default_factory=dict)
     phase_failure_details: dict[str, PhaseFailureDiagnostic] = Field(default_factory=dict)
     re_entry_count: dict[str, int] = Field(default_factory=lambda: {

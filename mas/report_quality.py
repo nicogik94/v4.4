@@ -1370,7 +1370,7 @@ def client_simplify_text(text: str, *, sparse_evidence: bool = False) -> str:
         (r"\b(?:FMEA-derived labels?|FMEA)\b", "structured risk review"),
         (r"\b(?:RPN|risk priority numbers?)(?:\s*[=:]\s*\d+(?:\.\d+)?|\s+\d+(?:\.\d+)?)?\b", "risk priority score"),
         (r"(?<!structural\s)\b(?:Bayes factor|BF)(?:\s*[=:]\s*\d+(?:\.\d+)?|\s+\d+(?:\.\d+)?)?\b", "structural confidence signal"),
-        (r"\bDQ(?:\s*[=:]\s*\d+(?:\.\d+)?|\s+\d+(?:\.\d+)?)?\b", "evidence quality signal"),
+        (r"\bDQ(?:\s*[=:]\s*\d+(?:\.\d+)?|\s+\d+(?:\.\d+)?)?\b", "decision quality indicator"),
         (r"\bH_norm(?:\s*[=:]\s*\d+(?:\.\d+)?|\s+\d+(?:\.\d+)?)?\b", "uncertainty signal"),
         (
             r"\b(?:portfolio correlation|correlation coefficient|rho)(?:\s*[=:]\s*[01]?(?:\.\d+)?|\s+[01]?(?:\.\d+)?)?\b"
@@ -3188,17 +3188,28 @@ def _combined_state_text(state: Any) -> str:
 
 
 def _replace_hypothesis_ids(value: str) -> str:
-    labels = {
-        "1": "user-value hypothesis",
-        "2": "architecture hypothesis",
-        "3": "scope-risk hypothesis",
-    }
+    return re.sub(r"\bH(\d+)\b", r"hypothesis \1", value)
 
-    def repl(match: re.Match[str]) -> str:
-        number = match.group(1)
-        return labels.get(number, f"hypothesis {number}")
 
-    return re.sub(r"\bH(\d+)\b", repl, value)
+def resolve_hypothesis_titles(value: str, state: Any) -> str:
+    """A project-local ID has no intrinsic meaning. Never guess from the number."""
+    known = {}
+    for item in getattr(state, "hypotheses", None) or ():
+        key = item.id.upper()
+        title = " ".join(item.text.split()).strip().rstrip(".")
+        if key in known or not title or re.search(r"[\[\]<>|#]|https?://|\b(?:operator.only|storage_ref)\b", title, re.I):
+            known[key] = ""
+        else:
+            known[key] = title
+    if not known:
+        return value
+
+    def replace(match):
+        title = known.get("H" + match[1])
+        return f"“{title}”" if title else match[0]
+
+    return re.sub(r"(?<![\w./#:\-])(?:H|hypothesis[ \t]+|hipótesis[ \t]+)(\d+)\b(?![-_/])",
+                  replace, value, flags=re.I)
 
 
 def _simplify_sparse_precision(value: str) -> str:
@@ -3281,6 +3292,7 @@ def _cleanup_client_replacement_artifacts(value: str) -> str:
         "model-generated prior",
         "structural confidence signal",
         "evidence quality signal",
+        "decision quality indicator",
         "uncertainty signal",
         "structured risk review",
         "risk priority score",
@@ -3315,8 +3327,33 @@ def _normalize_export_line(line: str, audience: str) -> str:
     return _restore_export_fragments(value, fragments)
 
 
+def qualify_analytical_terms(value: str) -> str:
+    """Clarify prose claims without treating a count as a significance test."""
+    value = re.sub(r"\bRPN(?:[ \t]+RPN)+\b", "RPN", value)
+    value = re.sub(r"\bEVSI\b(?!\s*\((?:expected value|valor esperado))",
+                   "EVSI (expected value of sample information)", value)
+    value = re.sub(r"\brisk priority score(?:[ \t]*(?:[,:/·—-][ \t]*)?\(?risk priority score\)?)+",
+                   "risk priority score", value, flags=re.I)
+    if not re.search(r"statistically|estadísticamente", value, re.I):
+        return value
+
+    def qualify(match):
+        part = match[0]
+        small_n = r"\b(?:n\s*=\s*[1-9]\b|[1-9]\s+(?:observations|samples|observaciones|muestras)\b)"
+        if not re.search(small_n, part, re.I) or re.search(
+            r"\b(?:not|no|sin|never|isn't|aren't|cannot|insufficient|p[- ]?value)\b|\bp\s*[=<>≤≥]", part, re.I
+        ):
+            return part
+        part = re.sub(r"\bstatistically (?:meaningful|significant)\b",
+                      "exploratory (the sample size alone cannot establish statistical significance)", part, flags=re.I)
+        return re.sub(r"\bestadísticamente significativ[oa]s?\b",
+                      "de carácter exploratorio (el tamaño de la muestra por sí solo no demuestra significación estadística)",
+                      part, flags=re.I)
+    return re.sub(r"[^.!?\n|]+", qualify, value)
+
+
 def _normalize_common_export_text(value: str) -> str:
-    text = str(value or "")
+    text = qualify_analytical_terms(str(value or ""))
     reduced_sprint0 = re.match(
         r"^(\s*)([1-4])\s+(billing reconciliation|cohort retention|funnel conversion|10 churn/user interviews)\s*$",
         text,
@@ -3464,7 +3501,7 @@ def _normalize_client_export_text(value: str) -> str:
         (r"\bunconfirmed structural prior probability\b", "structural prior"),
         (r"\bunconfirmed model-generated prior probability\b", "structural prior"),
         (r"\binternal confidence diagnostic\b", "structural confidence signal"),
-        (r"\bevidence quality diagnostic\b", "evidence quality signal"),
+        (r"\bevidence quality (?:diagnostic|signal)\b", "decision quality indicator"),
         (r"\bstructured risk priority\b", "risk priority score"),
         (r"\boperator-confirmed threshold required\b", "provisional threshold"),
         (r"\bcitation unavailable\b", ""),
@@ -3475,6 +3512,7 @@ def _normalize_client_export_text(value: str) -> str:
     text = re.sub(r"\bstructural prior(?:\s+structural prior)+\b", "structural prior", text, flags=re.I)
     text = re.sub(r"\bstructural prior\.\s*\d+\b", "structural prior", text, flags=re.I)
     text = re.sub(r"\brisk priority score\s+\d+(?:\.\d+)?\b", "risk priority score", text, flags=re.I)
+    text = qualify_analytical_terms(text)
     text = _normalize_client_legal_review_effort_placeholder(text)
     text = _normalize_client_operator_placeholder_language(text)
     return text

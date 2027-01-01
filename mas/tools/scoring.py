@@ -18,7 +18,7 @@ from workflow_templates import TECHNOLOGY_READINESS_PHASE_SEQUENCE, get_downstre
 
 # ═══ CONVERGENCE GATE EVALUATOR ═══
 
-def check_gate(state: ProjectState, phase: str) -> dict:
+def check_gate(state: ProjectState, phase: str, *, fresh_output: bool = False) -> dict:
     """
     Evaluate whether a phase's exit gate is met.
     Returns: {"passed": bool, "blocking": [reasons], "confidence": float | None}
@@ -28,6 +28,11 @@ def check_gate(state: ProjectState, phase: str) -> dict:
     no gate to score, so there is no confidence to report. Reporting 1.0 there
     would fabricate a maximally-confident deterministic result out of an absent
     configuration, and callers cannot tell that apart from a real 1.0.
+
+    At acceptance, confidence describes the fraction of configured checks
+    satisfied by this output. This is gate coverage, never a probability of
+    success. Later reads retain the recorded value, including legacy scores.
+    No check can be compensated by another. Any blocker still fails the gate.
     """
     config = GATE_CONFIGS.get(phase)
     if not config:
@@ -35,6 +40,7 @@ def check_gate(state: ProjectState, phase: str) -> dict:
 
     blocking = []
     output = getattr(state, phase, None)
+    checks = 1 if output is None or isinstance(output, list) else max(1, len(config.required_fields))
 
     # Check required fields
     if output is not None:
@@ -54,21 +60,32 @@ def check_gate(state: ProjectState, phase: str) -> dict:
     if phase == "classify" and state.classify:
         bf = state.classify.bf
         dq_total = sum(state.classify.dq)
+        checks += bool(config.bayesian_threshold) + bool(config.dq_minimum)
         if config.bayesian_threshold and bf <= config.bayesian_threshold:
             blocking.append(f"BF={bf:.1f}, need >{config.bayesian_threshold}")
         if config.dq_minimum and dq_total < config.dq_minimum:
             blocking.append(f"DQ={dq_total:.0f}%, need >={config.dq_minimum}%")
 
     if phase == "hypotheses" and state.hypotheses:
+        checks += 2
         if len(state.hypotheses) < 3:
             blocking.append(f"Only {len(state.hypotheses)} hypotheses, need >=3")
         if not state.sealed:
             blocking.append("Hypotheses not sealed")
 
-    confidence = state.phase_confidence.get(phase, 0.0)
+    confidence = ((checks - len(blocking)) / checks if fresh_output
+                  else state.phase_confidence.get(phase) or 0.0)
     passed = len(blocking) == 0 and confidence >= config.min_confidence
 
     return {"passed": passed, "blocking": blocking, "confidence": confidence}
+
+
+def record_gate_confidence(state: ProjectState, phase: str, *, failed: bool = False) -> None:
+    """Score only finalized, sealed output. Never carry the previous run into its replacement."""
+    if failed:
+        state.phase_confidence[phase] = 0.0 if phase in GATE_CONFIGS else None
+    else:
+        state.phase_confidence[phase] = check_gate(state, phase, fresh_output=True)["confidence"]
 
 
 # ═══ RE-ENTRY TRIGGER EVALUATOR ═══

@@ -8144,10 +8144,11 @@ function renderInspectorDecide() {
     </div>
     ${Object.keys(phaseConf).length ? `
       <div class="ins-section">
-        <div class="ins-section-head"><h5>Phase confidence</h5></div>
+        <div class="ins-section-head"><h5>Phase confidence</h5><span class="meta">Gate checks, not success odds</span></div>
         <div class="ins-section-body">
           <div class="ins-dq-grid">
             ${Object.entries(phaseConf).map(([phase, v]) => {
+              if (v == null) return `<div class="ins-dq-row"><div class="label">${escapeHtml(phase)}</div><span>Not scored</span><span>—</span></div>`;
               const pct = Math.min(100, Math.max(0, Number(v) * 100));
               const cls = pct >= 80 ? 'good' : (pct >= 50 ? 'warn' : 'bad');
               return `<div class="ins-dq-row"><div class="label">${escapeHtml(phase)}</div><div class="bar"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div><div class="value">${pct.toFixed(0)}%</div></div>`;
@@ -8322,17 +8323,9 @@ function renderInspectorReport() {
     </div>`;
   }
   const fs = state.project.fullState;
-  const dq = fs?.dq || {};
-  const dqRows = [
-    ['frame', dq.frame],
-    ['alt', dq.alt],
-    ['info', dq.info],
-    ['val', dq.val],
-    ['reas', dq.reas],
-    ['commit', dq.commit],
-  ];
+  const dq = fs?.recorded_dq;
   const ptype = fs?.project_type || 'strategic_audit';
-  const hasDq = ptype === 'strategic_audit' && dqRows.some(([, v]) => v != null && Number(v) > 0);
+  const hasDq = ptype === 'strategic_audit' && dq?.available && Number.isFinite(dq.total);
   const reportExists = typeof state.project.report === 'string' && state.project.report.length > 0;
   const sqi = fs?.sqi?.sqi_overall != null ? Number(fs.sqi.sqi_overall).toFixed(1) : '—';
   const det = fs?.det_scores?.overall != null ? Number(fs.det_scores.overall).toFixed(1) : '—';
@@ -8359,15 +8352,10 @@ function renderInspectorReport() {
     </div>
     ${hasDq ? `
       <div class="ins-section">
-        <div class="ins-section-head"><h5>DQ scores</h5></div>
+        <div class="ins-section-head"><h5>Decision quality (DQ)</h5><strong>${dq.total}</strong></div>
         <div class="ins-section-body">
-          <div class="ins-dq-grid">
-            ${dqRows.map(([k, v]) => {
-              const pct = Math.min(100, Math.max(0, Number(v || 0) * 10)); // 0-10 scale → percent
-              const cls = pct >= 80 ? 'good' : (pct >= 50 ? 'warn' : 'bad');
-              return `<div class="ins-dq-row"><div class="label">${escapeHtml(k)}</div><div class="bar"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div><div class="value">${v != null ? Number(v).toFixed(1) : '—'}</div></div>`;
-            }).join('')}
-          </div>
+          <p>Recorded components · ${escapeHtml(dq.components.join(' + '))}</p>
+          <p class="meta">Source · ${escapeHtml(dq.source)}</p>
         </div>
       </div>` : ''}
     <div class="ins-section">

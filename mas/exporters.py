@@ -28,6 +28,7 @@ from reportlab.platypus import (
 )
 
 from report_quality import (
+    resolve_hypothesis_titles,
     EVIDENCE_CATEGORY_COVERAGE_WARNING,
     NO_CONCRETE_LOCATORS_CLIENT_NOTE,
     PARTIAL_EVIDENCE_CAVEAT,
@@ -348,15 +349,6 @@ What would change this recommendation?
 - If leadership will not honor the spend gate, run only capped canary experiments.
 - If measurement cannot be repaired within 30 days, reduce scope to billing reconciliation, cohort retention, funnel conversion, and 10 user/churn interviews."""
 
-SPARSE_GROWTH_SPRINT0_EVIDENCE_PACK = """Collect one evidence pack before treating this as a measured growth recommendation:
-
-- billing/product metric reconciliation
-- cohort retention curves
-- funnel and channel-mix review
-- churned-customer interviews
-- win/loss or pipeline conversion review
-- CAC, LTV, NRR, and expansion baseline"""
-
 EMPTY_HYPOTHESES = "No hypotheses have been generated yet."
 EMPTY_UPLOADED_FILES = "No uploaded files were attached."
 EMPTY_MONITORING = "No monitoring plan is available yet."
@@ -539,7 +531,9 @@ def _render_client_dossier(
         return _technology_readiness_client_dossier_markdown(state, warning=warning, citations=citations)
 
     quality = assess_report_quality_context(state)
-    sections = _extract_report_sections(state.report or "")
+    # Render the plan once in its own slot, not again as a child of e.g. Roadmap.
+    report, _ = _split_sprint0_plan(state.report or "")
+    sections = _extract_report_sections(report)
     lines = [
         "# Client Dossier",
         _client_project_metadata_line(state),
@@ -634,7 +628,7 @@ def _render_client_dossier(
     monitor_fallback = "" if state.comparison else _client_monitoring(state)
     if state.monitor and monitor_fallback and monitor_fallback not in section_bodies["What to monitor"]:
         section_bodies["What to monitor"] = "\n\n".join([section_bodies["What to monitor"], monitor_fallback])
-    sprint0_pack = _client_sprint0_pack(quality)
+    sprint0_pack = _client_sprint0_pack(quality, state)
     if (
         sprint0_pack
         and not _requires_sparse_growth_decision_package(quality)
@@ -656,7 +650,7 @@ def _render_client_dossier(
             body,
         ])
         if heading == "Recommended path" and _requires_sparse_growth_decision_package(quality):
-            lines.extend(_sparse_growth_decision_package_sections(client=True))
+            lines.extend(_sparse_growth_decision_package_sections(state, client=True))
         if heading == "Timeline / 7-30-60-90 roadmap" and requires_productization_wave_matrix(state, quality):
             lines.extend([
                 "## Wave 2 Graduation Matrix",
@@ -743,7 +737,7 @@ def build_operator_dossier_markdown(
         if heading == "Strategy plan" and requires_productization_wave_matrix(state, quality):
             lines.append(WAVE2_GRADUATION_MATRIX)
         if heading == "Strategy plan" and _requires_sparse_growth_decision_package(quality):
-            lines.extend(_sparse_growth_decision_package_sections(client=False))
+            lines.extend(_sparse_growth_decision_package_sections(state, client=False))
     return _finalize_export_markdown(
         "\n\n".join(part for part in lines if str(part).strip()),
         state,
@@ -1214,6 +1208,7 @@ def _finalize_export_markdown(
     value = _apply_pricing_placeholder_cleanup(str(markdown or ""), state)
     notes = citations if citations is not None else []
     if mode == "client":
+        value = resolve_hypothesis_titles(value, state)
         value = _render_document_citations(value, state, citations=notes)
     metric_fragments: list[str] = []
     if mode == "client":
@@ -1793,8 +1788,6 @@ def _polish_client_language_artifacts(markdown: str) -> str:
     )
     value = re.sub(r"\babove\s+(\d+(?:\.\d+)?\s*%)\s+over\b", r"more than \1 over", value, flags=re.I)
     value = re.sub(r"\barchitecture hypothesis\b", "the automation architecture assumption", value, flags=re.I)
-    value = re.sub(r"\bhypothesis\s+5\b", "the technical feasibility check", value, flags=re.I)
-    value = re.sub(r"\bhypothesis\s+9\b", "the momentum assumption", value, flags=re.I)
     return value
 
 
@@ -2723,13 +2716,13 @@ def _requires_sparse_growth_decision_package(quality) -> bool:
     return bool(getattr(quality, "sparse_evidence", False) and getattr(quality, "decision_domain", "") == "growth")
 
 
-def _sparse_growth_decision_package_sections(*, client: bool) -> list[str]:
+def _sparse_growth_decision_package_sections(state: ProjectState, *, client: bool) -> list[str]:
     monitoring_label = "Monitoring Details" if client else "Operator Controls"
     return [
         "## Decision Gates",
         SPARSE_GROWTH_DECISION_GATES,
         "## Sprint 0 Evidence Pack Required",
-        SPARSE_GROWTH_SPRINT0_EVIDENCE_PACK,
+        _project_evidence_plan(state, growth=True),
         f"## {monitoring_label}",
         "The Decision Gates matrix is the source of truth for proceed, extend, stop, and escalation choices. Additional canaries or circuit breakers are implementation controls, not separate decision systems.",
         "## Governance fallback if leadership overrides the diagnostic hold",
@@ -2929,10 +2922,10 @@ def _client_evidence_used(state: ProjectState) -> str:
         if not quality.has_concrete_locators:
             parts.append(NO_CONCRETE_LOCATORS_CLIENT_NOTE)
         if not _requires_sparse_growth_decision_package(quality):
-            parts.append(_client_sprint0_pack(quality))
+            parts.append(_client_sprint0_pack(quality, state))
         return "\n\n".join(part for part in parts if part)
     if quality.sparse_evidence:
-        sprint_pack = "" if _requires_sparse_growth_decision_package(quality) else _client_sprint0_pack(quality)
+        sprint_pack = "" if _requires_sparse_growth_decision_package(quality) else _client_sprint0_pack(quality, state)
         return "\n\n".join(part for part in [EMPTY_EVIDENCE, sprint_pack] if part)
     return EMPTY_EVIDENCE
 
@@ -2994,15 +2987,64 @@ def _client_open_questions(state: ProjectState) -> str:
     return "\n\n".join(parts) if parts else "No open assumptions or questions are recorded yet."
 
 
-def _client_sprint0_pack(quality) -> str:
+def _split_sprint0_plan(markdown: str) -> tuple[str, str]:
+    """Detach the supplied plan, including subheadings, up to its next peer."""
+    rest: list[str] = []
+    plans: list[list[str]] = []
+    level = 0
+    for line in markdown.splitlines():
+        heading = re.match(r"^(#{1,6})\s+(.+)$", line.strip())
+        if heading:
+            depth = len(heading[1])
+            if depth <= level:
+                level = 0
+            if _normalize_heading(heading[2]) == "sprint 0 evidence pack required":
+                level = depth
+                plans.append([])
+                continue
+        (plans[-1] if level else rest).append(line)
+    # Match whole repeated plans, not table headings shared by different plans.
+    blocks = dict.fromkeys("\n".join(lines).strip() for lines in plans)
+    return "\n".join(rest).strip(), "\n\n".join(filter(None, blocks))
+
+
+def _project_evidence_plan(state: ProjectState, *, growth: bool) -> str:
+    """Prefer the actual validation plan. Otherwise derive a short list from this case."""
+    report = _client_report_body(state)
+    _, supplied = _split_sprint0_plan(report)
+    if supplied:
+        return _redact_unsafe_string(supplied)
+    items = []
+    for h in state.hypotheses or ():
+        if str(h.status).upper() in {"REJECTED", "CLOSED", "RESOLVED"}:
+            continue
+        signal = _safe_document_excerpt(h.signal or h.text)
+        test = _safe_document_excerpt(h.confirm or h.reject)
+        if signal:
+            items.append(signal + (" · " + test if test else ""))
+    if growth:
+        context = state.brief + " " + report
+        for pattern, need in (
+            (r"billing|revenue|facturac|ingresos", "billing/product metric reconciliation"),
+            (r"retention|churn|cohort|retenci", "cohort retention curves"),
+            (r"acquisition|channel|funnel|canales", "funnel and channel-mix review"),
+            (r"churn|customer loss|abandono", "churned-customer interviews"),
+            (r"pipeline|win.loss|conversion", "win/loss or pipeline conversion review"),
+            (r"\b(?:CAC|LTV|NRR)\b", "CAC, LTV, NRR, and expansion baseline"),
+        ):
+            if re.search(pattern, context, re.I):
+                items.append(need)
+    if not items:
+        return "Identify the decision-changing assumption and agree on a measurement before proceeding."
+    return "\n".join("- " + item for item in list(dict.fromkeys(items))[:8])
+
+
+def _client_sprint0_pack(quality, state: ProjectState) -> str:
     if not (quality.sparse_evidence or quality.evidence_warning):
-        return ""
-    if _requires_sparse_growth_decision_package(quality):
-        return "### Sprint 0 Evidence Pack Required\n\n" + SPARSE_GROWTH_SPRINT0_EVIDENCE_PACK
-    rows = [["Evidence to collect in Sprint 0", "Why it matters"]]
-    for category in quality.evidence_categories[:8]:
-        rows.append([category, "Validates assumptions before implementation."])
-    return "Sprint 0 evidence collection should validate the current recommendation before acting.\n\n" + _markdown_table(rows)
+        _, supplied = _split_sprint0_plan(_client_report_body(state))
+        return ("### Sprint 0 Evidence Pack Required\n" + _redact_unsafe_string(supplied)) if supplied else ""
+    return ("Sprint 0 evidence collection should validate the current recommendation before acting.\n\n"
+            + _project_evidence_plan(state, growth=_requires_sparse_growth_decision_package(quality)))
 
 
 def operator_project_metadata(state: ProjectState) -> str:
@@ -3923,7 +3965,7 @@ def _render_client_report(
         ])
         markdown = "\n\n".join([provisional_warning, markdown.strip()])
     if _requires_sparse_growth_decision_package(quality):
-        markdown = _with_sparse_growth_decision_package(markdown)
+        markdown = _with_sparse_growth_decision_package(markdown, state)
     if requires_productization_wave_matrix(state, quality) and "Wave 2 Graduation Matrix" not in markdown:
         markdown = "\n\n".join([markdown.strip(), WAVE2_GRADUATION_MATRIX])
     if not quality.has_concrete_locators:
@@ -3974,15 +4016,15 @@ def _prepend_evidence_maturity_badge(markdown: str, state: ProjectState, quality
     return "\n\n".join([badge, markdown.strip()])
 
 
-def _with_sparse_growth_decision_package(markdown: str) -> str:
-    source = _remove_markdown_section(markdown, "Decision Gates")
-    source = _remove_markdown_section(source, "Sprint 0 Evidence Pack Required")
+def _with_sparse_growth_decision_package(markdown: str, state: ProjectState) -> str:
+    source, _ = _split_sprint0_plan(markdown)
+    source = _remove_markdown_section(source, "Decision Gates")
     source = _remove_markdown_section(source, "Governance fallback if leadership overrides the diagnostic hold")
     source = _remove_markdown_section(source, "Spend Gate Owner and Enforcement")
     source = _remove_markdown_section(source, "What the team may do during Sprint 0")
     source = _remove_markdown_section(source, "Minimum staffing assumption")
     source = _remove_markdown_section(source, "Main limitation of this recommendation")
-    package = "\n\n".join(_sparse_growth_decision_package_sections(client=True))
+    package = "\n\n".join(_sparse_growth_decision_package_sections(state, client=True))
     road_map = re.search(r"(?im)^#{1,6}\s+(?:Roadmap|Timeline / 7-30-60-90 roadmap)\s*$", source)
     if road_map:
         return "\n\n".join([source[: road_map.start()].strip(), package, source[road_map.start():].strip()])
@@ -4016,12 +4058,6 @@ def _dedupe_client_sparse_growth_sprint0(markdown: str) -> str:
         sprint_section_repl,
         main,
     )
-    if seen:
-        main = re.sub(
-            r"(?ims)^\|\s*Evidence Item\s*\|\s*Why It Is Needed\s*\|\s*Decision It Validates\s*\|.*?(?=^\s*$|^#{1,6}\s+|\Z)",
-            "",
-            main,
-        )
     return "\n\n".join(part.strip() for part in (main, appendix) if part.strip())
 
 

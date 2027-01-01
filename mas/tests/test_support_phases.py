@@ -312,7 +312,10 @@ def test_sqi_phase_preserves_weakest_link_shape_from_structured_output():
             updated = asyncio.run(run_phase_node(state, "sqi"))
 
     assert updated.phase_status["sqi"] == PhaseStatus.COMPLETED
-    assert updated.phase_confidence["sqi"] == 1.0
+    from tools.scoring import check_gate
+    assert updated.phase_confidence["sqi"] is None
+    assert check_gate(updated, "sqi") == {"passed": True, "blocking": [], "confidence": None}
+    assert type(updated).model_validate_json(updated.model_dump_json()).phase_confidence["sqi"] is None
     assert updated.sqi is not None
     assert updated.sqi.sqi_overall == 42
     assert updated.sqi.weakest_link == "Evidence Quality"

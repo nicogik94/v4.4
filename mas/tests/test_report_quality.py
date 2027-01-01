@@ -1001,9 +1001,9 @@ class TestReportQualityHelpers(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, simplified)
         for expected in (
-            "user-value hypothesis",
-            "architecture hypothesis",
-            "scope-risk hypothesis",
+            "hypothesis 1",
+            "hypothesis 2",
+            "hypothesis 3",
             "schema overlap score",
             "forecast accuracy check",
             "calibration check",
@@ -1037,7 +1037,8 @@ class TestReportQualityHelpers(unittest.TestCase):
         self.assertIn("structural confidence signal values", simplified)
         self.assertIn("structural confidence signal progress", simplified)
         self.assertIn("structural confidence signal stalled", simplified)
-        self.assertIn("evidence quality signal baseline", simplified)
+        self.assertIn("decision quality indicator baseline", simplified)
+        self.assertNotIn("evidence quality signal", simplified)
 
     def test_normalize_export_text_client_cleans_artifacts_and_comparators(self):
         text = (

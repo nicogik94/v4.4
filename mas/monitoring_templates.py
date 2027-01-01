@@ -13,7 +13,7 @@ from typing import Any
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from report_quality import assess_report_quality_context, evidence_maturity_projection
+from report_quality import assess_report_quality_context, evidence_maturity_projection, resolve_hypothesis_titles
 from decision_integrity import classify_control_provenance, control_surface_threshold
 
 
@@ -157,39 +157,39 @@ def monitoring_template_xlsx_bytes(state: Any, *, audience: str) -> bytes:
     _write_tabular_sheet(
         workbook.create_sheet(SHEET_NAME),
         headers,
-        [_render_row(row, headers, audience=mode) for row in rows],
+        [_render_row(row, headers, audience=mode, state=state) for row in rows],
     )
     if mode == "client":
         _write_tabular_sheet(
             workbook.create_sheet(STOP_CHANGE_SHEET_NAME),
             headers,
-            [_render_row(row, headers, audience=mode) for row in _stop_change_rows(rows)],
+            [_render_row(row, headers, audience=mode, state=state) for row in _stop_change_rows(rows)],
         )
         _write_tabular_sheet(
             workbook.create_sheet(CANARIES_SHEET_NAME),
             headers,
-            [_render_row(row, headers, audience=mode) for row in _rows_by_source(rows, "monitor_canary")],
+            [_render_row(row, headers, audience=mode, state=state) for row in _rows_by_source(rows, "monitor_canary")],
         )
     else:
         _write_tabular_sheet(
             workbook.create_sheet(OODA_SHEET_NAME),
             headers,
-            [_render_row(row, headers, audience=mode) for row in _rows_with_source_prefix(rows, "monitor_ooda_")],
+            [_render_row(row, headers, audience=mode, state=state) for row in _rows_with_source_prefix(rows, "monitor_ooda_")],
         )
         _write_tabular_sheet(
             workbook.create_sheet(CIRCUIT_BREAKER_SHEET_NAME),
             headers,
-            [_render_row(row, headers, audience=mode) for row in _rows_by_source(rows, "monitor_circuit_breaker")],
+            [_render_row(row, headers, audience=mode, state=state) for row in _rows_by_source(rows, "monitor_circuit_breaker")],
         )
         _write_tabular_sheet(
             workbook.create_sheet(CANARIES_SHEET_NAME),
             headers,
-            [_render_row(row, headers, audience=mode) for row in _rows_by_source(rows, "monitor_canary")],
+            [_render_row(row, headers, audience=mode, state=state) for row in _rows_by_source(rows, "monitor_canary")],
         )
         _write_tabular_sheet(
             workbook.create_sheet(REENTRY_RISK_SHEET_NAME),
             headers,
-            [_render_row(row, headers, audience=mode) for row in _reentry_risk_rows(rows)],
+            [_render_row(row, headers, audience=mode, state=state) for row in _reentry_risk_rows(rows)],
         )
         _write_metadata_sheet(workbook.create_sheet(METADATA_SHEET_NAME), state)
     _write_review_log_sheet(workbook.create_sheet(REVIEW_LOG_SHEET_NAME))
@@ -310,7 +310,7 @@ def monitoring_template_cell_rows(state: Any, *, audience: str) -> tuple[tuple[s
     headers = OPERATOR_MONITORING_TEMPLATE_HEADERS if mode == "operator" else CLIENT_MONITORING_TEMPLATE_HEADERS
     rendered = [tuple(headers)]
     for row in build_monitoring_template_rows(state):
-        rendered.append(tuple(_render_row(row, headers, audience=mode)))
+        rendered.append(tuple(_render_row(row, headers, audience=mode, state=state)))
     return tuple(rendered)
 
 
@@ -579,7 +579,7 @@ def _evidence_status(state: Any) -> str:
     return f"{maturity} - {validation}"
 
 
-def _render_row(row: MonitoringTemplateRow, headers: tuple[str, ...], *, audience: str) -> list[str]:
+def _render_row(row: MonitoringTemplateRow, headers: tuple[str, ...], *, audience: str, state: Any) -> list[str]:
     values = {
         "Metric / signal": row.metric_signal,
         "Decision or hypothesis validated": row.decision_or_hypothesis,
@@ -600,6 +600,7 @@ def _render_row(row: MonitoringTemplateRow, headers: tuple[str, ...], *, audienc
     }
     if audience == "client":
         values = _client_enhance_row_values(values, row)
+        values = {key: resolve_hypothesis_titles(text, state) for key, text in values.items()}
     values = _monitoring_safe_render_values(values, audience=audience)
     # P0-3: both steps above may fill an unconfirmed threshold cell with figures
     # taken from other cells, so the provenance guard runs again on the value
@@ -901,8 +902,6 @@ def _client_safe_cell(value: str, *, header: str) -> str:
 def _client_monitoring_language_polish(value: str) -> str:
     text = str(value or "")
     text = re.sub(r"\barchitecture hypothesis\b", "automation architecture assumption", text, flags=re.I)
-    text = re.sub(r"\bH5\b|\bhypothesis\s+5\b", "technical feasibility check", text, flags=re.I)
-    text = re.sub(r"\bH9\b|\bhypothesis\s+9\b", "momentum assumption", text, flags=re.I)
     return text
 
 
