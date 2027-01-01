@@ -7,14 +7,21 @@ from __future__ import annotations
 
 import re
 
-from decision_integrity import comparison_hold, option_review, proposed_option, strip_surfaced_section
+from decision_integrity import (
+    DECISION_HEADINGS, comparison_hold, option_review, proposed_option, strip_surfaced_section,
+)
 from state import REPORT_MODE_DECISION_MEMO_PILOT_PLAN, ProjectState
 from report_quality import qualify_analytical_terms, resolve_hypothesis_titles
 
 
 def has_final_memo(state: ProjectState) -> bool:
-    return bool(state.report and (state.comparison or
-                (state.report_output_mode or state.report_mode) == REPORT_MODE_DECISION_MEMO_PILOT_PLAN))
+    if not state.report:
+        return False
+    if state.comparison or (state.report_output_mode or state.report_mode) == REPORT_MODE_DECISION_MEMO_PILOT_PLAN:
+        return True
+    # A generated standard report has its own final choice too. Legacy
+    # workspaces without a finalized report keep the technical dossier.
+    return state.project_type == "strategic_audit" and state.report_output_mode == "standard"
 
 
 def decision_report(state: ProjectState) -> str:
@@ -78,22 +85,25 @@ def build_decision_brief(state: ProjectState) -> dict | None:
 
     strategy = state.strategy
     controlled = state.comparison
-    first = strategy.strategies[0] if strategy and strategy.strategies and not controlled else None
+    choice = section(headings[1], *DECISION_HEADINGS)
+    matches = bool(choice and strategy and not controlled and
+                   public(strategy.executive_strategy).casefold() == choice.casefold())
+    first = strategy.strategies[0] if matches and strategy.strategies else None
     risks = section("Riesgos", "Risks", "Key risks")
     if not risks and first:
         risks = public(first.risk_if_ignored)
     if not risks and state.audit:
         risks = public("\n".join(state.audit.top_findings))
-    choice = section(headings[1], "Recommended path", "Ruta recomendada", "Recommendation", "Recomendación")
     if not choice:
         choice = ("Revisa el informe. Falta una recomendación explícita." if es else
                   "Review the report. An explicit recommendation is missing.")
     brief = {
         "recommendation": choice,
-        "why": section(headings[2]) or public(first.justification if first else ""),
-        "change": section(headings[9]) or public(strategy.reentry_check if strategy and not controlled else ""),
+        "why": section(headings[2], "Why this is recommended", "Por qué se recomienda") or public(first.justification if first else ""),
+        "change": section(headings[9], "Monitoring and kill criteria", "Monitoreo y criterios de suspensión") or public(
+            strategy.reentry_check if matches else ""),
         "risks": risks or section(headings[5]),
-        "next": section(headings[7], "Next steps") or public(first.action if first else ""),
+        "next": section(headings[7], "Next steps", "Próximos pasos", "Siguientes pasos") or public(first.action if first else ""),
     }
     if not controlled:
         return brief

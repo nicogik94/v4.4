@@ -86,3 +86,42 @@ def test_an_operator_option_code_is_not_a_phase_id():
     entry["options"][0]["name"] = "H5"
     state = ProjectState(comparison=entry, output_language="es-MX", report=proposal("H5"))
     assert build_decision_brief(state)["recommendation"] == "Elegir H5."
+
+
+@pytest.mark.parametrize("mode,title", [
+    ("standard", "Ruta recomendada"),
+    ("decision_memo_pilot_plan", "Recomendación"),
+])
+def test_final_output_supersedes_the_proposal_without_structured_options(project, mode, title):
+    client, path, sdk = project
+    assert client.patch(path + "/input", json={"report_mode": mode}).is_success
+    sdk.outputs["strategy"]["executive_strategy"] = "Elegir Rotativa."
+    sdk.outputs["strategy"]["strategies"][0]["action"] = "Contratar Rotativa."
+    sdk.outputs["report"] = (f"# {title}\nElegir Offset.\n\n# Por qué se recomienda\nMenor costo."
+                             "\n\n# Riesgos\nMuestra pendiente.")
+    result = submit(client, path, review(client, path)["review"])["result"]
+    raw = client.get(path + "/report").json()
+    assert raw["decision"] == result and result["recommendation"] == "Elegir Offset."
+    assert not result["next"] and "Rotativa" not in str(result)
+    saved = ProjectState.model_validate(client.get(path + "/state").json())
+    assert saved.strategy.executive_strategy == "Elegir Rotativa."
+    assert build_operator_overview(saved).current_recommendation == "Elegir Offset."
+    word = Document(BytesIO(client.get(path + "/export/docx").content))
+    pdf = PdfReader(BytesIO(client.get(path + "/export/pdf").content))
+    for text in (raw["report"], "\n".join(p.text for p in word.paragraphs),
+                 "\n".join(p.extract_text() for p in pdf.pages)):
+        assert "Elegir Offset." in text and "Rotativa" not in text
+
+
+def test_standard_comparison_has_one_heading_and_one_choice():
+    from decision_integrity import comparison_prompt
+
+    state = ProjectState(output_language="es-MX", comparison=comparison("failed"),
+                         report="# Ruta recomendada\nElegir Sur.\n\n# Siguientes pasos\nRevisar calendario.")
+    assert "'# Ruta recomendada'" in comparison_prompt(state, "report")
+    assert build_decision_brief(state)["selected"] == "Sur"
+    assert build_decision_brief(state)["next"] == "Revisar calendario."
+    state.report = "| Recomendación | Elegir Norte. |\n\n" + state.report
+    assert build_decision_brief(state)["status"] == "deferred"
+    state.report = "# Recomendación\nElegir Norte.\n\n# Ruta recomendada\nElegir Sur."
+    assert build_decision_brief(state)["status"] == "deferred"
