@@ -9,7 +9,9 @@ from exporters import build_client_dossier_markdown, _render_client_report
 from monitoring_templates import monitoring_template_cell_rows
 from report_quality import client_simplify_text, normalize_export_text, resolve_hypothesis_titles
 from state import Hypothesis, ProjectState
-from tests.test_exporters import make_client_language_polish_state, make_monitoring_xlsx_polish_state
+from tests.test_exporters import (
+    make_client_language_polish_state, make_monitoring_xlsx_polish_state, make_sparse_growth_state,
+)
 from tests.test_light_flow import project, review, setup_light, submit
 from tests.test_workflow_runner import make_completed_state
 from tools.scoring import check_gate, record_gate_confidence
@@ -76,7 +78,45 @@ def test_evidence_plan_is_case_specific_and_keeps_a_supplied_plan():
     second = build_client_dossier_markdown(state)
     assert "Pallet returns" in second and "Kiln readings" not in second
     state.report += "\n## Sprint 0 Evidence Pack Required\nCheck only the signed register."
-    assert "Check only the signed register." in build_client_dossier_markdown(state)
+    explicit = build_client_dossier_markdown(state)
+    assert explicit.count("Check only the signed register.") == 1
+    assert "Pallet returns" not in explicit
+
+
+def test_supplied_sprint_plan_replaces_fallback_even_when_rebuilding_sparse_reports():
+    from exporters import _project_evidence_plan
+    from tests.test_document_citation_exports import export_text
+
+    state = make_sparse_growth_state()
+    state.report += (
+        "\n## Sprint 0 Evidence Pack Required\nCheck the signed register.\n"
+        "### Validation details\nCompare the two totals.\n"
+        "## Internal notes\nHIDDENPLAN995.\n"
+        "## Limits\nOutside the plan.\n"
+    )
+    original = state.model_dump_json()
+    supplied = _project_evidence_plan(state, growth=True)
+    assert "Check the signed register." in supplied and "Compare the two totals." in supplied
+    assert "Outside the plan" not in supplied and "HIDDENPLAN995" not in supplied
+    for profile in ("client_dossier", "report"):
+        for fmt in ("docx", "pdf"):
+            text = export_text(state, profile, fmt)
+            assert text.count("Check the signed register.") == 1
+            assert text.count("Compare the two totals.") == 1
+            assert "HIDDENPLAN995" not in text
+            assert "billing/product metric reconciliation" not in text
+    assert state.model_dump_json() == original
+
+
+def test_private_or_empty_plan_still_uses_the_case_specific_fallback():
+    state = make_sparse_growth_state()
+    state.report += (
+        "\n## Internal notes\n### Sprint 0 Evidence Pack Required\nHIDDENPLAN771.\n"
+        "## Sprint 0 Evidence Pack Required\n\n## Limits\nAnother topic.\n"
+    )
+    output = build_client_dossier_markdown(state)
+    assert "HIDDENPLAN771" not in output
+    assert "cohort retention curves" in output
 
 
 def test_sample_size_does_not_prove_significance_and_terms_are_explained_once():
