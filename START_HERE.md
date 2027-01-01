@@ -1,11 +1,50 @@
 # START HERE
 
-If you want to use the Decision Engine, you only need to know about **two things**:
+## Windows light mode
 
-1. **The console** — `dashboards/index.html`. Open it in your browser. This is where you create projects, run them, watch them work, and read reports.
-2. **The API** — `cd mas && docker-compose up`. Start it once, leave it running, the console talks to it.
+Start here for a guided decision in Spanish. The shortcut runs a local server and opens the browser. You can save a draft before entering an API key. Analysis requires a network connection and a billable Anthropic API key.
 
-Everything else in this bundle is reference material. You don't have to read it to use the engine.
+### First launch
+
+1. Keep the complete checkout in a writable folder. Double-click **Instalar V4.wsf**. Setup prepares 64-bit Python 3.12, a private environment, the locked packages and the **V4** desktop shortcut. It may prompt you to install Python. Keep that folder in place.
+2. Open **V4** from the desktop. The launcher listens only on `127.0.0.1` and selects another port if needed. Let it open its own page. The guided view needs no Docker, PostgreSQL, Redis or terminal.
+3. When ready, use **Clave de Claude** in V4. Windows Credential Manager holds the API key. Keep it out of project text, attachments, screenshots and chat.
+
+### A first decision
+
+| Step | Action |
+|---|---|
+| **Pregunta** | Write the decision. For example, “¿Qué imprenta puede entregar a tiempo y con el menor costo?” Use **Guardar borrador** to stop here. |
+| **Documentos** | Drag, paste or select documents, or use **Buscar por nombre** within a folder you choose. Check extraction warnings and answer any relevant follow-up question. |
+| **Análisis** | Use **Revisar envío**. Check the question, text, risk, estimate and total cap (initially USD 2). Only **Confirmar y analizar** starts the provider workflow. |
+| **Resultado** | Read the recommendation, reasons, review condition, risks and next step. Check sources before downloading PDF or Word. You decide whether to act. |
+
+**Comparing offers.** In **Pregunta**, open **Comparar opciones y requisitos**. Mark each mandatory condition as satisfied, failed or unknown and enter the supporting record. A failed option is excluded. A missing confirmation on a remaining candidate defers the choice. Use the cost checkbox only if your objective is the lowest net cost by a deadline. Enter comparable totals in one currency and one time unit.
+
+For example, one fictional printer charges MXN 106 for 12 days and the other MXN 100 for 14. Both meet a 14-day deadline. If both saved days can be used, the break-even rate is MXN 3 per day. At that rate the offers tie. If neither day is useful, enter zero. Leave an unknown value blank. If the quotes already account for time, mark it as included. A conflicting proposal requires review.
+
+### What leaves this computer
+
+- The usual analysis sends the reviewed decision, supporting text, applicable instructions and earlier outputs to Anthropic. The **Proyecto confidencial** setting blocks web search. It still allows the confirmed API analysis.
+- Web search starts **off**. For a public question only, clear **Proyecto confidencial** under **Privacidad, nombre y detalles opcionales** and opt in separately at review. Claude formulates queries from that question. Search providers may receive those terms. Inspect the additional instructions and question before confirming. Attachments and other project fields are excluded from the search request.
+- The additional request can perform up to ten searches. The available budget and token allowance may allow fewer or none. The displayed reserve includes tool fees and token headroom within the total cap. A change to the offer requires review again. See [search behavior](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) and [API pricing](https://platform.claude.com/docs/en/about-claude/pricing).
+- Public citations show links and UTC access dates separately from uploaded documents. Check the originals. A missing citation, interrupted response or exhausted limit can leave the analysis without public evidence. A recorded attempt is never silently replayed on resume.
+
+### Resume and storage
+
+Use **Mis decisiones** to reopen work. If a request fails, resolve the displayed problem and review the remaining work before resuming. Completed steps are kept. A request interrupted before its bill was confirmed can retain a budget reserve. Editing inputs may invalidate earlier work. Use **Cerrar V4** when finished.
+
+The local SQLite database is `%LOCALAPPDATA%\V4\Light\v4.sqlite3`. Its sibling `backups` folder retains up to seven daily snapshots. Protect these files and downloaded reports as you would the original documents. Do not publish them with source code.
+
+For an unreadable scan, create a searchable copy locally and check it before attaching it. The accepted file types are PDF, DOCX, TXT, MD, CSV and XLSX, up to 5 MB each. If the combined text exceeds 160,000 characters or 160 text blocks, remove duplicates or narrow the scope and review the selection again.
+
+---
+
+## Advanced service and reference guides
+
+The following instructions are for a separate operator deployment. Windows users can open **Vista avanzada** from the running light interface for local controls. A managed service has its own persistence and configuration.
+
+The advanced console at `dashboards/index.html` connects to a running API. Follow the deployment instructions below only when managing that service.
 
 For a v5 runtime foundation demo workflow, see [`docs/v5-DEMO-WORKFLOW.md`](docs/v5-DEMO-WORKFLOW.md).
 
@@ -29,7 +68,7 @@ Before sharing any export outside the operator team, review [`docs/v5-OUTPUT-BOU
 
 ---
 
-## The 30-second tour
+## Advanced service tour
 
 ```
 1. cd mas && docker-compose up           ← starts the engine
@@ -49,7 +88,7 @@ You give it a brief — a paragraph or two describing a hard decision. It walks 
 
 ---
 
-## Setting it up the first time
+## First setup for the advanced service
 
 ### Prerequisites
 
@@ -82,7 +121,7 @@ If any pill is red, the engine isn't reachable. Check the terminal where Docker 
 
 ---
 
-## Daily use
+## Daily use of the advanced console
 
 ### Creating a project
 
@@ -215,7 +254,7 @@ Most operators never need anything below this line. But when you do, here's the 
 
 ---
 
-## Troubleshooting
+## Advanced service troubleshooting
 
 **The console says "API unreachable"**
 The engine isn't running, or the URL in the console is wrong. Check the terminal where you ran `docker-compose up`. Confirm port 8000 isn't blocked.
