@@ -934,7 +934,19 @@ def proposed_option(state: Any, report: str) -> str | None:
             current.append(line.strip().strip("*").strip())
     if len(sections) != 1 or len(sections[0]) != 1:
         return None
-    return next((name for name, text in _choice_lines(state).items() if text == sections[0][0]), None)
+    selected = next((name for name, text in _choice_lines(state).items() if text == sections[0][0]), None)
+    if not selected:
+        return None
+    # A second imperative in the execution plan cannot silently override the choice.
+    names = sorted(_choice_lines(state), key=len, reverse=True)
+    labels = "|".join(re.escape(name.rstrip(".")) for name in names)
+    actions = re.compile(
+        r"(?im)^[ \t*>\d.)-]*(?:elegir|elige|contratar|contrata|seleccionar|selecciona|"
+        r"choose|select|hire|contract)[ \t]+(?:a[ \t]+)?(" + labels + r")(?=\s|[.,;:!*]|$)"
+    )
+    if any(item.casefold() != selected.rstrip(".").casefold() for item in actions.findall(report)):
+        return None
+    return selected
 
 
 def comparison_hold(state: Any, report: str) -> str:

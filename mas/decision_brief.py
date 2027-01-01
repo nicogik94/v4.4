@@ -1,0 +1,138 @@
+"""One post-analysis projection for approved output surfaces.
+
+The strategy is a proposal. Only the report can make a final choice. Inputs
+and preliminary decisions stay intact for the operator's audit trail.
+"""
+from __future__ import annotations
+
+import re
+
+from decision_integrity import comparison_hold, option_review, proposed_option, strip_surfaced_section
+from state import REPORT_MODE_DECISION_MEMO_PILOT_PLAN, ProjectState
+
+
+def has_final_memo(state: ProjectState) -> bool:
+    return bool(state.report and (state.comparison or
+                (state.report_output_mode or state.report_mode) == REPORT_MODE_DECISION_MEMO_PILOT_PLAN))
+
+
+def decision_report(state: ProjectState) -> str:
+    """Recheck structured controls even on a historical or imported report."""
+    original = state.report or ""
+    if state.comparison and original.strip():
+        body = strip_surfaced_section(original)
+        hold = comparison_hold(state, body)
+        if hold and body.strip() != hold.strip():
+            return hold
+    return original
+
+
+def build_decision_brief(state: ProjectState) -> dict | None:
+    from orchestrator import _decision_memo_headings
+
+    report = decision_report(state)
+    if not report.strip():
+        return None
+    language = state.report_output_language or state.output_language
+    es = language == "es-MX"
+    headings = _decision_memo_headings(language)
+    sections = {}
+    current = None
+    for raw in report.splitlines():
+        stripped = raw.strip().strip("*").strip()
+        match = re.match(r"^#{1,6}\s+(.+)$", stripped)
+        if match:
+            current = re.sub(r"^\d+[.)]\s*", "", match[1].strip("* ")).rstrip(":").casefold()
+        elif stripped and current:
+            sections.setdefault(current, []).append(stripped)
+
+    def public(text):
+        # Leave the full technical appendix in the downloaded report.
+        text = re.sub(r"\*\*|__|^\s*[-*]\s+", "", text, flags=re.M)
+        text = re.sub(r"\[(?:evidence|evidencia|item_id)\s*[:=][^\]]*\]", "", text, flags=re.I)
+        text = re.sub(
+            r"\b(?:[a-z_]+_[a-f0-9]{12}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\b", "",
+            text, flags=re.I,
+        )
+        text = re.sub(
+            r"\b(?:DQ|SQI|Brier(?: score)?|preflight)\b(?: *[:=]? *\d+(?:[.,]\d+)?(?:/\d+|%)?)?", "",
+            text, flags=re.I,
+        )
+        text = re.sub(
+            r"\b(?:phase[_ ]\w+|classify|gauntlet|[HS]\d+)\b|"
+            r"(?im:^\s*(?:hypotheses|audit|strategy|monitor|report)\s*[:·])", "", text, flags=re.I,
+        )
+        text = re.sub(r"\(\s*\)|\[\s*\]|[ \t]+(?=[.,])", "", text)
+        return re.sub(r"[ \t]{2,}", " ", text).strip(" \t\n,;:·")
+
+    def section(*keys):
+        for key in keys:
+            lines = sections.get(key.casefold())
+            if lines:
+                return public("\n".join(lines))
+        return ""
+
+    strategy = state.strategy
+    controlled = state.comparison
+    first = strategy.strategies[0] if strategy and strategy.strategies and not controlled else None
+    risks = section("Riesgos", "Risks", "Key risks")
+    if not risks and first:
+        risks = public(first.risk_if_ignored)
+    if not risks and state.audit:
+        risks = public("\n".join(state.audit.top_findings))
+    choice = section(headings[1], "Recommended path", "Ruta recomendada", "Recommendation", "Recomendación")
+    if not choice:
+        choice = ("Revisa el informe. Falta una recomendación explícita." if es else
+                  "Review the report. An explicit recommendation is missing.")
+    brief = {
+        "recommendation": choice,
+        "why": section(headings[2]) or public(first.justification if first else ""),
+        "change": section(headings[9]) or public(strategy.reentry_check if strategy and not controlled else ""),
+        "risks": risks or section(headings[5]),
+        "next": section(headings[7], "Next steps") or public(first.action if first else ""),
+    }
+    if not controlled:
+        return brief
+
+    review = option_review(state)
+    selection = proposed_option(state, report)
+    proposed = proposed_option(state, "## Recommendation\n" + strategy.executive_strategy) if strategy else None
+    if selection:
+        # Operator labels (for example a supplier called H5) are not internal IDs.
+        brief["recommendation"] = ("Elegir " if es else "Choose ") + selection.rstrip(".") + "."
+    else:
+        brief["recommendation"] = "Aplazar la decisión." if es else "Defer the decision."
+    disagreement = ""
+    if proposed and proposed != selection:
+        disagreement = ("La propuesta inicial de " + proposed + " no es el dictamen final." if es else
+                        "The initial proposal for " + proposed + " is not the final decision.")
+    elif not selection and review["economics"] and review["economics"]["winner"]:
+        disagreement = ("El informe no confirma el resultado económico." if es else
+                        "The report does not confirm the economic result.")
+    evidence = [
+        {"option": public(o.name), "requirement": public(r.name), "source": public(r.evidence)}
+        for o in controlled.options for r in o.requirements if r.evidence
+    ]
+    details = []
+    for key, label in (("failed", "Descartada" if es else "Ineligible"),
+                       ("pending", "Pendiente" if es else "Pending")):
+        for name, conditions in review[key].items():
+            details.append(f"{label} · {name} · {', '.join(conditions)}")
+    if disagreement:
+        details.append(disagreement)
+    if controlled.owner:
+        details.append(("Responsable · " if es else "Owner · ") + controlled.owner)
+    details.extend(f"{e['option']} · {e['requirement']} · {e['source']}" for e in evidence)
+    if not brief["change"]:
+        brief["change"] = ("Revisa la decisión si cambian los requisitos o sus comprobantes." if es else
+                           "Reassess if mandatory conditions or their evidence change.")
+    if not brief["why"] and review["economics"]:
+        brief["why"] = review["economics"]["explanation"]
+    brief.update(
+        selected=selection, status="proposed" if selection else "deferred",
+        alternatives=[o.name for o in controlled.options if o.name != selection],
+        vetoes=review["failed"], pending=review["pending"], evidence=evidence,
+        owner=public(controlled.owner), disagreement=public(disagreement),
+        details=public("\n".join(details)), economics=review["economics"],
+    )
+    return brief

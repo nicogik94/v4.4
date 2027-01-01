@@ -134,6 +134,9 @@ def build_operator_overview(state: ProjectState) -> OperatorOverviewSummary:
             )
         )
 
+    from decision_brief import build_decision_brief, has_final_memo
+
+    final = build_decision_brief(state) if has_final_memo(state) else None
     justification_blocks = [
         OverviewJustificationBlock(
             title="Executive strategy",
@@ -153,6 +156,11 @@ def build_operator_overview(state: ProjectState) -> OperatorOverviewSummary:
         or (state.report.splitlines()[0].strip("# ").strip() if state.report else "")
         or "No recommendation generated yet."
     )
+    if final:
+        current_recommendation = final["recommendation"]
+        justification_blocks = [
+            OverviewJustificationBlock(title="Decision", summary=final["why"] or current_recommendation)
+        ]
     next_operator_action = _next_operator_action(workspace)
     sources_message = _sources_message(workspace, files)
 

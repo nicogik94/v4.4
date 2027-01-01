@@ -863,9 +863,12 @@ function result(data) {
   complete = true;
   active = false;
   const summary = data.result;
-  $('calculation').hidden = !data.economics;
+  $('decision-details').hidden = !summary.details;
+  $('decision-details').open = !!summary.disagreement;
+  $('decision-context').textContent = summary.details || '';
+  $('calculation').hidden = !summary.economics;
   $('calculation').open = false;
-  $('cost-detail').textContent = data.economics?.summary || '';
+  $('cost-detail').textContent = summary.economics?.summary || '';
   for (const field of ['recommendation', 'why', 'change', 'risks', 'next']) {
     $(field === 'next' ? 'action' : field).textContent = summary[field] || 'El informe no especifica este punto. Revísalo antes de decidir.';
   }
