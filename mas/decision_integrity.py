@@ -897,6 +897,11 @@ def _choice_lines(state: Any) -> dict[str, str]:
             for o in state.comparison.options}
 
 
+DECISION_HEADINGS = ("Recommendation", "Recomendación", "Recommended path", "Ruta recomendada",
+                     "Camino recomendado", "Opción recomendada")
+_CHOICE_KEYS = {h.casefold() for h in DECISION_HEADINGS}
+
+
 def comparison_prompt(state: Any, phase: str) -> str:
     if not getattr(state, "comparison", None) or phase not in {"strategy", "report"}:
         return ""
@@ -908,10 +913,13 @@ def comparison_prompt(state: Any, phase: str) -> str:
     )
     if phase == "report":
         es = _report_language(state) == "es-MX"
-        heading = "Recomendación" if es else "Recommendation"
+        if state.report_mode == "standard":
+            heading = "Ruta recomendada" if es else "Recommended Path"
+        else:
+            heading = "Recomendación" if es else "Recommendation"
         defer = "Aplazar la decisión." if es else "Defer the decision."
         text += (
-            f"\nUse exactly one markdown heading '## {heading}' for the recommendation. "
+            f"\nUse exactly one markdown heading '# {heading}' for the recommendation in this format. "
             "The section must contain exactly one of the following lines, verbatim. "
             "Put all reasoning and citations in subsequent sections. Review every mandatory condition.\n"
             + "\n".join([*_choice_lines(state).values(), defer])
@@ -927,14 +935,27 @@ def proposed_option(state: Any, report: str) -> str | None:
         heading = re.match(r"^#{1,6}\s+(.+)", line.strip())
         if heading:
             key = re.sub(r"^\d+[.)]\s*", "", heading[1].strip("* :")).casefold()
-            current = [] if key in {"recommendation", "recomendación"} else None
+            current = [] if key in _CHOICE_KEYS else None
             if current is not None:
                 sections.append(current)
         elif current is not None and line.strip():
             current.append(line.strip().strip("*").strip())
     if len(sections) != 1 or len(sections[0]) != 1:
         return None
-    return next((name for name, text in _choice_lines(state).items() if text == sections[0][0]), None)
+    selected = next((name for name, text in _choice_lines(state).items() if text == sections[0][0]), None)
+    if not selected:
+        return None
+    # A second imperative in the execution plan cannot silently override the choice.
+    names = sorted(_choice_lines(state), key=len, reverse=True)
+    labels = "|".join(re.escape(name.rstrip(".")) for name in names)
+    actions = re.compile(
+        r"(?im)^[ \t*>\d.)-]*(?:\|[ \t*]*(?:recomendación|recommendation)[ \t*]*\|[ \t*]*)?"
+        r"(?:elegir|elige|contratar|contrata|seleccionar|selecciona|"
+        r"choose|select|hire|contract)[ \t]+(?:a[ \t]+)?(" + labels + r")(?=\s|[.,;:!*]|$)"
+    )
+    if any(item.casefold() != selected.rstrip(".").casefold() for item in actions.findall(report)):
+        return None
+    return selected
 
 
 def comparison_hold(state: Any, report: str) -> str:

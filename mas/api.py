@@ -119,6 +119,7 @@ from tools.scoring import (
 from workspace import QueueItem, WorkspaceSummary, build_queue_item, build_workspace_summary
 from config import APP_VERSION, OPERATOR_AUTH_HEADER, get_operator_auth_config
 import decision_integrity
+from decision_brief import build_decision_brief, decision_report
 import ledger_scheduler
 import prediction_ledger
 import report_freshness
@@ -334,56 +335,7 @@ def _light_problem(state: ProjectState, phase: str, last_run) -> str:
 
 
 def _light_result(state: ProjectState) -> dict:
-    """Use the existing memo as written. Never generate a second recommendation."""
-    from orchestrator import _decision_memo_headings
-
-    headings = _decision_memo_headings(state.output_language)
-    sections = {}
-    current = None
-    for raw in state.report.splitlines():
-        stripped = raw.strip().strip("*").strip()
-        match = re.match(r"^#{1,6}\s+(.+)$", stripped)
-        if match:
-            current = re.sub(r"^\d+[.)]\s*", "", match[1].strip("* ")).rstrip(":").casefold()
-        elif stripped and current:
-            sections.setdefault(current, []).append(stripped)
-
-    def public(text):
-        # Leave the full technical appendix in the downloaded report.
-        text = re.sub(r"\*\*|__|^\s*[-*]\s+", "", text, flags=re.M)
-        text = re.sub(r"\[(?:evidence|evidencia|item_id)\s*[:=][^\]]*\]", "", text, flags=re.I)
-        text = re.sub(
-            r"\b(?:[a-z_]+_[a-f0-9]{12}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\b", "",
-            text, flags=re.I,
-        )
-        text = re.sub(
-            r"\b(?:DQ|SQI|Brier(?: score)?|preflight)\b(?: *[:=]? *\d+(?:[.,]\d+)?(?:/\d+|%)?)?", "",
-            text, flags=re.I,
-        )
-        text = re.sub(
-            r"\b(?:phase[_ ]\w+|classify|gauntlet|[HS]\d+)\b|"
-            r"(?im:^\s*(?:hypotheses|audit|strategy|monitor|report)\s*[:·])", "", text, flags=re.I,
-        )
-        text = re.sub(r"\(\s*\)|\[\s*\]|[ \t]+(?=[.,])", "", text)
-        return re.sub(r"[ \t]{2,}", " ", text).strip(" \t\n,;:·")
-
-    def section(index):
-        return public("\n".join(sections.get(headings[index].casefold(), [])))
-
-    strategy = state.strategy
-    first = strategy.strategies[0] if strategy and strategy.strategies and not state.comparison else None
-    risks = (sections.get("riesgos") or sections.get("risks") or [])
-    if not risks and first and first.risk_if_ignored:
-        risks = [first.risk_if_ignored]
-    if not risks and state.audit:
-        risks = state.audit.top_findings
-    return {
-        "recommendation": section(1) or public(strategy.executive_strategy if strategy and not state.comparison else ""),
-        "why": section(2) or public(first.justification if first else ""),
-        "change": section(9) or public(strategy.reentry_check if strategy else ""),
-        "risks": public("\n".join(risks)) or section(5),
-        "next": section(7) or public(first.action if first else ""),
-    }
+    return build_decision_brief(state) or {}
 
 
 def _light_inputs(state, phases):
@@ -994,10 +946,14 @@ async def get_full_state(project_id: str):
         raise HTTPException(404, "Project not found")
     ensure_decision_objects(state, trigger="api.state")
     payload = state.model_dump(mode="json")
+    payload["decision"] = None
     if _report_awaits_acceptance(state):
         payload["report"] = None
         payload["report_awaiting_acceptance"] = True
         payload["report_acceptance_retryable"] = _has_acceptance_receipt(state)
+    elif state.report:
+        payload["report"] = decision_report(state)
+        payload["decision"] = build_decision_brief(state)
     return payload
 
 
@@ -1842,7 +1798,8 @@ async def get_report(project_id: str):
     if not state.report:
         raise HTTPException(404, "Report not generated yet")
     return {
-        "report": state.report,
+        "report": decision_report(state),
+        "decision": build_decision_brief(state),
         "report_freshness": report_freshness.report_freshness_manifest(state),
     }
 

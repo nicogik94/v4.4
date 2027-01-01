@@ -61,6 +61,7 @@ from knowledge.citations import projected_citation
 from knowledge.retrieval import RetrievalEligibleItem, evaluate_phase_retrieval
 from monitoring_templates import monitoring_template_xlsx_bytes
 from state import REPORT_MODE_DECISION_MEMO_PILOT_PLAN, ProjectState
+from decision_brief import build_decision_brief, decision_report, has_final_memo
 from technology_readiness_workbook import (
     TECHNOLOGY_READINESS_WORKBOOK_PROFILE,
     technology_readiness_workbook_xlsx_bytes,
@@ -571,7 +572,7 @@ def _render_client_dossier(
         "Recommended path": client_section_from_report_or_fallback(
             state,
             sections,
-            ("Recommended Path", "Executive Summary"),
+            ("Recommendation", "Recomendación", "Recommended Path", "Executive Summary"),
             _client_recommended_path(state),
         ),
         "Why this is recommended": client_section_from_report_or_fallback(
@@ -589,7 +590,7 @@ def _render_client_dossier(
         "What should happen next": client_section_from_report_or_fallback(
             state,
             sections,
-            ("Next Steps",),
+            ("Next actions", "Siguientes acciones", "Next Steps"),
             _client_next_steps(state),
         ),
         "Timeline / 7-30-60-90 roadmap": client_section_from_report_or_fallback(
@@ -618,7 +619,19 @@ def _render_client_dossier(
         ),
         "Human review note": HUMAN_REVIEW_NOTE,
     }
-    monitor_fallback = _client_monitoring(state)
+    if state.comparison and state.report:
+        # Keep the ordinary client evidence and disclosure filters. Only the
+        # decision sections must never fall back to a superseded strategy.
+        brief = build_decision_brief(state, preserve_citations=True)
+        section_bodies.update({
+            "Recommended path": brief["recommendation"],
+            "Why this is recommended": brief["why"],
+            "What should happen next": brief["next"],
+            "Timeline / 7-30-60-90 roadmap": brief["change"],
+            "Key risks": brief["risks"],
+            "What to monitor": brief["change"],
+        })
+    monitor_fallback = "" if state.comparison else _client_monitoring(state)
     if state.monitor and monitor_fallback and monitor_fallback not in section_bodies["What to monitor"]:
         section_bodies["What to monitor"] = "\n\n".join([section_bodies["What to monitor"], monitor_fallback])
     sprint0_pack = _client_sprint0_pack(quality)
@@ -683,6 +696,17 @@ def build_operator_dossier_markdown(
             lines.append(warning)
     lines.extend(_evidence_maturity_badge_markdown(state, quality, client=False))
     lines.extend(_quality_warning_blocks(state, quality, client=False))
+    if has_final_memo(state):
+        brief = build_decision_brief(state)
+        lines.extend([_redact_unsafe_string(state.project_name), _redact_unsafe_string(decision_report(state))])
+        if state.comparison:
+            es = (state.report_output_language or state.output_language) == "es-MX"
+            if brief["details"]:
+                lines.extend(["## Requisitos y responsable" if es else "## Requirements and owner",
+                              _redact_unsafe_string(brief["details"])])
+            if brief["change"] not in decision_report(state):
+                lines.extend(["## Cuándo revisar" if es else "## When to review", _redact_unsafe_string(brief["change"])])
+        return _finalize_export_markdown("\n\n".join(lines), state, audience="operator", quality=quality)
     # Every section reads one read-only projection. The workspace and overview
     # sections refresh decision objects on their own copies; the risk,
     # hypothesis and approval sections must see the same derived objects, which
@@ -3002,6 +3026,8 @@ def operator_executive_summary(state: ProjectState) -> str:
 
 
 def operator_current_recommendation(state: ProjectState) -> str:
+    if has_final_memo(state):
+        return _redact_unsafe_string(build_decision_brief(state)["recommendation"])
     if state.strategy and state.strategy.executive_strategy:
         return _redact_unsafe_string(state.strategy.executive_strategy)
     sections = _extract_report_sections(state.report or "")
@@ -3332,7 +3358,7 @@ def build_machine_archive_payload(state: ProjectState) -> dict[str, Any]:
     report_markdown = (
         _technology_readiness_report_markdown(state)
         if _is_technology_readiness_state(state)
-        else _redact_unsafe_string(state.report or "No report available.")
+        else _redact_unsafe_string(decision_report(state) or "No report available.")
     )
     files: dict[str, Any] = {
         "project_state.json": _project_state_payload(state),
@@ -3377,6 +3403,9 @@ def _project_state_payload(state: ProjectState) -> Any:
     if isinstance(payload, dict):
         payload = dict(payload)
         payload["dq"] = sanitize_for_export(dq_export_projection(state), "machine_archive", mode="redact")
+        if state.report:
+            payload["decision"] = sanitize_for_export(build_decision_brief(state), "machine_archive", mode="redact")
+            payload["report"] = sanitize_for_export(decision_report(state), "machine_archive", mode="redact")
     return payload
 
 
@@ -4374,7 +4403,8 @@ def _client_export_state(state: ProjectState) -> ProjectState:
     """Project only the report. Do not change stored metadata or operator views."""
     if not state.report:
         return state
-    return state.model_copy(update={"report": _redact_unsafe_string(_client_report_body(state))})
+    checked = state.model_copy(update={"report": decision_report(state)}) if state.comparison else state
+    return state.model_copy(update={"report": _redact_unsafe_string(_client_report_body(checked))})
 
 
 def _client_report_body(state: ProjectState) -> str:
